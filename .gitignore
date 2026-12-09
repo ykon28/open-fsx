@@ -1,0 +1,41 @@
+# Build & release artifacts
+build/
+build-*/
+out/
+release/
+CMakeCache.txt
+CMakeFiles/
+Testing/
+cmake_install.cmake
+CTestTestfile.cmake
+
+# Compiled binaries & intermediate objects
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.log
+
+# Original FSX assets (never commit copyrighted game files)
+*.bgl
+*.mdl
+*.dds
+*.bmp
+*.cab
+*.agn
+*.air
+*.wav
+*.fx
+*.gau
+*.spb
+!tests/fixtures/sample_simprop.spb
+
+# IDE / editor
+.vs/
+.vscode/
+*.user
+*.suo

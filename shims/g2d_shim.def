@@ -1,0 +1,20 @@
+; Ordinal-compatible module definition for clean-room g2d.dll (D3D11 backend)
+LIBRARY g2d
+EXPORTS
+    G2D_Init                            @1   NONAME
+    G2D_Deinit                          @2   NONAME
+    G2D_IsD3D10Active                   @3   NONAME
+    G2D_GetGraphicsDevice               @4   NONAME
+    G2D_2DRendererDraw                  @8   NONAME
+    G2D_2DRendererInit                  @12  NONAME
+    G2D_2DRendererCreate                @13  NONAME
+    G2D_AttachWindow                    @14  NONAME
+    G2D_BeginFrame                      @15  NONAME
+    G2D_Present                         @16  NONAME
+    G2D_Resize                          @17  NONAME
+    G2D_GetD3D11Device                  @18  NONAME
+    G2D_GetD3D11Context                 @19  NONAME
+    G2D_DrawHUD                         @20  NONAME
+    G2D_LoadCockpitPanel                @21  NONAME
+    G2D_DrawCockpitPanel                @22  NONAME
+    G2D_MapClientToPanel                @23  NONAME

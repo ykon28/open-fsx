@@ -1,0 +1,13 @@
+; Ordinal-compatible module definition for clean-room simscheduler.dll shim
+LIBRARY simscheduler
+EXPORTS
+    SimScheduler_Init                   @1   NONAME
+    SimScheduler_Deinit                 @2   NONAME
+    SimScheduler_GetScheduler           @3   NONAME
+    SimScheduler_SetCallback            @4   NONAME
+    SimScheduler_SetSimObject           @5   NONAME
+    SimScheduler_GetDeltaTime           @6   NONAME
+    SimScheduler_GetEffectiveRate       @7   NONAME
+    SimScheduler_SetTargetRate          @8   NONAME
+    SimScheduler_GetTargetRate          @9   NONAME
+    SimScheduler_Step                   @10  NONAME

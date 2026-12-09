@@ -1,0 +1,3627 @@
+{
+  "module_count": 31,
+  "modules": {
+    "simprop.dll": {
+      "name": "simprop.dll",
+      "bytes": 179264,
+      "sha256": "74cf87b94288a3b55f63a5d6ef11e31f603c56bb22df621f09fd35297ba216a8",
+      "examined_dlls": 9,
+      "total_imports": 142,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "api.dll",
+        "util.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "SHLWAPI.dll",
+        "ole32.dll",
+        "OLEAUT32.dll"
+      ]
+    },
+    "g2d.dll": {
+      "name": "g2d.dll",
+      "bytes": 669248,
+      "sha256": "3b1bd0cced365caeb2e78ee835d41fc0d8c6103e7899f9aff4860f74a94b34e7",
+      "examined_dlls": 25,
+      "total_imports": 373,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "d3dx9_34.dll",
+        "d3dx10_34.dll",
+        "d3d9.dll",
+        "acontain.dll",
+        "api.dll",
+        "fe.dll",
+        "g3d.dll",
+        "main.dll",
+        "fsui.dll",
+        "simprop.dll",
+        "simscheduler.dll",
+        "ui.dll",
+        "util.dll",
+        "weather.dll",
+        "xuipc.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "GDI32.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "OLEAUT32.dll",
+        "IMM32.dll",
+        "VERSION.dll"
+      ]
+    },
+    "window.dll": {
+      "name": "window.dll",
+      "bytes": 174656,
+      "sha256": "49b82ffeaea600a2c9b0c8dbc0cb4e764952869e788b7f0625fd072d34d9cca5",
+      "examined_dlls": 19,
+      "total_imports": 291,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "acontain.dll",
+        "api.dll",
+        "controls.dll",
+        "fe.dll",
+        "flight.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "main.dll",
+        "panels.dll",
+        "sim1.dll",
+        "simscheduler.dll",
+        "terrain.dll",
+        "util.dll",
+        "visualfx.dll",
+        "weather.dll",
+        "multiplayer.dll",
+        "KERNEL32.dll",
+        "USER32.dll"
+      ]
+    },
+    "fsui.dll": {
+      "name": "fsui.dll",
+      "bytes": 1416768,
+      "sha256": "4819485fbaca3b2ec058f73b9dc8152db6332ad3f15505ab9528bcbf9cdf3415",
+      "examined_dlls": 42,
+      "total_imports": 1481,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "ablscpt.dll",
+        "acontain.dll",
+        "ai_player.dll",
+        "api.dll",
+        "atc.dll",
+        "controls.dll",
+        "demo.dll",
+        "facilities.dll",
+        "fe.dll",
+        "flight.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "sound.dll",
+        "sim1.dll",
+        "simprop.dll",
+        "symmap.dll",
+        "simscheduler.dll",
+        "ui.dll",
+        "util.dll",
+        "weather.dll",
+        "window.dll",
+        "xuipc.dll",
+        "steam_api.dll",
+        "d3dx9_34.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "GDI32.dll",
+        "SHLWAPI.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "OLEAUT32.dll",
+        "ADVAPI32.dll",
+        "VERSION.dll",
+        "iphlpapi.dll",
+        "WININET.dll",
+        "RPCRT4.dll",
+        "SETUPAPI.dll"
+      ]
+    },
+    "ui.dll": {
+      "name": "ui.dll",
+      "bytes": 872000,
+      "sha256": "23f3b564f8d9779aae43cda20e05ae3fdb3ac4b67ffab1d242247260768fca71",
+      "examined_dlls": 29,
+      "total_imports": 893,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "acontain.dll",
+        "api.dll",
+        "controls.dll",
+        "flight.dll",
+        "fsui.dll",
+        "multiplayer.dll",
+        "simprop.dll",
+        "sound.dll",
+        "symmap.dll",
+        "util.dll",
+        "window.dll",
+        "gdiplus.dll",
+        "MSIMG32.dll",
+        "xuipc.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "GDI32.dll",
+        "COMCTL32.dll",
+        "SHLWAPI.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "OLEAUT32.dll",
+        "IMM32.dll",
+        "ADVAPI32.dll",
+        "comdlg32.dll",
+        "VERSION.dll"
+      ]
+    },
+    "fe.dll": {
+      "name": "fe.dll",
+      "bytes": 1132608,
+      "sha256": "8421ca36fbad8651e901bbaf91aa9ebdacf9a7c052ad82dd711fa3236fb33ed2",
+      "examined_dlls": 8,
+      "total_imports": 151,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "api.dll",
+        "util.dll",
+        "fsui.dll",
+        "simprop.dll",
+        "KERNEL32.dll",
+        "USER32.dll"
+      ]
+    },
+    "flight.dll": {
+      "name": "flight.dll",
+      "bytes": 480832,
+      "sha256": "01ca0721ab48e953d1aef17dec843272a14ca2ac58a759adb538bc28d1ad33d1",
+      "examined_dlls": 34,
+      "total_imports": 598,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "ai_player.dll",
+        "acontain.dll",
+        "api.dll",
+        "atc.dll",
+        "controls.dll",
+        "demo.dll",
+        "facilities.dll",
+        "fe.dll",
+        "fsui.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "livingwater.dll",
+        "terrain.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "sim1.dll",
+        "simscheduler.dll",
+        "symmap.dll",
+        "ui.dll",
+        "util.dll",
+        "weather.dll",
+        "simprop.dll",
+        "panels.dll",
+        "window.dll",
+        "sound.dll",
+        "gdiplus.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "SHLWAPI.dll",
+        "ole32.dll",
+        "comdlg32.dll"
+      ]
+    },
+    "acontain.dll": {
+      "name": "acontain.dll",
+      "bytes": 184896,
+      "sha256": "88e5b2fbba1e4e22d9cda62f8de6ea39e1abe4f0cc5a582bbdbac4a09aa459fd",
+      "examined_dlls": 22,
+      "total_imports": 242,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "ai_player.dll",
+        "api.dll",
+        "controls.dll",
+        "demo.dll",
+        "fe.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "panels.dll",
+        "sim1.dll",
+        "sound.dll",
+        "flight.dll",
+        "fs-traffic.dll",
+        "util.dll",
+        "simprop.dll",
+        "window.dll",
+        "fsui.dll",
+        "KERNEL32.dll",
+        "USER32.dll"
+      ]
+    },
+    "facilities.dll": {
+      "name": "facilities.dll",
+      "bytes": 270400,
+      "sha256": "dbe6ac3b75692eefd0ebf5e0fc44e38c2a634f3efda2fd9cc5920afe86ca6c02",
+      "examined_dlls": 18,
+      "total_imports": 606,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "atc.dll",
+        "demo.dll",
+        "fe.dll",
+        "flight.dll",
+        "fsui.dll",
+        "api.dll",
+        "g3d.dll",
+        "main.dll",
+        "sim1.dll",
+        "symmap.dll",
+        "ui.dll",
+        "util.dll",
+        "weather.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "GDI32.dll"
+      ]
+    },
+    "weather.dll": {
+      "name": "weather.dll",
+      "bytes": 336448,
+      "sha256": "33850931e57701b991f62d38ee2e85a553e85c6804f11b8f782232b96a2929cf",
+      "examined_dlls": 21,
+      "total_imports": 318,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "api.dll",
+        "fe.dll",
+        "flight.dll",
+        "fsui.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "main.dll",
+        "sim1.dll",
+        "simscheduler.dll",
+        "sound.dll",
+        "util.dll",
+        "visualfx.dll",
+        "window.dll",
+        "terrain.dll",
+        "simprop.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "ole32.dll"
+      ]
+    },
+    "livingwater.dll": {
+      "name": "livingwater.dll",
+      "bytes": 128064,
+      "sha256": "ae9cb55fc2aea0b09af5b40979f218fbe991dffcef9ad58de280840093f9dbf9",
+      "examined_dlls": 14,
+      "total_imports": 141,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "api.dll",
+        "ai_player.dll",
+        "acontain.dll",
+        "g3d.dll",
+        "multiplayer.dll",
+        "main.dll",
+        "simscheduler.dll",
+        "terrain.dll",
+        "util.dll",
+        "simprop.dll",
+        "KERNEL32.dll",
+        "ole32.dll"
+      ]
+    },
+    "ai_player.dll": {
+      "name": "ai_player.dll",
+      "bytes": 254016,
+      "sha256": "09b56801393e2e7970e7bbb7d25ef38273e81616f1983f7d3049f5df37656a4e",
+      "examined_dlls": 21,
+      "total_imports": 170,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "acontain.dll",
+        "atc.dll",
+        "controls.dll",
+        "facilities.dll",
+        "fe.dll",
+        "flight.dll",
+        "api.dll",
+        "g3d.dll",
+        "main.dll",
+        "panels.dll",
+        "simscheduler.dll",
+        "terrain.dll",
+        "fsui.dll",
+        "fs-traffic.dll",
+        "util.dll",
+        "simprop.dll",
+        "weather.dll",
+        "window.dll",
+        "demo.dll",
+        "KERNEL32.dll"
+      ]
+    },
+    "atc.dll": {
+      "name": "atc.dll",
+      "bytes": 392768,
+      "sha256": "86134413595ae68cd445394e87bb6d00cce213a6ac672125b372158e1b63ca3e",
+      "examined_dlls": 22,
+      "total_imports": 181,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "acontain.dll",
+        "ai_player.dll",
+        "facilities.dll",
+        "fe.dll",
+        "flight.dll",
+        "api.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "main.dll",
+        "sim1.dll",
+        "livingwater.dll",
+        "simscheduler.dll",
+        "sound.dll",
+        "terrain.dll",
+        "util.dll",
+        "simprop.dll",
+        "weather.dll",
+        "window.dll",
+        "multiplayer.dll",
+        "KERNEL32.dll",
+        "USER32.dll"
+      ]
+    },
+    "fs-traffic.dll": {
+      "name": "fs-traffic.dll",
+      "bytes": 87104,
+      "sha256": "d20c5049a70e4c10973b68deb96e71badb2d586954daa88556d89c6adf94714c",
+      "examined_dlls": 19,
+      "total_imports": 130,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "acontain.dll",
+        "ai_player.dll",
+        "api.dll",
+        "atc.dll",
+        "fe.dll",
+        "flight.dll",
+        "g3d.dll",
+        "livingwater.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "panels.dll",
+        "sim1.dll",
+        "simscheduler.dll",
+        "util.dll",
+        "simprop.dll",
+        "weather.dll",
+        "window.dll",
+        "KERNEL32.dll"
+      ]
+    },
+    "ablscpt.dll": {
+      "name": "ablscpt.dll",
+      "bytes": 102976,
+      "sha256": "02106f9700f85d412f586d6ee4246a4284f3684c6822166691f60ab4fed8b1da",
+      "examined_dlls": 7,
+      "total_imports": 95,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "flight.dll",
+        "api.dll",
+        "sim1.dll",
+        "util.dll",
+        "KERNEL32.dll",
+        "SHLWAPI.dll"
+      ]
+    },
+    "sound.dll": {
+      "name": "sound.dll",
+      "bytes": 189504,
+      "sha256": "3598e530f5727c3cbbe3b0df4110a42d4ea01e9296fa2af1745095ffdee0b2bd",
+      "examined_dlls": 13,
+      "total_imports": 172,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "api.dll",
+        "main.dll",
+        "sim1.dll",
+        "simscheduler.dll",
+        "util.dll",
+        "window.dll",
+        "fe.dll",
+        "DSOUND.dll",
+        "MSACM32.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "WINMM.dll"
+      ]
+    },
+    "visualfx.dll": {
+      "name": "visualfx.dll",
+      "bytes": 207936,
+      "sha256": "317169525aa674b89f3e1dc869d1d6b1a333728bb5cd3d7c27fe02f86804071c",
+      "examined_dlls": 16,
+      "total_imports": 190,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "acontain.dll",
+        "api.dll",
+        "fe.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "main.dll",
+        "sim1.dll",
+        "simscheduler.dll",
+        "sound.dll",
+        "util.dll",
+        "window.dll",
+        "weather.dll",
+        "terrain.dll",
+        "KERNEL32.dll",
+        "USER32.dll"
+      ]
+    },
+    "symmap.dll": {
+      "name": "symmap.dll",
+      "bytes": 187968,
+      "sha256": "49ee8ecce7882216767901bc8d40603ef1b056ae3c4404c1478c7b2b1426c201",
+      "examined_dlls": 17,
+      "total_imports": 170,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "api.dll",
+        "facilities.dll",
+        "fe.dll",
+        "flight.dll",
+        "main.dll",
+        "sim1.dll",
+        "terrain.dll",
+        "ui.dll",
+        "util.dll",
+        "g3d.dll",
+        "simscheduler.dll",
+        "multiplayer.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "GDI32.dll"
+      ]
+    },
+    "gps.dll": {
+      "name": "gps.dll",
+      "bytes": 139328,
+      "sha256": "85e47bfa153e536e5ff7a6385e6163cf1fc5a6f32113318d3686a24556e3c1f2",
+      "examined_dlls": 11,
+      "total_imports": 99,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "facilities.dll",
+        "flight.dll",
+        "api.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "panels.dll",
+        "symmap.dll",
+        "util.dll",
+        "KERNEL32.dll",
+        "GDI32.dll"
+      ]
+    },
+    "controls.dll": {
+      "name": "controls.dll",
+      "bytes": 243264,
+      "sha256": "3afad814760a24ce76eb2332170a2c2b2d76f1aafa1ec3b3c84f42d382f51779",
+      "examined_dlls": 26,
+      "total_imports": 552,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "DINPUT8.dll",
+        "ablscpt.dll",
+        "acontain.dll",
+        "ai_player.dll",
+        "flight.dll",
+        "api.dll",
+        "fsui.dll",
+        "g3d.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "panels.dll",
+        "sim1.dll",
+        "simscheduler.dll",
+        "simprop.dll",
+        "ui.dll",
+        "util.dll",
+        "window.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "SHLWAPI.dll",
+        "WINMM.dll",
+        "ole32.dll",
+        "OLEAUT32.dll"
+      ]
+    },
+    "multiplayer.dll": {
+      "name": "multiplayer.dll",
+      "bytes": 306240,
+      "sha256": "f2c0239e2f8db6b0c0a90151fa590979839a41a5d2f9deccd408e64f957a039b",
+      "examined_dlls": 25,
+      "total_imports": 352,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "steam_api.dll",
+        "sdkencryptedappticket.dll",
+        "acontain.dll",
+        "api.dll",
+        "controls.dll",
+        "facilities.dll",
+        "flight.dll",
+        "fsui.dll",
+        "g3d.dll",
+        "main.dll",
+        "panels.dll",
+        "ui.dll",
+        "util.dll",
+        "window.dll",
+        "weather.dll",
+        "simscheduler.dll",
+        "atc.dll",
+        "sound.dll",
+        "WS2_32.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "ole32.dll"
+      ]
+    },
+    "demo.dll": {
+      "name": "demo.dll",
+      "bytes": 75840,
+      "sha256": "ce8f70bfc22e7cab02c6f4b4cc16adcafca92c04425542b57682395560d42011",
+      "examined_dlls": 13,
+      "total_imports": 296,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "flight.dll",
+        "fsui.dll",
+        "api.dll",
+        "main.dll",
+        "sim1.dll",
+        "ui.dll",
+        "util.dll",
+        "visualfx.dll",
+        "window.dll",
+        "KERNEL32.dll",
+        "USER32.dll"
+      ]
+    },
+    "xuipc.dll": {
+      "name": "xuipc.dll",
+      "bytes": 687680,
+      "sha256": "832f8b53e33946c7be51dd170337474ad175d3a6b830af2c0ef09ff8e4d0eed9",
+      "examined_dlls": 10,
+      "total_imports": 172,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "ADVAPI32.dll",
+        "d3d9.dll",
+        "d3dx9_34.dll",
+        "VERSION.dll",
+        "ole32.dll",
+        "OLEAUT32.dll",
+        "WINMM.dll"
+      ]
+    },
+    "fsx.exe": {
+      "name": "fsx.exe",
+      "bytes": 2744896,
+      "sha256": "5508fb7fd9056354f6734d999d17888f52dda3c769d40dc3c86fd25fc867fc1d",
+      "examined_dlls": 7,
+      "total_imports": 147,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "steam_api.dll",
+        "ole32.dll"
+      ]
+    },
+    "api.dll": {
+      "name": "API.DLL",
+      "bytes": 1341504,
+      "sha256": "092ce106b2ba741c98fd06c7100426703262ab11f934c5364c5ef3cf8baa28b9",
+      "examined_dlls": 51,
+      "total_imports": 886,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "ablscpt.dll",
+        "acontain.dll",
+        "ai_player.dll",
+        "atc.dll",
+        "controls.dll",
+        "demo.dll",
+        "facilities.dll",
+        "fe.dll",
+        "flight.dll",
+        "fsui.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "gps.dll",
+        "livingwater.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "panels.dll",
+        "sim1.dll",
+        "simprop.dll",
+        "simscheduler.dll",
+        "sound.dll",
+        "symmap.dll",
+        "terrain.dll",
+        "fs-traffic.dll",
+        "ui.dll",
+        "util.dll",
+        "visualfx.dll",
+        "weather.dll",
+        "window.dll",
+        "xuipc.dll",
+        "WS2_32.dll",
+        "MSWSOCK.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "GDI32.dll",
+        "COMCTL32.dll",
+        "SHFOLDER.dll",
+        "SHLWAPI.dll",
+        "WINMM.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "OLEAUT32.dll",
+        "IMM32.dll",
+        "ADVAPI32.dll",
+        "VERSION.dll",
+        "POWRPROF.dll",
+        "steam_api.dll",
+        "RPCRT4.dll",
+        "SETUPAPI.dll"
+      ]
+    },
+    "main.dll": {
+      "name": "main.dll",
+      "bytes": 844864,
+      "sha256": "7b01a1b3a53e0779309aaf0144519cabb6b339a82c8490449dabd129c5e5883f",
+      "examined_dlls": 36,
+      "total_imports": 789,
+      "imported_dlls": [
+        "MFC80.DLL",
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "ablscpt.dll",
+        "acontain.dll",
+        "api.dll",
+        "atc.dll",
+        "controls.dll",
+        "demo.dll",
+        "facilities.dll",
+        "fe.dll",
+        "flight.dll",
+        "fsui.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "livingwater.dll",
+        "multiplayer.dll",
+        "panels.dll",
+        "sim1.dll",
+        "sound.dll",
+        "terrain.dll",
+        "fs-traffic.dll",
+        "ui.dll",
+        "util.dll",
+        "visualfx.dll",
+        "weather.dll",
+        "window.dll",
+        "simscheduler.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "ole32.dll",
+        "OLEAUT32.dll",
+        "ADVAPI32.dll",
+        "comdlg32.dll",
+        "RPCRT4.dll",
+        "SETUPAPI.dll"
+      ]
+    },
+    "sim1.dll": {
+      "name": "sim1.dll",
+      "bytes": 875584,
+      "sha256": "4bb9ef1b9669bb48676ef16ede667a2c590af27943eb34f03f09332a5417ae0e",
+      "examined_dlls": 22,
+      "total_imports": 250,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "ablscpt.dll",
+        "acontain.dll",
+        "ai_player.dll",
+        "api.dll",
+        "controls.dll",
+        "facilities.dll",
+        "fe.dll",
+        "flight.dll",
+        "g3d.dll",
+        "main.dll",
+        "panels.dll",
+        "simscheduler.dll",
+        "util.dll",
+        "visualfx.dll",
+        "weather.dll",
+        "window.dll",
+        "multiplayer.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "WINMM.dll"
+      ]
+    },
+    "g3d.dll": {
+      "name": "g3d.dll",
+      "bytes": 933952,
+      "sha256": "8e6eb77c96a79fd7de038a22b0f15d308654e4c9e7405a9a7f3797ec200e1c18",
+      "examined_dlls": 24,
+      "total_imports": 317,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "d3dx9_34.dll",
+        "acontain.dll",
+        "api.dll",
+        "controls.dll",
+        "facilities.dll",
+        "flight.dll",
+        "fe.dll",
+        "g2d.dll",
+        "main.dll",
+        "panels.dll",
+        "sim1.dll",
+        "simprop.dll",
+        "simscheduler.dll",
+        "terrain.dll",
+        "fsui.dll",
+        "util.dll",
+        "visualfx.dll",
+        "weather.dll",
+        "window.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "ole32.dll"
+      ]
+    },
+    "util.dll": {
+      "name": "util.dll",
+      "bytes": 243776,
+      "sha256": "47b3a6af29515b1a6e3ae7fc1c785ddd90ba1ac14b110b93b307fb3aaf624606",
+      "examined_dlls": 11,
+      "total_imports": 197,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "api.dll",
+        "fsui.dll",
+        "simprop.dll",
+        "RPCRT4.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "ole32.dll",
+        "OLEAUT32.dll",
+        "ADVAPI32.dll"
+      ]
+    },
+    "terrain.dll": {
+      "name": "terrain.dll",
+      "bytes": 881728,
+      "sha256": "85fd7221dffb6f97bfdb0cdeacb9c8b3cfed263b7c9d49519572c31bd9cd5a2e",
+      "examined_dlls": 15,
+      "total_imports": 237,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "api.dll",
+        "fe.dll",
+        "g2d.dll",
+        "g3d.dll",
+        "main.dll",
+        "simprop.dll",
+        "simscheduler.dll",
+        "util.dll",
+        "weather.dll",
+        "window.dll",
+        "KERNEL32.dll",
+        "GDI32.dll",
+        "ole32.dll"
+      ]
+    },
+    "panels.dll": {
+      "name": "panels.dll",
+      "bytes": 463424,
+      "sha256": "547bf69f5bf5a015c33ce6c3e26830b9d988e5c39817744924ae2450d001f386",
+      "examined_dlls": 19,
+      "total_imports": 298,
+      "imported_dlls": [
+        "MSVCR80.dll",
+        "MSVCP80.dll",
+        "acontain.dll",
+        "controls.dll",
+        "api.dll",
+        "flight.dll",
+        "g2d.dll",
+        "main.dll",
+        "multiplayer.dll",
+        "sim1.dll",
+        "simprop.dll",
+        "simscheduler.dll",
+        "sound.dll",
+        "util.dll",
+        "ui.dll",
+        "window.dll",
+        "KERNEL32.dll",
+        "USER32.dll",
+        "GDI32.dll"
+      ]
+    }
+  },
+  "internal_deps": {
+    "ablscpt.dll": [
+      "api.dll",
+      "flight.dll",
+      "sim1.dll",
+      "util.dll"
+    ],
+    "acontain.dll": [
+      "ai_player.dll",
+      "api.dll",
+      "controls.dll",
+      "demo.dll",
+      "fe.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "util.dll",
+      "window.dll"
+    ],
+    "ai_player.dll": [
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "panels.dll",
+      "simprop.dll",
+      "terrain.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "api.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "ai_player.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "gps.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "symmap.dll",
+      "terrain.dll",
+      "ui.dll",
+      "util.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll",
+      "xuipc.dll"
+    ],
+    "atc.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "terrain.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "controls.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "ui.dll",
+      "util.dll",
+      "window.dll"
+    ],
+    "demo.dll": [
+      "api.dll",
+      "flight.dll",
+      "fsui.dll",
+      "main.dll",
+      "sim1.dll",
+      "ui.dll",
+      "util.dll",
+      "visualfx.dll",
+      "window.dll"
+    ],
+    "facilities.dll": [
+      "api.dll",
+      "atc.dll",
+      "demo.dll",
+      "fe.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "sim1.dll",
+      "symmap.dll",
+      "ui.dll",
+      "util.dll",
+      "weather.dll"
+    ],
+    "fe.dll": [
+      "api.dll",
+      "fsui.dll",
+      "simprop.dll",
+      "util.dll"
+    ],
+    "flight.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "symmap.dll",
+      "terrain.dll",
+      "ui.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "fs-traffic.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "fe.dll",
+      "flight.dll",
+      "g3d.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "fsui.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "symmap.dll",
+      "ui.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll",
+      "xuipc.dll"
+    ],
+    "fsx.exe": [],
+    "g2d.dll": [
+      "acontain.dll",
+      "api.dll",
+      "fe.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "simprop.dll",
+      "ui.dll",
+      "util.dll",
+      "weather.dll",
+      "xuipc.dll"
+    ],
+    "g3d.dll": [
+      "acontain.dll",
+      "api.dll",
+      "controls.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "main.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "terrain.dll",
+      "util.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "gps.dll": [
+      "api.dll",
+      "facilities.dll",
+      "flight.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "symmap.dll",
+      "util.dll"
+    ],
+    "livingwater.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "simprop.dll",
+      "terrain.dll",
+      "util.dll"
+    ],
+    "main.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "livingwater.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "sound.dll",
+      "terrain.dll",
+      "ui.dll",
+      "util.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "multiplayer.dll": [
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "panels.dll",
+      "sound.dll",
+      "ui.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "panels.dll": [
+      "acontain.dll",
+      "api.dll",
+      "controls.dll",
+      "flight.dll",
+      "g2d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "ui.dll",
+      "util.dll",
+      "window.dll"
+    ],
+    "sim1.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "controls.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "util.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "simprop.dll": [
+      "api.dll",
+      "util.dll"
+    ],
+    "sound.dll": [
+      "api.dll",
+      "fe.dll",
+      "main.dll",
+      "sim1.dll",
+      "util.dll",
+      "window.dll"
+    ],
+    "symmap.dll": [
+      "api.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "terrain.dll",
+      "ui.dll",
+      "util.dll"
+    ],
+    "terrain.dll": [
+      "api.dll",
+      "fe.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "simprop.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "ui.dll": [
+      "acontain.dll",
+      "api.dll",
+      "controls.dll",
+      "flight.dll",
+      "fsui.dll",
+      "multiplayer.dll",
+      "simprop.dll",
+      "sound.dll",
+      "symmap.dll",
+      "util.dll",
+      "window.dll",
+      "xuipc.dll"
+    ],
+    "util.dll": [
+      "api.dll",
+      "fsui.dll",
+      "simprop.dll"
+    ],
+    "visualfx.dll": [
+      "acontain.dll",
+      "api.dll",
+      "fe.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "sim1.dll",
+      "sound.dll",
+      "terrain.dll",
+      "util.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "weather.dll": [
+      "api.dll",
+      "fe.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "terrain.dll",
+      "util.dll",
+      "visualfx.dll",
+      "window.dll"
+    ],
+    "window.dll": [
+      "acontain.dll",
+      "api.dll",
+      "controls.dll",
+      "fe.dll",
+      "flight.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "terrain.dll",
+      "util.dll",
+      "visualfx.dll",
+      "weather.dll"
+    ],
+    "xuipc.dll": []
+  },
+  "reverse_deps": {
+    "api.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "ai_player.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "gps.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "symmap.dll",
+      "terrain.dll",
+      "ui.dll",
+      "util.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "flight.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "gps.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "symmap.dll",
+      "ui.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "sim1.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "panels.dll",
+      "sound.dll",
+      "symmap.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "util.dll": [
+      "ablscpt.dll",
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "gps.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "simprop.dll",
+      "sound.dll",
+      "symmap.dll",
+      "terrain.dll",
+      "ui.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "ai_player.dll": [
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "livingwater.dll",
+      "sim1.dll"
+    ],
+    "controls.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "ui.dll",
+      "window.dll"
+    ],
+    "demo.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fsui.dll",
+      "main.dll"
+    ],
+    "fe.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "sim1.dll",
+      "sound.dll",
+      "symmap.dll",
+      "terrain.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "fs-traffic.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "main.dll"
+    ],
+    "fsui.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "fe.dll",
+      "flight.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "ui.dll",
+      "util.dll",
+      "weather.dll"
+    ],
+    "g2d.dll": [
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "panels.dll",
+      "terrain.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "g3d.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "symmap.dll",
+      "terrain.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "main.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "gps.dll",
+      "livingwater.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "sound.dll",
+      "symmap.dll",
+      "terrain.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "multiplayer.dll": [
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "gps.dll",
+      "livingwater.dll",
+      "main.dll",
+      "panels.dll",
+      "sim1.dll",
+      "symmap.dll",
+      "ui.dll",
+      "window.dll"
+    ],
+    "panels.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "controls.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "g3d.dll",
+      "gps.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "window.dll"
+    ],
+    "simprop.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "fe.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "livingwater.dll",
+      "panels.dll",
+      "terrain.dll",
+      "ui.dll",
+      "util.dll",
+      "weather.dll"
+    ],
+    "sound.dll": [
+      "acontain.dll",
+      "api.dll",
+      "atc.dll",
+      "flight.dll",
+      "fsui.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "ui.dll",
+      "visualfx.dll",
+      "weather.dll"
+    ],
+    "window.dll": [
+      "acontain.dll",
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "demo.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "sound.dll",
+      "terrain.dll",
+      "ui.dll",
+      "visualfx.dll",
+      "weather.dll"
+    ],
+    "acontain.dll": [
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "controls.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "livingwater.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "sim1.dll",
+      "ui.dll",
+      "visualfx.dll",
+      "window.dll"
+    ],
+    "atc.dll": [
+      "ai_player.dll",
+      "api.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "main.dll",
+      "multiplayer.dll"
+    ],
+    "facilities.dll": [
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g3d.dll",
+      "gps.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "symmap.dll"
+    ],
+    "terrain.dll": [
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "flight.dll",
+      "g3d.dll",
+      "livingwater.dll",
+      "main.dll",
+      "symmap.dll",
+      "visualfx.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "weather.dll": [
+      "ai_player.dll",
+      "api.dll",
+      "atc.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "g3d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "sim1.dll",
+      "terrain.dll",
+      "visualfx.dll",
+      "window.dll"
+    ],
+    "ablscpt.dll": [
+      "api.dll",
+      "controls.dll",
+      "fsui.dll",
+      "main.dll",
+      "sim1.dll"
+    ],
+    "gps.dll": [
+      "api.dll"
+    ],
+    "livingwater.dll": [
+      "api.dll",
+      "atc.dll",
+      "flight.dll",
+      "fs-traffic.dll",
+      "main.dll"
+    ],
+    "symmap.dll": [
+      "api.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fsui.dll",
+      "gps.dll",
+      "ui.dll"
+    ],
+    "ui.dll": [
+      "api.dll",
+      "controls.dll",
+      "demo.dll",
+      "facilities.dll",
+      "flight.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "main.dll",
+      "multiplayer.dll",
+      "panels.dll",
+      "symmap.dll"
+    ],
+    "visualfx.dll": [
+      "api.dll",
+      "demo.dll",
+      "g3d.dll",
+      "main.dll",
+      "sim1.dll",
+      "weather.dll",
+      "window.dll"
+    ],
+    "xuipc.dll": [
+      "api.dll",
+      "fsui.dll",
+      "g2d.dll",
+      "ui.dll"
+    ]
+  },
+  "layers": [
+    {
+      "layer": 0,
+      "modules": [
+        "fsx.exe",
+        "xuipc.dll"
+      ],
+      "note": "acyclic"
+    },
+    {
+      "layer": 1,
+      "modules": [
+        "simprop.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 2,
+      "modules": [
+        "util.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 3,
+      "modules": [
+        "fe.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 4,
+      "modules": [
+        "ablscpt.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 5,
+      "modules": [
+        "sound.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 6,
+      "modules": [
+        "terrain.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 7,
+      "modules": [
+        "livingwater.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 8,
+      "modules": [
+        "g2d.dll",
+        "gps.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 9,
+      "modules": [
+        "visualfx.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 10,
+      "modules": [
+        "demo.dll",
+        "weather.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 11,
+      "modules": [
+        "symmap.dll",
+        "ui.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 12,
+      "modules": [
+        "facilities.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 13,
+      "modules": [
+        "panels.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 14,
+      "modules": [
+        "g3d.dll",
+        "window.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 15,
+      "modules": [
+        "atc.dll",
+        "multiplayer.dll",
+        "sim1.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 16,
+      "modules": [
+        "fs-traffic.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 17,
+      "modules": [
+        "main.dll"
+      ],
+      "note": "cycle-broken"
+    },
+    {
+      "layer": 18,
+      "modules": [
+        "acontain.dll",
+        "ai_player.dll",
+        "api.dll",
+        "controls.dll",
+        "flight.dll",
+        "fsui.dll"
+      ],
+      "note": "cycle-broken"
+    }
+  ],
+  "top_imported_symbols": {
+    "ablscpt.dll": [
+      [
+        "ord:3",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:10",
+        1
+      ],
+      [
+        "ord:12",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:14",
+        1
+      ],
+      [
+        "ord:15",
+        1
+      ],
+      [
+        "ord:16",
+        1
+      ],
+      [
+        "ord:17",
+        1
+      ],
+      [
+        "ord:18",
+        1
+      ],
+      [
+        "ord:19",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:20",
+        1
+      ],
+      [
+        "ord:5",
+        1
+      ],
+      [
+        "ord:7",
+        1
+      ]
+    ],
+    "acontain.dll": [
+      [
+        "ord:18",
+        11
+      ],
+      [
+        "ord:17",
+        7
+      ],
+      [
+        "ord:5",
+        7
+      ],
+      [
+        "ord:19",
+        6
+      ],
+      [
+        "ord:3",
+        5
+      ],
+      [
+        "ord:10",
+        3
+      ],
+      [
+        "ord:21",
+        3
+      ],
+      [
+        "ord:22",
+        3
+      ],
+      [
+        "ord:7",
+        3
+      ],
+      [
+        "ord:11",
+        2
+      ],
+      [
+        "ord:20",
+        2
+      ],
+      [
+        "ord:24",
+        2
+      ],
+      [
+        "ord:4",
+        2
+      ],
+      [
+        "ord:8",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ]
+    ],
+    "ai_player.dll": [
+      [
+        "ord:3",
+        4
+      ],
+      [
+        "ord:11",
+        3
+      ],
+      [
+        "ord:12",
+        3
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:10",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:4",
+        1
+      ],
+      [
+        "ord:5",
+        1
+      ],
+      [
+        "ord:6",
+        1
+      ],
+      [
+        "ord:7",
+        1
+      ],
+      [
+        "ord:8",
+        1
+      ],
+      [
+        "ord:9",
+        1
+      ]
+    ],
+    "api.dll": [
+      [
+        "ord:104",
+        28
+      ],
+      [
+        "ord:105",
+        28
+      ],
+      [
+        "ord:107",
+        28
+      ],
+      [
+        "ord:109",
+        28
+      ],
+      [
+        "ord:111",
+        25
+      ],
+      [
+        "ord:158",
+        25
+      ],
+      [
+        "ord:155",
+        24
+      ],
+      [
+        "ord:163",
+        24
+      ],
+      [
+        "ord:110",
+        23
+      ],
+      [
+        "ord:160",
+        23
+      ],
+      [
+        "ord:232",
+        23
+      ],
+      [
+        "ord:233",
+        23
+      ],
+      [
+        "ord:305",
+        23
+      ],
+      [
+        "ord:88",
+        19
+      ],
+      [
+        "ord:106",
+        18
+      ]
+    ],
+    "atc.dll": [
+      [
+        "ord:31",
+        3
+      ],
+      [
+        "ord:12",
+        2
+      ],
+      [
+        "ord:33",
+        2
+      ],
+      [
+        "ord:4",
+        2
+      ],
+      [
+        "ord:5",
+        2
+      ],
+      [
+        "ord:7",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:10",
+        1
+      ],
+      [
+        "ord:11",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:17",
+        1
+      ],
+      [
+        "ord:18",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:25",
+        1
+      ],
+      [
+        "ord:26",
+        1
+      ]
+    ],
+    "controls.dll": [
+      [
+        "ord:21",
+        5
+      ],
+      [
+        "ord:11",
+        4
+      ],
+      [
+        "ord:32",
+        3
+      ],
+      [
+        "ord:14",
+        2
+      ],
+      [
+        "ord:3",
+        2
+      ],
+      [
+        "ord:33",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:10",
+        1
+      ],
+      [
+        "ord:12",
+        1
+      ],
+      [
+        "ord:15",
+        1
+      ],
+      [
+        "ord:16",
+        1
+      ],
+      [
+        "ord:17",
+        1
+      ],
+      [
+        "ord:19",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:20",
+        1
+      ]
+    ],
+    "demo.dll": [
+      [
+        "ord:8",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:11",
+        1
+      ],
+      [
+        "ord:12",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:14",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:4",
+        1
+      ],
+      [
+        "ord:5",
+        1
+      ],
+      [
+        "ord:6",
+        1
+      ],
+      [
+        "ord:7",
+        1
+      ],
+      [
+        "ord:9",
+        1
+      ]
+    ],
+    "facilities.dll": [
+      [
+        "ord:17",
+        5
+      ],
+      [
+        "ord:30",
+        4
+      ],
+      [
+        "ord:31",
+        4
+      ],
+      [
+        "ord:11",
+        3
+      ],
+      [
+        "ord:12",
+        3
+      ],
+      [
+        "ord:18",
+        3
+      ],
+      [
+        "ord:32",
+        3
+      ],
+      [
+        "ord:5",
+        3
+      ],
+      [
+        "ord:8",
+        3
+      ],
+      [
+        "ord:10",
+        2
+      ],
+      [
+        "ord:29",
+        2
+      ],
+      [
+        "ord:4",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:14",
+        1
+      ]
+    ],
+    "fe.dll": [
+      [
+        "ord:47",
+        8
+      ],
+      [
+        "ord:49",
+        8
+      ],
+      [
+        "ord:7",
+        8
+      ],
+      [
+        "ord:18",
+        7
+      ],
+      [
+        "ord:8",
+        5
+      ],
+      [
+        "ord:24",
+        4
+      ],
+      [
+        "ord:25",
+        4
+      ],
+      [
+        "ord:48",
+        4
+      ],
+      [
+        "ord:50",
+        4
+      ],
+      [
+        "ord:15",
+        3
+      ],
+      [
+        "ord:3",
+        3
+      ],
+      [
+        "ord:36",
+        3
+      ],
+      [
+        "ord:51",
+        3
+      ],
+      [
+        "ord:16",
+        2
+      ],
+      [
+        "ord:17",
+        2
+      ]
+    ],
+    "flight.dll": [
+      [
+        "ord:13",
+        9
+      ],
+      [
+        "ord:14",
+        7
+      ],
+      [
+        "ord:20",
+        6
+      ],
+      [
+        "ord:23",
+        6
+      ],
+      [
+        "ord:25",
+        6
+      ],
+      [
+        "ord:8",
+        6
+      ],
+      [
+        "ord:11",
+        5
+      ],
+      [
+        "ord:12",
+        4
+      ],
+      [
+        "ord:16",
+        4
+      ],
+      [
+        "ord:17",
+        4
+      ],
+      [
+        "ord:24",
+        4
+      ],
+      [
+        "ord:32",
+        4
+      ],
+      [
+        "ord:44",
+        4
+      ],
+      [
+        "ord:3",
+        3
+      ],
+      [
+        "ord:31",
+        3
+      ]
+    ],
+    "fs-traffic.dll": [
+      [
+        "ord:8",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:3",
+        1
+      ],
+      [
+        "ord:4",
+        1
+      ],
+      [
+        "ord:5",
+        1
+      ],
+      [
+        "ord:6",
+        1
+      ],
+      [
+        "ord:7",
+        1
+      ]
+    ],
+    "fsui.dll": [
+      [
+        "name:FSCloseModeless",
+        7
+      ],
+      [
+        "name:FSCreateModeless",
+        7
+      ],
+      [
+        "name:?DoModal@CBaseFSDlg@@UAEHXZ",
+        6
+      ],
+      [
+        "name:?FSAlert@@YGHPBDHW4FSAlertType@@@Z",
+        6
+      ],
+      [
+        "name:?FindROField@CBaseFSDlg@@MAEXXZ",
+        6
+      ],
+      [
+        "name:?InitBG@CBaseFSDlg@@MAE_NH@Z",
+        6
+      ],
+      [
+        "name:?InitInstance@CBaseFSDlg@@MAEJPAVCWnd@@@Z",
+        6
+      ],
+      [
+        "name:?IsMovable@CBaseFSDlg@@UBE_NXZ",
+        6
+      ],
+      [
+        "name:?OnApplicationRestart@CBaseFSDlg@@MAEXXZ",
+        6
+      ],
+      [
+        "name:?OnPostModeSwitch@CBaseFSDlg@@MAEXXZ",
+        6
+      ],
+      [
+        "name:?OnPreModeSwitch@CBaseFSDlg@@MAEXXZ",
+        6
+      ],
+      [
+        "name:?SetTabOrder@CBaseFSDlg@@MAEXXZ",
+        6
+      ],
+      [
+        "name:??0CFSDialog@@QAE@ABV?$CStringT@DV?$StrTraitMFC_DLL@DV?$ChTraitsCRT@D@ATL@@@@@ATL@@PAVCWnd@@@Z",
+        5
+      ],
+      [
+        "name:??1CFSDialog@@UAE@XZ",
+        5
+      ],
+      [
+        "name:?CreateFixedControls@CFSDialog@@MAEXXZ",
+        5
+      ]
+    ],
+    "g2d.dll": [
+      [
+        "ord:19",
+        8
+      ],
+      [
+        "ord:37",
+        5
+      ],
+      [
+        "ord:16",
+        4
+      ],
+      [
+        "ord:17",
+        4
+      ],
+      [
+        "ord:40",
+        4
+      ],
+      [
+        "ord:42",
+        4
+      ],
+      [
+        "ord:53",
+        4
+      ],
+      [
+        "ord:10",
+        3
+      ],
+      [
+        "ord:11",
+        3
+      ],
+      [
+        "ord:33",
+        3
+      ],
+      [
+        "ord:35",
+        3
+      ],
+      [
+        "ord:4",
+        3
+      ],
+      [
+        "ord:54",
+        3
+      ],
+      [
+        "ord:78",
+        3
+      ],
+      [
+        "ord:8",
+        3
+      ]
+    ],
+    "g3d.dll": [
+      [
+        "ord:60",
+        18
+      ],
+      [
+        "ord:14",
+        7
+      ],
+      [
+        "ord:15",
+        6
+      ],
+      [
+        "ord:5",
+        6
+      ],
+      [
+        "ord:47",
+        5
+      ],
+      [
+        "ord:42",
+        4
+      ],
+      [
+        "ord:48",
+        3
+      ],
+      [
+        "ord:56",
+        3
+      ],
+      [
+        "ord:75",
+        3
+      ],
+      [
+        "ord:16",
+        2
+      ],
+      [
+        "ord:3",
+        2
+      ],
+      [
+        "ord:44",
+        2
+      ],
+      [
+        "ord:61",
+        2
+      ],
+      [
+        "ord:69",
+        2
+      ],
+      [
+        "ord:71",
+        2
+      ]
+    ],
+    "gps.dll": [
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ]
+    ],
+    "livingwater.dll": [
+      [
+        "ord:11",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:10",
+        1
+      ],
+      [
+        "ord:12",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:3",
+        1
+      ],
+      [
+        "ord:4",
+        1
+      ],
+      [
+        "ord:5",
+        1
+      ],
+      [
+        "ord:6",
+        1
+      ],
+      [
+        "ord:7",
+        1
+      ],
+      [
+        "ord:8",
+        1
+      ],
+      [
+        "ord:9",
+        1
+      ]
+    ],
+    "main.dll": [
+      [
+        "ord:52",
+        14
+      ],
+      [
+        "ord:19",
+        11
+      ],
+      [
+        "ord:61",
+        10
+      ],
+      [
+        "ord:60",
+        9
+      ],
+      [
+        "ord:17",
+        8
+      ],
+      [
+        "ord:20",
+        8
+      ],
+      [
+        "ord:27",
+        7
+      ],
+      [
+        "ord:57",
+        7
+      ],
+      [
+        "ord:62",
+        6
+      ],
+      [
+        "ord:18",
+        3
+      ],
+      [
+        "ord:58",
+        3
+      ],
+      [
+        "ord:21",
+        2
+      ],
+      [
+        "ord:22",
+        2
+      ],
+      [
+        "ord:25",
+        2
+      ],
+      [
+        "ord:26",
+        2
+      ]
+    ],
+    "multiplayer.dll": [
+      [
+        "ord:3",
+        14
+      ],
+      [
+        "ord:4",
+        6
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:5",
+        1
+      ]
+    ],
+    "panels.dll": [
+      [
+        "ord:72",
+        3
+      ],
+      [
+        "ord:89",
+        3
+      ],
+      [
+        "ord:40",
+        2
+      ],
+      [
+        "ord:63",
+        2
+      ],
+      [
+        "ord:66",
+        2
+      ],
+      [
+        "ord:9",
+        2
+      ],
+      [
+        "ord:90",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:11",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:3",
+        1
+      ],
+      [
+        "ord:34",
+        1
+      ],
+      [
+        "ord:38",
+        1
+      ],
+      [
+        "ord:4",
+        1
+      ],
+      [
+        "ord:44",
+        1
+      ]
+    ],
+    "sim1.dll": [
+      [
+        "ord:9",
+        16
+      ],
+      [
+        "ord:12",
+        6
+      ],
+      [
+        "ord:17",
+        6
+      ],
+      [
+        "ord:5",
+        6
+      ],
+      [
+        "ord:10",
+        3
+      ],
+      [
+        "name:?SetCategory@CSimCategoryId@@QAEIPBD@Z",
+        2
+      ],
+      [
+        "ord:13",
+        2
+      ],
+      [
+        "ord:14",
+        2
+      ],
+      [
+        "name:?GetName@CSimCategoryId@@QBEXPADI@Z",
+        1
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:11",
+        1
+      ],
+      [
+        "ord:15",
+        1
+      ],
+      [
+        "ord:16",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:21",
+        1
+      ]
+    ],
+    "simprop.dll": [
+      [
+        "name:SimPropertySet_GetText",
+        16
+      ],
+      [
+        "name:SimPropertySet_GetBool",
+        10
+      ],
+      [
+        "name:SimPropertySet_ReadFile",
+        10
+      ],
+      [
+        "name:SimPropertySet_SetText",
+        10
+      ],
+      [
+        "name:SimPropertySet_GetLong",
+        9
+      ],
+      [
+        "name:SimPropertySet_GetULong",
+        9
+      ],
+      [
+        "name:SimProperty_GetText",
+        9
+      ],
+      [
+        "name:SimPropertySet_GetFloat",
+        8
+      ],
+      [
+        "name:SimPropertySet_GetGUID",
+        8
+      ],
+      [
+        "name:SimPropertySet_CreateInstance",
+        7
+      ],
+      [
+        "name:SimPropertySet_GetEnum",
+        7
+      ],
+      [
+        "name:SimPropertySet_SetBool",
+        6
+      ],
+      [
+        "name:SimPropertySet_SetEnum",
+        5
+      ],
+      [
+        "name:SimPropertySet_SetFloat",
+        5
+      ],
+      [
+        "name:SimPropertySet_SetGUID",
+        5
+      ]
+    ],
+    "sound.dll": [
+      [
+        "ord:18",
+        4
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:10",
+        1
+      ],
+      [
+        "ord:11",
+        1
+      ],
+      [
+        "ord:12",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:14",
+        1
+      ],
+      [
+        "ord:15",
+        1
+      ],
+      [
+        "ord:16",
+        1
+      ],
+      [
+        "ord:19",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:20",
+        1
+      ],
+      [
+        "ord:21",
+        1
+      ],
+      [
+        "ord:22",
+        1
+      ],
+      [
+        "ord:23",
+        1
+      ]
+    ],
+    "symmap.dll": [
+      [
+        "ord:3",
+        4
+      ],
+      [
+        "ord:5",
+        3
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:4",
+        1
+      ]
+    ],
+    "terrain.dll": [
+      [
+        "ord:3",
+        6
+      ],
+      [
+        "ord:24",
+        5
+      ],
+      [
+        "ord:10",
+        3
+      ],
+      [
+        "ord:14",
+        2
+      ],
+      [
+        "ord:15",
+        2
+      ],
+      [
+        "ord:22",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:11",
+        1
+      ],
+      [
+        "ord:12",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:16",
+        1
+      ],
+      [
+        "ord:17",
+        1
+      ],
+      [
+        "ord:18",
+        1
+      ],
+      [
+        "ord:19",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ]
+    ],
+    "ui.dll": [
+      [
+        "name:??0CImgEdit@@QAE@H@Z",
+        7
+      ],
+      [
+        "name:??1CImgEdit@@UAE@XZ",
+        7
+      ],
+      [
+        "name:?CheckAutoCenter@CImgDialog@@UAEHXZ",
+        7
+      ],
+      [
+        "name:?CheckFocus@CImgDialog@@MAE_NPAUHWND__@@@Z",
+        7
+      ],
+      [
+        "name:?CopyCtrlImage@CImgCtrl@@MAEXPAVCImage@@0HHHHH@Z",
+        7
+      ],
+      [
+        "name:?Create@CImgDialog@@UAEHIPAVCWnd@@@Z",
+        7
+      ],
+      [
+        "name:?Create@CImgDialog@@UAEHPBDPAVCWnd@@@Z",
+        7
+      ],
+      [
+        "name:?DDX_Control@CXmlDlg@@QAEXPAVCDataExchange@@PBDAAVCWnd@@@Z",
+        7
+      ],
+      [
+        "name:?DemandLoadPage@CImgDialog@@UAEPAV1@H@Z",
+        7
+      ],
+      [
+        "name:?DoBuild@CImgDialog@@MAEXHPAVCImage@@@Z",
+        7
+      ],
+      [
+        "name:?DrawNextAnimFrame@CImgCtrl@@MAEXXZ",
+        7
+      ],
+      [
+        "name:?DrawState@CImgCtrl@@MAEXPAVCDC@@HHH@Z",
+        7
+      ],
+      [
+        "name:?DrawTextA@CImgCtrl@@MAEXPAVCImage@@HAAVCRect@@@Z",
+        7
+      ],
+      [
+        "name:?ExchangeData@CImgDialog@@MAEX_N@Z",
+        7
+      ],
+      [
+        "name:?FindCtrlTemplate@CImgDialog@@UAE_NHPAUDlgCtrlInfo@@@Z",
+        7
+      ]
+    ],
+    "util.dll": [
+      [
+        "ord:109",
+        14
+      ],
+      [
+        "ord:114",
+        14
+      ],
+      [
+        "ord:100",
+        13
+      ],
+      [
+        "ord:210",
+        12
+      ],
+      [
+        "ord:116",
+        11
+      ],
+      [
+        "ord:117",
+        11
+      ],
+      [
+        "ord:119",
+        11
+      ],
+      [
+        "ord:134",
+        11
+      ],
+      [
+        "ord:201",
+        10
+      ],
+      [
+        "ord:135",
+        9
+      ],
+      [
+        "ord:141",
+        9
+      ],
+      [
+        "ord:160",
+        9
+      ],
+      [
+        "ord:87",
+        9
+      ],
+      [
+        "ord:142",
+        8
+      ],
+      [
+        "ord:206",
+        7
+      ]
+    ],
+    "visualfx.dll": [
+      [
+        "ord:29",
+        3
+      ],
+      [
+        "ord:3",
+        2
+      ],
+      [
+        "ord:7",
+        2
+      ],
+      [
+        "ord:1",
+        1
+      ],
+      [
+        "ord:10",
+        1
+      ],
+      [
+        "ord:11",
+        1
+      ],
+      [
+        "ord:12",
+        1
+      ],
+      [
+        "ord:13",
+        1
+      ],
+      [
+        "ord:14",
+        1
+      ],
+      [
+        "ord:15",
+        1
+      ],
+      [
+        "ord:16",
+        1
+      ],
+      [
+        "ord:2",
+        1
+      ],
+      [
+        "ord:21",
+        1
+      ],
+      [
+        "ord:22",
+        1
+      ],
+      [
+        "ord:24",
+        1
+      ]
+    ],
+    "weather.dll": [
+      [
+        "ord:36",
+        9
+      ],
+      [
+        "ord:17",
+        3
+      ],
+      [
+        "ord:37",
+        3
+      ],
+      [
+        "ord:11",
+        2
+      ],
+      [
+        "ord:12",
+        2
+      ],
+      [
+        "ord:13",
+        2
+      ],
+      [
+        "ord:14",
+        2
+      ],
+      [
+        "ord:18",
+        2
+      ],
+      [
+        "ord:19",
+        2
+      ],
+      [
+        "ord:3",
+        2
+      ],
+      [
+        "ord:34",
+        2
+      ],
+      [
+        "ord:35",
+        2
+      ],
+      [
+        "ord:46",
+        2
+      ],
+      [
+        "ord:47",
+        2
+      ],
+      [
+        "ord:64",
+        2
+      ]
+    ],
+    "window.dll": [
+      [
+        "ord:24",
+        9
+      ],
+      [
+        "ord:38",
+        8
+      ],
+      [
+        "ord:23",
+        7
+      ],
+      [
+        "ord:28",
+        4
+      ],
+      [
+        "ord:29",
+        4
+      ],
+      [
+        "ord:14",
+        3
+      ],
+      [
+        "ord:25",
+        3
+      ],
+      [
+        "ord:39",
+        3
+      ],
+      [
+        "ord:45",
+        3
+      ],
+      [
+        "ord:47",
+        3
+      ],
+      [
+        "ord:5",
+        3
+      ],
+      [
+        "ord:8",
+        3
+      ],
+      [
+        "ord:13",
+        2
+      ],
+      [
+        "ord:15",
+        2
+      ],
+      [
+        "ord:16",
+        2
+      ]
+    ],
+    "xuipc.dll": [
+      [
+        "name:XuiDestroyObject",
+        3
+      ],
+      [
+        "name:XuiElementSetBounds",
+        3
+      ],
+      [
+        "name:XuiElementSetFocus",
+        3
+      ],
+      [
+        "name:XuiElementTreeHasFocus",
+        3
+      ],
+      [
+        "name:XuiFindClass",
+        3
+      ],
+      [
+        "name:XuiSendMessage",
+        3
+      ],
+      [
+        "name:XuiSetColorFactor",
+        3
+      ],
+      [
+        "name:XuiCanvasSetHostingWindow",
+        2
+      ],
+      [
+        "name:XuiDynamicCast",
+        2
+      ],
+      [
+        "name:XuiElementAddChild",
+        2
+      ],
+      [
+        "name:XuiElementGetFirstChild",
+        2
+      ],
+      [
+        "name:XuiElementGetFocus",
+        2
+      ],
+      [
+        "name:XuiElementGetNext",
+        2
+      ],
+      [
+        "name:XuiElementGetParent",
+        2
+      ],
+      [
+        "name:XuiElementIsDescendant",
+        2
+      ]
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+; Ordinal-compatible module definition for clean-room util.dll shim
+; Unimplemented ordinals can forward to util_orig.<ord> (e.g. @1 = util_orig.#1 NONAME)
+LIBRARY util
+EXPORTS
+    FSX_QueryInterface                  @1   NONAME
+    FSX_ShowFormattedAlert              @100 NONAME
+    FSX_LatLonAlt_ToMetersOffset        @109 NONAME
+    FSX_MetersToLatLonAlt               @114 NONAME
+    FSX_LatLonAlt_ToDegrees             @116 NONAME
+    FSX_LatLonAlt_AddMetersOffset       @117 NONAME
+    FSX_ParseGUID                       @210 NONAME

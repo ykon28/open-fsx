@@ -1,0 +1,31 @@
+; Ordinal-compatible module definition for clean-room g3d.dll (D3D11 HLSL render-queue shim)
+LIBRARY g3d
+EXPORTS
+    G3D_Init                            @1   NONAME
+    G3D_Deinit                          @2   NONAME
+    G3D_RenderFrame                     @3   NONAME
+    G3D_GetRenderQueueCount             @4   NONAME
+    G3D_SetCameraAttitude               @5   NONAME
+    G3D_SetCameraWorldPos               @6   NONAME
+    G3D_AddRunway                       @7   NONAME
+    G3D_ClearRunways                    @8   NONAME
+    G3D_SetOrigin                       @9   NONAME
+    G3D_AddTaxiway                      @10  NONAME
+    G3D_AddApronPolygon                 @11  NONAME
+    G3D_AddBuildingBox                  @12  NONAME
+    G3D_LoadAircraftMDL                 @13  NONAME
+    G3D_SetAircraftPose                 @14  NONAME
+    G3D_AddShorelineSegment             @15  NONAME
+    G3D_SetChaseCamera                  @16  NONAME
+    G3D_AddAirportBackground            @17  NONAME
+    G3D_SetCameraLookOffset             @18  NONAME
+    G3D_SetAircraftAnimState            @19  NONAME
+    G3D_AddParkingSpot                  @20  NONAME
+    G3D_LoadCockpitMDL                  @21  NONAME
+    G3D_SetCockpitMode                  @22  NONAME
+    G3D_SetCockpitTelemetry             @23  NONAME
+    G3D_RegisterStaticMDL               @24  NONAME
+    G3D_AddStaticMDLPlacement           @25  NONAME
+    G3D_AddGenericBuilding              @26  NONAME
+    G3D_AddWindsock                     @27  NONAME
+    G3D_AddVectorStrip                  @28  NONAME

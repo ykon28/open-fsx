@@ -1,0 +1,19 @@
+; Ordinal-compatible module definition for clean-room sim1.dll
+LIBRARY sim1
+EXPORTS
+    Sim1_Init                           @1   NONAME
+    Sim1_Deinit                         @2   NONAME
+    Sim1_Step                           @3   NONAME
+    Sim1_GetAircraftState               @4   NONAME
+    Sim1_SetControls                    @5   NONAME
+    Sim1_SetPosition                    @6   NONAME
+    Sim1_LoadAircraftConfig             @7   NONAME
+    Sim1_GetAircraftParams              @8   NONAME
+    Sim1_SetGroundElevation             @9   NONAME
+    Sim1_GetOnGround                    @10  NONAME
+    Sim1_SetFlaps                       @11  NONAME
+    Sim1_GetFlaps                       @12  NONAME
+    Sim1_IsStalling                     @13  NONAME
+    Sim1_ConsumeTouchdown               @14  NONAME
+    Sim1_SetBrakes                      @15  NONAME
+    Sim1_SetAirspeed                    @16  NONAME

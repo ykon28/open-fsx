@@ -1,0 +1,1712 @@
+// Clean-room g2d.dll D3D11 backend: CGraphicsDevice + SwapChain + 2D Vector Flight HUD
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <vector>
+#include "fsx_gauge_res.h"
+
+namespace {
+
+struct HudVertex {
+    float x, y;
+    float r, g, b, a;
+};
+
+struct PanelTexVertex {
+    float x, y;
+    float u, v;
+    float r, g, b, a;
+};
+
+struct FSX_CockpitGaugeState {
+    float pitchDeg;
+    float bankDeg;
+    float airspeedKts;
+    float altMeters;
+    float headingDeg;
+    float verticalSpeedFpm;
+    float rpm;
+    float throttle;
+    float flaps;
+    float aileron;
+    float elevator;
+    float rudder;
+    float kollsmanHpa;
+    float headingBugDeg;
+    float sunY;
+    int   brakesOn;
+    int   isStalling;
+    int   masterBat;
+    int   avionicsOn;
+    int   panelLightsOn;
+    int   com1Khz;
+    int   nav1Khz;
+    int   xpdrCode;
+    float obs1Deg, nav1Cdi, nav1Gs, nav1DmeNm;
+    int   nav1ToFrom, nav1HasGs, nav1HasDme;
+    float adfBearingDeg;
+    int   adfKhz, adfValid;
+    char  nav1Ident[8];
+    char  adfIdent[8];
+};
+
+const char* kHudHlsl = R"(
+struct VS_IN {
+    float2 pos : POSITION;
+    float4 col : COLOR;
+};
+struct PS_IN {
+    float4 pos : SV_POSITION;
+    float4 col : COLOR;
+};
+PS_IN VS_Hud(VS_IN input) {
+    PS_IN output;
+    output.pos = float4(input.pos, 0.0f, 1.0f);
+    output.col = input.col;
+    return output;
+}
+float4 PS_Hud(PS_IN input) : SV_TARGET {
+    return input.col;
+}
+)";
+
+const char* kPanelTexHlsl = R"(
+Texture2D g_tex : register(t0);
+SamplerState g_samp : register(s0);
+struct VS_IN {
+    float2 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR;
+};
+struct PS_IN {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR;
+};
+PS_IN VS_PanelTex(VS_IN input) {
+    PS_IN o;
+    o.pos = float4(input.pos, 0.0f, 1.0f);
+    o.uv = input.uv;
+    o.col = input.col;
+    return o;
+}
+float4 PS_PanelTex(PS_IN input) : SV_TARGET {
+    float4 tex = g_tex.Sample(g_samp, input.uv);
+    return float4(tex.rgb * input.col.rgb, tex.a * input.col.a);
+}
+)";
+
+const char* kSgssaaHlsl = R"(
+Texture2DMS<float4, 4> g_msaaTex : register(t0);
+struct PS_RESOLVE_IN {
+    float4 pos : SV_POSITION;
+};
+PS_RESOLVE_IN VS_Resolve(uint vid : SV_VertexID) {
+    PS_RESOLVE_IN o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * 2.0f - 1.0f, 0.0f, 1.0f);
+    return o;
+}
+float4 PS_Resolve(PS_RESOLVE_IN i) : SV_TARGET {
+    // 4x MSAA + 4x SGSSAA hardware sparse-grid subpixel resolve
+    int2 coord = int2(i.pos.xy);
+    float4 c = g_msaaTex.Load(coord, 0)
+             + g_msaaTex.Load(coord, 1)
+             + g_msaaTex.Load(coord, 2)
+             + g_msaaTex.Load(coord, 3);
+    return c * 0.25f;
+}
+)";
+
+constexpr UINT kMaxHudVertices = 16384;
+constexpr UINT kMaxPanelTriVertices = 24576;
+
+void push_line(std::vector<HudVertex>& v, float x0, float y0, float x1, float y1,
+               float r, float g, float b, float a) {
+    if (v.size() + 2 > kMaxHudVertices) return;
+    v.push_back({x0, y0, r, g, b, a});
+    v.push_back({x1, y1, r, g, b, a});
+}
+
+void push_tri(std::vector<HudVertex>& t, float x0, float y0, float x1, float y1, float x2, float y2,
+              float r, float g, float b, float a) {
+    if (t.size() + 3 > kMaxPanelTriVertices) return;
+    t.push_back({x0, y0, r, g, b, a});
+    t.push_back({x1, y1, r, g, b, a});
+    t.push_back({x2, y2, r, g, b, a});
+}
+
+void push_quad(std::vector<HudVertex>& t, float x0, float y0, float x1, float y1,
+               float r, float g, float b, float a) {
+    push_tri(t, x0, y0, x1, y0, x1, y1, r, g, b, a);
+    push_tri(t, x0, y0, x1, y1, x0, y1, r, g, b, a);
+}
+
+// 14-segment + simple stroke glyphs for panel labels & radio readouts
+void push_panel_char(std::vector<HudVertex>& v, char ch, float cx, float cy, float w, float h,
+                     float r, float g, float b, float a) {
+    if (ch >= '0' && ch <= '9') {
+        static const uint8_t kSegs[10] = {0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
+        uint8_t mask = kSegs[ch - '0'];
+        float x0 = cx, x1 = cx + w;
+        float y0 = cy, ym = cy + h * 0.5f, y1 = cy + h;
+        if (mask & 0x01) push_line(v, x0, y1, x1, y1, r, g, b, a);
+        if (mask & 0x02) push_line(v, x1, ym, x1, y1, r, g, b, a);
+        if (mask & 0x04) push_line(v, x1, y0, x1, ym, r, g, b, a);
+        if (mask & 0x08) push_line(v, x0, y0, x1, y0, r, g, b, a);
+        if (mask & 0x10) push_line(v, x0, y0, x0, ym, r, g, b, a);
+        if (mask & 0x20) push_line(v, x0, ym, x0, y1, r, g, b, a);
+        if (mask & 0x40) push_line(v, x0, ym, x1, ym, r, g, b, a);
+        return;
+    }
+    float x0 = cx, xm = cx + w * 0.5f, x1 = cx + w;
+    float y0 = cy, ym = cy + h * 0.5f, y1 = cy + h;
+    switch (ch) {
+    case '-': push_line(v, x0, ym, x1, ym, r, g, b, a); break;
+    case '+': push_line(v, x0, ym, x1, ym, r, g, b, a); push_line(v, xm, y0 + h * 0.15f, xm, y1 - h * 0.15f, r, g, b, a); break;
+    case '.': push_line(v, xm, y0, xm + w * 0.15f, y0 + h * 0.10f, r, g, b, a); break;
+    case ':': push_line(v, xm, y0 + h * 0.25f, xm, y0 + h * 0.35f, r, g, b, a); push_line(v, xm, y0 + h * 0.65f, xm, y0 + h * 0.75f, r, g, b, a); break;
+    case 'N': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1, y0, r, g, b, a); push_line(v, x1, y0, x1, y1, r, g, b, a); break;
+    case 'E': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, x0, ym, x1 * 0.99f, ym, r, g, b, a); push_line(v, x0, y0, x1, y0, r, g, b, a); break;
+    case 'S': push_line(v, x1, y1, x0, y1, r, g, b, a); push_line(v, x0, y1, x0, ym, r, g, b, a); push_line(v, x0, ym, x1, ym, r, g, b, a); push_line(v, x1, ym, x1, y0, r, g, b, a); push_line(v, x1, y0, x0, y0, r, g, b, a); break;
+    case 'W': push_line(v, x0, y1, x0 + w * 0.25f, y0, r, g, b, a); push_line(v, x0 + w * 0.25f, y0, xm, ym, r, g, b, a); push_line(v, xm, ym, x0 + w * 0.75f, y0, r, g, b, a); push_line(v, x0 + w * 0.75f, y0, x1, y1, r, g, b, a); break;
+    case 'A': push_line(v, x0, y0, xm, y1, r, g, b, a); push_line(v, xm, y1, x1, y0, r, g, b, a); push_line(v, x0 + w * 0.2f, ym, x1 - w * 0.2f, ym, r, g, b, a); break;
+    case 'B': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, x1, y1, x1, y0, r, g, b, a); push_line(v, x0, y0, x1, y0, r, g, b, a); push_line(v, x0, ym, x1, ym, r, g, b, a); break;
+    case 'C': push_line(v, x1, y1, x0, y1, r, g, b, a); push_line(v, x0, y1, x0, y0, r, g, b, a); push_line(v, x0, y0, x1, y0, r, g, b, a); break;
+    case 'D': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1 - w * 0.2f, y1, r, g, b, a); push_line(v, x1 - w * 0.2f, y1, x1, ym, r, g, b, a); push_line(v, x1, ym, x1 - w * 0.2f, y0, r, g, b, a); push_line(v, x1 - w * 0.2f, y0, x0, y0, r, g, b, a); break;
+    case 'F': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, x0, ym, x1, ym, r, g, b, a); break;
+    case 'G': push_line(v, x1, y1, x0, y1, r, g, b, a); push_line(v, x0, y1, x0, y0, r, g, b, a); push_line(v, x0, y0, x1, y0, r, g, b, a); push_line(v, x1, y0, x1, ym, r, g, b, a); push_line(v, xm, ym, x1, ym, r, g, b, a); break;
+    case 'H': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x1, y0, x1, y1, r, g, b, a); push_line(v, x0, ym, x1, ym, r, g, b, a); break;
+    case 'I': push_line(v, xm, y0, xm, y1, r, g, b, a); push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, x0, y0, x1, y0, r, g, b, a); break;
+    case 'K': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x1, y1, x0, ym, r, g, b, a); push_line(v, x0, ym, x1, y0, r, g, b, a); break;
+    case 'L': push_line(v, x0, y1, x0, y0, r, g, b, a); push_line(v, x0, y0, x1, y0, r, g, b, a); break;
+    case 'M': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, xm, ym, r, g, b, a); push_line(v, xm, ym, x1, y1, r, g, b, a); push_line(v, x1, y1, x1, y0, r, g, b, a); break;
+    case 'O': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, x1, y1, x1, y0, r, g, b, a); push_line(v, x1, y0, x0, y0, r, g, b, a); break;
+    case 'P': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, x1, y1, x1, ym, r, g, b, a); push_line(v, x1, ym, x0, ym, r, g, b, a); break;
+    case 'R': push_line(v, x0, y0, x0, y1, r, g, b, a); push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, x1, y1, x1, ym, r, g, b, a); push_line(v, x1, ym, x0, ym, r, g, b, a); push_line(v, x0, ym, x1, y0, r, g, b, a); break;
+    case 'T': push_line(v, x0, y1, x1, y1, r, g, b, a); push_line(v, xm, y0, xm, y1, r, g, b, a); break;
+    case 'U': push_line(v, x0, y1, x0, y0, r, g, b, a); push_line(v, x0, y0, x1, y0, r, g, b, a); push_line(v, x1, y0, x1, y1, r, g, b, a); break;
+    case 'V': push_line(v, x0, y1, xm, y0, r, g, b, a); push_line(v, xm, y0, x1, y1, r, g, b, a); break;
+    case 'X': push_line(v, x0, y0, x1, y1, r, g, b, a); push_line(v, x0, y1, x1, y0, r, g, b, a); break;
+    case 'Y': push_line(v, x0, y1, xm, ym, r, g, b, a); push_line(v, x1, y1, xm, ym, r, g, b, a); push_line(v, xm, ym, xm, y0, r, g, b, a); break;
+    default: break;
+    }
+}
+
+void push_panel_str(std::vector<HudVertex>& v, const char* s, float x, float y, float w, float h,
+                    float r, float g, float b, float a) {
+    float dx = w * 1.40f;
+    for (int i = 0; s[i] != '\0'; ++i) {
+        push_panel_char(v, s[i], x + i * dx, y, w, h, r, g, b, a);
+    }
+}
+
+ID3D11ShaderResourceView* load_bmp_colorkey_srv(ID3D11Device* dev, const char* path) {
+    if (!dev || !path) return nullptr;
+    FILE* f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 54) { fclose(f); return nullptr; }
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    fread(buf.data(), 1, buf.size(), f);
+    fclose(f);
+    if (buf[0] != 'B' || buf[1] != 'M') return nullptr;
+
+    uint32_t dataOff = 0, dibSz = 0;
+    int32_t w = 0, h = 0;
+    uint16_t bpp = 0;
+    uint32_t comp = 0;
+    memcpy(&dataOff, &buf[10], 4);
+    memcpy(&dibSz, &buf[14], 4);
+    memcpy(&w, &buf[18], 4);
+    memcpy(&h, &buf[22], 4);
+    memcpy(&bpp, &buf[28], 2);
+    memcpy(&comp, &buf[30], 4);
+    if (w <= 0 || h == 0 || comp != 0 || dataOff >= buf.size()) return nullptr;
+    bool topDown = (h < 0);
+    uint32_t absH = static_cast<uint32_t>(topDown ? -h : h);
+    uint32_t absW = static_cast<uint32_t>(w);
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(absW) * absH * 4, 0);
+    if (bpp == 8) {
+        uint32_t palOff = 14 + dibSz;
+        uint32_t stride = (absW + 3u) & ~3u;
+        for (uint32_t y = 0; y < absH; ++y) {
+            uint32_t srcY = topDown ? y : (absH - 1u - y);
+            size_t rowOff = dataOff + static_cast<size_t>(srcY) * stride;
+            if (rowOff + absW > buf.size()) continue;
+            for (uint32_t x = 0; x < absW; ++x) {
+                uint8_t idx = buf[rowOff + x];
+                size_t pOff = palOff + static_cast<size_t>(idx) * 4u;
+                uint8_t b = (pOff + 3 <= buf.size()) ? buf[pOff + 0] : 0;
+                uint8_t g = (pOff + 3 <= buf.size()) ? buf[pOff + 1] : 0;
+                uint8_t r = (pOff + 3 <= buf.size()) ? buf[pOff + 2] : 0;
+                size_t dst = (static_cast<size_t>(y) * absW + x) * 4u;
+                rgba[dst + 0] = r;
+                rgba[dst + 1] = g;
+                rgba[dst + 2] = b;
+                rgba[dst + 3] = (r <= 2 && g <= 2 && b <= 2) ? 0 : 255;
+            }
+        }
+    } else if (bpp == 24 || bpp == 32) {
+        uint32_t bytesPerPx = bpp / 8u;
+        uint32_t stride = (absW * bytesPerPx + 3u) & ~3u;
+        for (uint32_t y = 0; y < absH; ++y) {
+            uint32_t srcY = topDown ? y : (absH - 1u - y);
+            size_t rowOff = dataOff + static_cast<size_t>(srcY) * stride;
+            if (rowOff + absW * bytesPerPx > buf.size()) continue;
+            for (uint32_t x = 0; x < absW; ++x) {
+                size_t sOff = rowOff + static_cast<size_t>(x) * bytesPerPx;
+                uint8_t b = buf[sOff + 0];
+                uint8_t g = buf[sOff + 1];
+                uint8_t r = buf[sOff + 2];
+                size_t dst = (static_cast<size_t>(y) * absW + x) * 4u;
+                rgba[dst + 0] = r;
+                rgba[dst + 1] = g;
+                rgba[dst + 2] = b;
+                rgba[dst + 3] = (r <= 2 && g <= 2 && b <= 2) ? 0 : 255;
+            }
+        }
+    } else {
+        return nullptr;
+    }
+
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = absW;
+    td.Height = absH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd = {rgba.data(), absW * 4u, 0};
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, &sd, &tex)) || !tex) return nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    dev->CreateShaderResourceView(tex, nullptr, &srv);
+    tex->Release();
+    return srv;
+}
+
+void push_rot_line(std::vector<HudVertex>& v, float x0, float y0, float x1, float y1,
+                   float sinA, float cosA, float aspect,
+                   float r, float g, float b, float a) {
+    // Rotate in square space then scale X by 1/aspect for undistorted NDC
+    float rx0 = (x0 * cosA - y0 * sinA) / aspect;
+    float ry0 = (x0 * sinA + y0 * cosA);
+    float rx1 = (x1 * cosA - y1 * sinA) / aspect;
+    float ry1 = (x1 * sinA + y1 * cosA);
+    push_line(v, rx0, ry0, rx1, ry1, r, g, b, a);
+}
+
+// 7-segment vector digit (0..9) + '-' for crisp HUD readouts
+void push_char(std::vector<HudVertex>& v, char ch, float cx, float cy, float w, float h,
+               float r, float g, float b, float a) {
+    static const uint8_t kSegs[10] = {
+        0x3F, // 0: a b c d e f
+        0x06, // 1: b c
+        0x5B, // 2: a b d e g
+        0x4F, // 3: a b c d g
+        0x66, // 4: b c f g
+        0x6D, // 5: a c d f g
+        0x7D, // 6: a c d e f g
+        0x07, // 7: a b c
+        0x7F, // 8: a b c d e f g
+        0x6F  // 9: a b c d f g
+    };
+    if (ch == '-') {
+        push_line(v, cx, cy + h * 0.5f, cx + w, cy + h * 0.5f, r, g, b, a);
+        return;
+    }
+    if (ch < '0' || ch > '9') return;
+    uint8_t mask = kSegs[ch - '0'];
+    float x0 = cx, x1 = cx + w;
+    float y0 = cy, ym = cy + h * 0.5f, y1 = cy + h;
+    if (mask & 0x01) push_line(v, x0, y1, x1, y1, r, g, b, a); // a (top)
+    if (mask & 0x02) push_line(v, x1, ym, x1, y1, r, g, b, a); // b (top-right)
+    if (mask & 0x04) push_line(v, x1, y0, x1, ym, r, g, b, a); // c (bot-right)
+    if (mask & 0x08) push_line(v, x0, y0, x1, y0, r, g, b, a); // d (bottom)
+    if (mask & 0x10) push_line(v, x0, y0, x0, ym, r, g, b, a); // e (bot-left)
+    if (mask & 0x20) push_line(v, x0, ym, x0, y1, r, g, b, a); // f (top-left)
+    if (mask & 0x40) push_line(v, x0, ym, x1, ym, r, g, b, a); // g (middle)
+}
+
+void push_number(std::vector<HudVertex>& v, int val, float x, float y, float w, float h,
+                 float r, float g, float b, float a) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", val);
+    float dx = w * 1.45f;
+    for (int i = 0; buf[i] != '\0'; ++i) {
+        push_char(v, buf[i], x + i * dx, y, w, h, r, g, b, a);
+    }
+}
+
+class CGraphicsDeviceD3D11 {
+public:
+    virtual void __stdcall Slot0() {}
+    virtual void __stdcall Slot1() {}
+    virtual int  __stdcall Slot2_BackendQuery() { return m_initialized ? 1 : 0; }
+    virtual void __stdcall Slot3() {}
+    virtual int  __stdcall Slot4_GetStatus() { return m_initialized ? 0 : -1; }
+    virtual void __stdcall Slot5() {}
+    virtual void __stdcall Slot6() {}
+    virtual void __stdcall Slot7() {}
+    virtual void __stdcall Slot8() {}
+    virtual void __stdcall Slot9() {}
+    virtual void __stdcall Slot10() {}
+    virtual void __stdcall Slot11() {}
+    virtual void __stdcall Slot12() {}
+    virtual void __stdcall Slot13() {}
+    virtual void __stdcall Slot14() {}
+
+    // Slot 15 (+0x3c): Shutdown()
+    virtual void __stdcall Shutdown() {
+        releaseResolveResources();
+        releasePanelResources();
+        releaseHudResources();
+        releaseRenderTargets();
+        if (m_swapChain) { m_swapChain->Release(); m_swapChain = nullptr; }
+        if (m_context) {
+            m_context->ClearState();
+            m_context->Release();
+            m_context = nullptr;
+        }
+        if (m_device) { m_device->Release(); m_device = nullptr; }
+        if (m_dxgiFactory) { m_dxgiFactory->Release(); m_dxgiFactory = nullptr; }
+        m_hwnd = nullptr;
+        m_initialized = false;
+    }
+
+    // Slot 16 (+0x40): Init()
+    virtual int __stdcall Init() {
+        if (m_initialized) return 0;
+
+        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&m_dxgiFactory));
+        if (FAILED(hr)) m_dxgiFactory = nullptr;
+
+        const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0
+        };
+
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            &m_device, &m_featureLevel, &m_context);
+
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+                levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                &m_device, &m_featureLevel, &m_context);
+        }
+
+        if (FAILED(hr) || !m_device || !m_context) {
+            Shutdown();
+            return -1;
+        }
+
+        m_initialized = true;
+        return 0;
+    }
+
+    // Slot 17 (+0x44): Present hook
+    virtual void __stdcall Slot17_PresentHook() { Present(0); }
+
+    // Slot 18 (+0x48): Scalar deleting destructor
+    virtual void __stdcall Destroy(uint32_t flags) {
+        Shutdown();
+        if (flags & 1) delete this;
+    }
+
+    virtual void __stdcall Slot19_Reset() {}
+    virtual ~CGraphicsDeviceD3D11() { Shutdown(); }
+
+    int AttachWindow(HWND hwnd, uint32_t width, uint32_t height) {
+        if (!m_initialized && Init() != 0) return -1;
+        if (!hwnd || !m_dxgiFactory || !m_device) return -1;
+        if (width == 0) width = 1280;
+        if (height == 0) height = 720;
+
+        releaseRenderTargets();
+        if (m_swapChain) { m_swapChain->Release(); m_swapChain = nullptr; }
+
+        DXGI_SWAP_CHAIN_DESC scDesc = {};
+        scDesc.BufferCount = 1;
+        scDesc.BufferDesc.Width = width;
+        scDesc.BufferDesc.Height = height;
+        scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        scDesc.BufferDesc.RefreshRate.Numerator = 60;
+        scDesc.BufferDesc.RefreshRate.Denominator = 1;
+        scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scDesc.OutputWindow = hwnd;
+        scDesc.SampleDesc.Count = 1;
+        scDesc.Windowed = TRUE;
+        scDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+        HRESULT hr = m_dxgiFactory->CreateSwapChain(m_device, &scDesc, &m_swapChain);
+        if (FAILED(hr) || !m_swapChain) return -1;
+
+        m_hwnd = hwnd;
+        return createRenderTargets(width, height);
+    }
+
+    int Resize(uint32_t width, uint32_t height) {
+        if (!m_swapChain || width == 0 || height == 0) return -1;
+        releaseRenderTargets();
+        if (FAILED(m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return -1;
+        return createRenderTargets(width, height);
+    }
+
+    int BeginFrame(float r, float g, float b, float a) {
+        if (!m_context || !m_rtv) return -1;
+        const float color[4] = {r, g, b, a};
+        ID3D11RenderTargetView* targetRtv = m_ssaaRtv ? m_ssaaRtv : m_rtv;
+        m_context->OMSetRenderTargets(1, &targetRtv, m_dsv);
+        m_context->ClearRenderTargetView(targetRtv, color);
+        if (m_dsv) {
+            m_context->ClearDepthStencilView(m_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        }
+        D3D11_VIEWPORT vp = {0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f};
+        m_context->RSSetViewports(1, &vp);
+        return 0;
+    }
+
+    int DrawHUD(float pitchDeg, float bankDeg, float iasKts, float altMeters, float headingDeg, float vsiFpm) {
+        if (!m_initialized || !m_context || !m_rtv) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+
+        std::vector<HudVertex> v;
+        v.reserve(512);
+
+        if (!m_gauges.loaded && m_device) {
+            char fsxRoot[MAX_PATH] = {};
+            DWORD rn = GetEnvironmentVariableA("FSX_ROOT", fsxRoot, sizeof(fsxRoot));
+            if (rn == 0 || rn >= sizeof(fsxRoot)) {
+                _snprintf_s(fsxRoot, sizeof(fsxRoot), _TRUNCATE, "C:\\Program Files (x86)\\Steam\\steamapps\\common\\FSX");
+            }
+            m_gauges.load(m_device, fsxRoot);
+        }
+
+        const float aspect = (m_height > 0) ? (static_cast<float>(m_width) / static_cast<float>(m_height)) : (16.0f / 9.0f);
+        const float hr = 0.15f, hg = 0.98f, hb = 0.35f, ha = 0.92f; // Classic HUD green
+        const float ar = 1.00f, ag = 0.85f, ab = 0.25f, aa = 0.95f; // Amber bore-sight
+
+        // 1. Artificial Horizon & Pitch Ladder (centered, rotated by -bankDeg)
+        const float bankRad = -bankDeg * (3.14159265f / 180.0f);
+        const float sinB = sinf(bankRad), cosB = cosf(bankRad);
+        const float pitchShift = -pitchDeg * 0.018f;
+
+        // Horizon bar (0 deg)
+        push_rot_line(v, -0.35f, pitchShift, -0.08f, pitchShift, sinB, cosB, aspect, hr, hg, hb, ha);
+        push_rot_line(v,  0.08f, pitchShift,  0.35f, pitchShift, sinB, cosB, aspect, hr, hg, hb, ha);
+
+        // +/-5, +/-10 deg pitch rungs
+        for (int deg = -10; deg <= 10; deg += 5) {
+            if (deg == 0) continue;
+            float py = pitchShift + deg * 0.018f;
+            if (py > 0.48f || py < -0.48f) continue;
+            float halfW = (deg % 10 == 0) ? 0.16f : 0.10f;
+            push_rot_line(v, -halfW, py, -0.05f, py, sinB, cosB, aspect, hr, hg, hb, 0.75f);
+            push_rot_line(v,  0.05f, py,  halfW, py, sinB, cosB, aspect, hr, hg, hb, 0.75f);
+        }
+
+        // 2. Fixed Aircraft Waterline / Bore-sight
+        push_line(v, -0.06f / aspect, 0.0f, -0.02f / aspect, 0.0f, ar, ag, ab, aa);
+        push_line(v, -0.02f / aspect, 0.0f,  0.0f, -0.02f,          ar, ag, ab, aa);
+        push_line(v,  0.0f, -0.02f,          0.02f / aspect, 0.0f,  ar, ag, ab, aa);
+        push_line(v,  0.02f / aspect, 0.0f,  0.06f / aspect, 0.0f,  ar, ag, ab, aa);
+
+        // 3. Left Airspeed Tape & Digital Readout (knots)
+        push_line(v, -0.58f, -0.35f, -0.58f, 0.35f, hr, hg, hb, ha);
+        for (int t = -3; t <= 3; ++t) {
+            float ty = t * 0.10f;
+            push_line(v, -0.58f, ty, -0.55f, ty, hr, hg, hb, 0.7f);
+        }
+        push_line(v, -0.76f, -0.045f, -0.59f, -0.045f, hr, hg, hb, ha);
+        push_line(v, -0.59f, -0.045f, -0.59f,  0.045f, hr, hg, hb, ha);
+        push_line(v, -0.59f,  0.045f, -0.76f,  0.045f, hr, hg, hb, ha);
+        push_line(v, -0.76f,  0.045f, -0.76f, -0.045f, hr, hg, hb, ha);
+        push_number(v, static_cast<int>(iasKts + 0.5f), -0.74f, -0.025f, 0.022f, 0.050f, hr, hg, hb, ha);
+
+        // 4. Right Altitude Tape & Digital Readout (meters) + VSI bar
+        push_line(v, 0.58f, -0.35f, 0.58f, 0.35f, hr, hg, hb, ha);
+        for (int t = -3; t <= 3; ++t) {
+            float ty = t * 0.10f;
+            push_line(v, 0.55f, ty, 0.58f, ty, hr, hg, hb, 0.7f);
+        }
+        push_line(v, 0.59f, -0.045f, 0.79f, -0.045f, hr, hg, hb, ha);
+        push_line(v, 0.79f, -0.045f, 0.79f,  0.045f, hr, hg, hb, ha);
+        push_line(v, 0.79f,  0.045f, 0.59f,  0.045f, hr, hg, hb, ha);
+        push_line(v, 0.59f,  0.045f, 0.59f, -0.045f, hr, hg, hb, ha);
+        push_number(v, static_cast<int>(altMeters + 0.5f), 0.61f, -0.025f, 0.022f, 0.050f, hr, hg, hb, ha);
+
+        float vsiNorm = vsiFpm / 2000.0f;
+        if (vsiNorm > 0.3f) vsiNorm = 0.3f;
+        if (vsiNorm < -0.3f) vsiNorm = -0.3f;
+        push_line(v, 0.82f, 0.0f, 0.82f, vsiNorm, ar, ag, ab, aa);
+
+        // 5. Top Heading Compass Tape & Digital Readout
+        push_line(v, -0.30f, 0.72f, 0.30f, 0.72f, hr, hg, hb, ha);
+        push_line(v,  0.0f,  0.72f, 0.0f,  0.68f, ar, ag, ab, aa);
+        push_line(v, -0.09f, 0.76f, 0.09f, 0.76f, hr, hg, hb, ha);
+        push_line(v,  0.09f, 0.76f, 0.09f, 0.85f, hr, hg, hb, ha);
+        push_line(v,  0.09f, 0.85f,-0.09f, 0.85f, hr, hg, hb, ha);
+        push_line(v, -0.09f, 0.85f,-0.09f, 0.76f, hr, hg, hb, ha);
+        int hdgInt = (static_cast<int>(headingDeg + 0.5f) % 360 + 360) % 360;
+        push_number(v, hdgInt, -0.06f, 0.78f, 0.022f, 0.050f, hr, hg, hb, ha);
+
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(m_context->Map(m_hudVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return -1;
+        memcpy(mapped.pData, v.data(), v.size() * sizeof(HudVertex));
+        m_context->Unmap(m_hudVb, 0);
+
+        UINT stride = sizeof(HudVertex);
+        UINT offset = 0;
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->IASetInputLayout(m_hudLayout);
+        m_context->IASetVertexBuffers(0, 1, &m_hudVb, &stride, &offset);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        m_context->OMSetDepthStencilState(m_hudDs, 0);
+        m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+        m_context->VSSetShader(m_hudVs, nullptr, 0);
+        m_context->PSSetShader(m_hudPs, nullptr, 0);
+        m_context->Draw(static_cast<UINT>(v.size()), 0);
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        return 0;
+    }
+
+    int Present(uint32_t syncInterval) {
+        if (!m_swapChain) return -1;
+        if (m_ssaaSrv && m_rtv) {
+            if (!m_resolveReady) initResolveResources();
+            if (m_resolveReady) {
+                D3D11_VIEWPORT vp = {0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f};
+                m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+                m_context->RSSetViewports(1, &vp);
+                m_context->IASetInputLayout(nullptr);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->OMSetDepthStencilState(m_hudDs, 0);
+                m_context->VSSetShader(m_resolveVs, nullptr, 0);
+                m_context->PSSetShader(m_resolvePs, nullptr, 0);
+                m_context->PSSetShaderResources(0, 1, &m_ssaaSrv);
+                m_context->Draw(3, 0);
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                m_context->PSSetShaderResources(0, 1, &nullSrv);
+            }
+        }
+        return SUCCEEDED(m_swapChain->Present(syncInterval, 0)) ? 0 : -1;
+    }
+
+    ID3D11Device*        GetD3D11Device() const { return m_device; }
+    ID3D11DeviceContext* GetD3D11Context() const { return m_context; }
+
+    int LoadCockpitPanel(const char* dayBmpPath, const char* nightBmpPath) {
+        if (!m_initialized || !m_device) return -1;
+        if (!m_panelReady && initPanelResources() != 0) return -1;
+        if (m_panelDaySrv)   { m_panelDaySrv->Release();   m_panelDaySrv = nullptr; }
+        if (m_panelNightSrv) { m_panelNightSrv->Release(); m_panelNightSrv = nullptr; }
+        if (dayBmpPath && dayBmpPath[0])     m_panelDaySrv   = load_bmp_colorkey_srv(m_device, dayBmpPath);
+        if (nightBmpPath && nightBmpPath[0]) m_panelNightSrv = load_bmp_colorkey_srv(m_device, nightBmpPath);
+        return (m_panelDaySrv || m_panelNightSrv) ? 0 : -1;
+    }
+
+    int MapClientToPanel(int clientX, int clientY, float* outX640, float* outY480) const {
+        if (m_width == 0 || m_height == 0) return 0;
+        const float aspect = static_cast<float>(m_width) / static_cast<float>(m_height);
+        float panelHalfW = (4.0f / 3.0f) / aspect;
+        if (panelHalfW > 1.0f) panelHalfW = 1.0f;
+        float ndcX = (static_cast<float>(clientX) / static_cast<float>(m_width)) * 2.0f - 1.0f;
+        float ndcY = 1.0f - (static_cast<float>(clientY) / static_cast<float>(m_height)) * 2.0f;
+        float px = ((ndcX + panelHalfW) / (2.0f * panelHalfW)) * 640.0f;
+        float py = ((1.0f - ndcY) * 0.5f) * 480.0f;
+        if (outX640) *outX640 = px;
+        if (outY480) *outY480 = py;
+        return (px >= 0.0f && px <= 640.0f && py >= 0.0f && py <= 480.0f) ? 1 : 0;
+    }
+
+    int DrawCockpitPanel(const FSX_CockpitGaugeState* st) {
+        if (!m_initialized || !m_context || !m_rtv || !st) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+        if (!m_panelReady && initPanelResources() != 0) return -1;
+        if (m_panelRs) m_context->RSSetState(m_panelRs);
+
+        if (!m_gauges.loaded && m_device) {
+            char fsxRoot[MAX_PATH] = {};
+            DWORD rn = GetEnvironmentVariableA("FSX_ROOT", fsxRoot, sizeof(fsxRoot));
+            if (rn == 0 || rn >= sizeof(fsxRoot)) {
+                _snprintf_s(fsxRoot, sizeof(fsxRoot), _TRUNCATE, "C:\\Program Files (x86)\\Steam\\steamapps\\common\\FSX");
+            }
+            m_gauges.load(m_device, fsxRoot);
+        }
+
+        const float aspect = (m_height > 0) ? (static_cast<float>(m_width) / static_cast<float>(m_height)) : (16.0f / 9.0f);
+        float panelHalfW = (4.0f / 3.0f) / aspect;
+        if (panelHalfW > 1.0f) panelHalfW = 1.0f;
+        auto toX = [&](float px640) -> float { return -panelHalfW + (px640 / 640.0f) * (2.0f * panelHalfW); };
+        auto toY = [&](float py480) -> float { return 1.0f - (py480 / 480.0f) * 2.0f; };
+        auto toDX = [&](float dx640) -> float { return (dx640 / 640.0f) * (2.0f * panelHalfW); };
+        auto toDY = [&](float dy480) -> float { return (dy480 / 480.0f) * 2.0f; };
+
+        const float blendFactor[4] = {0, 0, 0, 0};
+        UINT strideHud = sizeof(HudVertex);
+        UINT offset = 0;
+
+        // 0. Draw side trim below glare-shield if viewport is wider than 4:3
+        std::vector<HudVertex> t;
+        std::vector<HudVertex> v;
+        t.reserve(4096);
+        v.reserve(4096);
+
+        bool nightMode = (st->panelLightsOn != 0) || (st->sunY < 0.05f);
+        float bgLum = nightMode ? (st->panelLightsOn ? 0.55f : 0.25f) : (0.55f + 0.45f * (st->sunY > 0.0f ? (st->sunY < 1.0f ? st->sunY : 1.0f) : 0.0f));
+        float litR = st->panelLightsOn ? 1.00f : 0.95f;
+        float litG = st->panelLightsOn ? 0.82f : 0.95f;
+        float litB = st->panelLightsOn ? 0.58f : 0.95f;
+
+        if (panelHalfW < 0.999f) {
+            float trimR = 0.06f * bgLum, trimG = 0.07f * bgLum, trimB = 0.08f * bgLum;
+            push_quad(t, -1.0f, -1.0f, -panelHalfW, toY(152.0f), trimR, trimG, trimB, 1.0f);
+            push_quad(t,  panelHalfW, -1.0f, 1.0f, toY(152.0f), trimR, trimG, trimB, 1.0f);
+        }
+
+        // 1. Draw real Cessna 172 2D Panel Background BMP (with black windshield cutout A=0)
+        ID3D11ShaderResourceView* bgSrv = (st->panelLightsOn && m_panelNightSrv) ? m_panelNightSrv : m_panelDaySrv;
+        if (bgSrv && m_panelTexVb) {
+            PanelTexVertex q[6] = {
+                {-panelHalfW,  1.0f, 0.0f, 0.0f, bgLum, bgLum, bgLum, 1.0f},
+                { panelHalfW,  1.0f, 1.0f, 0.0f, bgLum, bgLum, bgLum, 1.0f},
+                { panelHalfW, -1.0f, 1.0f, 1.0f, bgLum, bgLum, bgLum, 1.0f},
+                {-panelHalfW,  1.0f, 0.0f, 0.0f, bgLum, bgLum, bgLum, 1.0f},
+                { panelHalfW, -1.0f, 1.0f, 1.0f, bgLum, bgLum, bgLum, 1.0f},
+                {-panelHalfW, -1.0f, 0.0f, 1.0f, bgLum, bgLum, bgLum, 1.0f},
+            };
+            D3D11_MAPPED_SUBRESOURCE mTex = {};
+            if (SUCCEEDED(m_context->Map(m_panelTexVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mTex))) {
+                memcpy(mTex.pData, q, sizeof(q));
+                m_context->Unmap(m_panelTexVb, 0);
+                UINT texStride = sizeof(PanelTexVertex);
+                m_context->IASetInputLayout(m_panelTexLayout);
+                m_context->IASetVertexBuffers(0, 1, &m_panelTexVb, &texStride, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->OMSetDepthStencilState(m_hudDs, 0);
+                m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+                m_context->VSSetShader(m_panelTexVs, nullptr, 0);
+                m_context->PSSetShader(m_panelTexPs, nullptr, 0);
+                m_context->PSSetShaderResources(0, 1, &bgSrv);
+                m_context->PSSetSamplers(0, 1, &m_panelSamp);
+                m_context->Draw(6, 0);
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                m_context->PSSetShaderResources(0, 1, &nullSrv);
+            }
+        }
+
+        // Helper lambdas for textured FSX gauge bitmaps & rotated needles in 640x480 space
+        const float kPi = 3.14159265f;
+        auto drawRotTexQuad = [&](const FSXGaugeTex& tex, float cx640, float cy480, float w640, float h480,
+                                  float pivU, float pivV, float rotDeg, float r, float g, float b, float a) {
+            if (!tex.srv || !m_panelTexVb) return;
+            float rad = rotDeg * (kPi / 180.0f);
+            float cs = cosf(rad), sn = sinf(rad);
+            float x0 = -pivU * w640, x1 = (1.0f - pivU) * w640;
+            float y0 = -pivV * h480, y1 = (1.0f - pivV) * h480;
+            auto rotX = [&](float lx, float ly) -> float { return toX(cx640 + lx * cs - ly * sn); };
+            auto rotY = [&](float lx, float ly) -> float { return toY(cy480 + lx * sn + ly * cs); };
+            PanelTexVertex q[6] = {
+                {rotX(x0, y0), rotY(x0, y0), 0.0f, 0.0f, r, g, b, a},
+                {rotX(x1, y0), rotY(x1, y0), 1.0f, 0.0f, r, g, b, a},
+                {rotX(x1, y1), rotY(x1, y1), 1.0f, 1.0f, r, g, b, a},
+                {rotX(x0, y0), rotY(x0, y0), 0.0f, 0.0f, r, g, b, a},
+                {rotX(x1, y1), rotY(x1, y1), 1.0f, 1.0f, r, g, b, a},
+                {rotX(x0, y1), rotY(x0, y1), 0.0f, 1.0f, r, g, b, a},
+            };
+            D3D11_MAPPED_SUBRESOURCE mTex = {};
+            if (SUCCEEDED(m_context->Map(m_panelTexVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mTex))) {
+                memcpy(mTex.pData, q, sizeof(q));
+                m_context->Unmap(m_panelTexVb, 0);
+                UINT texStride = sizeof(PanelTexVertex);
+                m_context->IASetInputLayout(m_panelTexLayout);
+                m_context->IASetVertexBuffers(0, 1, &m_panelTexVb, &texStride, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->OMSetDepthStencilState(m_hudDs, 0);
+                m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+                m_context->VSSetShader(m_panelTexVs, nullptr, 0);
+                m_context->PSSetShader(m_panelTexPs, nullptr, 0);
+                m_context->PSSetShaderResources(0, 1, &tex.srv);
+                m_context->PSSetSamplers(0, 1, &m_panelSamp);
+                m_context->Draw(6, 0);
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                m_context->PSSetShaderResources(0, 1, &nullSrv);
+            }
+        };
+        auto drawTexQuad = [&](const FSXGaugeTex& tex, float x640, float y480, float w640, float h480,
+                               float r, float g, float b, float a) {
+            drawRotTexQuad(tex, x640 + w640 * 0.5f, y480 + h480 * 0.5f, w640, h480, 0.5f, 0.5f, 0.0f, r, g, b, a);
+        };
+        auto drawGaugeNeedle = [&](const FSXGaugeTex& needle, const FSXGaugeTex& dial,
+                                   float cx, float cy, float dialW, float deg) {
+            if (!needle.srv || dial.w <= 0) return;
+            float sc = dialW / static_cast<float>(dial.w);
+            float nw = static_cast<float>(needle.w) * sc;
+            float nh = static_cast<float>(needle.h) * sc;
+            drawRotTexQuad(needle, cx, cy, nw, nh, 0.22f, 0.50f, deg - 90.0f, litR, litG, litB, 1.0f);
+        };
+
+        // Helper lambdas for circular steam gauges in 640x480 space
+        auto pushCircle = [&](float cx, float cy, float rad, float r, float g, float b, float a, int segs = 28) {
+            float xC = toX(cx), yC = toY(cy);
+            for (int i = 0; i < segs; ++i) {
+                float a0 = (static_cast<float>(i) / segs) * 2.0f * kPi;
+                float a1 = (static_cast<float>(i + 1) / segs) * 2.0f * kPi;
+                push_tri(t, xC, yC,
+                         toX(cx + cosf(a0) * rad), toY(cy + sinf(a0) * rad),
+                         toX(cx + cosf(a1) * rad), toY(cy + sinf(a1) * rad),
+                         r, g, b, a);
+            }
+        };
+        auto pushArc = [&](float cx, float cy, float rIn, float rOut, float deg0, float deg1,
+                           float r, float g, float b, float a, int segs = 16) {
+            // 0 deg = 12 o'clock (up), clockwise positive
+            for (int i = 0; i < segs; ++i) {
+                float d0 = deg0 + (deg1 - deg0) * (static_cast<float>(i) / segs);
+                float d1 = deg0 + (deg1 - deg0) * (static_cast<float>(i + 1) / segs);
+                float ang0 = d0 * (kPi / 180.0f), ang1 = d1 * (kPi / 180.0f);
+                float s0 = sinf(ang0), c0 = -cosf(ang0); // panel Y is down
+                float s1 = sinf(ang1), c1 = -cosf(ang1);
+                float x0i = toX(cx + s0 * rIn),  y0i = toY(cy + c0 * rIn);
+                float x0o = toX(cx + s0 * rOut), y0o = toY(cy + c0 * rOut);
+                float x1o = toX(cx + s1 * rOut), y1o = toY(cy + c1 * rOut);
+                float x1i = toX(cx + s1 * rIn),  y1i = toY(cy + c1 * rIn);
+                push_tri(t, x0i, y0i, x0o, y0o, x1o, y1o, r, g, b, a);
+                push_tri(t, x0i, y0i, x1o, y1o, x1i, y1i, r, g, b, a);
+            }
+        };
+        auto pushDialBezel = [&](float cx, float cy, float rad) {
+            pushCircle(cx, cy, rad + 1.5f, 0.14f, 0.15f, 0.17f, 1.0f, 32);
+            pushCircle(cx, cy, rad - 2.0f, 0.05f, 0.05f, 0.06f, 1.0f, 32);
+        };
+        auto pushNeedle = [&](float cx, float cy, float deg, float len, float tailLen, float halfW,
+                              float r, float g, float b, float a) {
+            float rad = deg * (kPi / 180.0f);
+            float sx = sinf(rad), sy = -cosf(rad);
+            float px = -sy, py = sx;
+            float tipX = toX(cx + sx * len), tipY = toY(cy + sy * len);
+            float lX = toX(cx - sx * tailLen + px * halfW), lY = toY(cy - sy * tailLen + py * halfW);
+            float rX = toX(cx - sx * tailLen - px * halfW), rY = toY(cy - sy * tailLen - py * halfW);
+            push_tri(t, tipX, tipY, lX, lY, rX, rY, r, g, b, a);
+            pushCircle(cx, cy, halfW * 1.6f, 0.18f, 0.18f, 0.20f, 1.0f, 12);
+        };
+        auto pushRadialTick = [&](float cx, float cy, float deg, float r0, float r1,
+                                  float r, float g, float b, float a) {
+            float rad = deg * (kPi / 180.0f);
+            float sx = sinf(rad), sy = -cosf(rad);
+            push_line(v, toX(cx + sx * r0), toY(cy + sy * r0), toX(cx + sx * r1), toY(cy + sy * r1), r, g, b, a);
+        };
+        auto pushGaugeText = [&](const char* txt, float cx640, float cy480, float w640, float h480,
+                                 float r, float g, float b, float a) {
+            push_panel_str(v, txt, toX(cx640), toY(cy480 + h480), toDX(w640), toDY(h480), r, g, b, a);
+        };
+
+        // -----------------------------------------------------------------
+        // 2. SIX-PACK STEAM GAUGES (Exact C172 panel.cfg coordinates)
+        // -----------------------------------------------------------------
+
+        // (A) AIRSPEED INDICATOR (185,167, 78,78) -> center (224, 206)
+        {
+            float cx = 224.0f, cy = 206.0f, rad = 37.0f;
+            auto iasToDeg = [](float kts) -> float {
+                if (kts <= 0.0f) return 0.0f;
+                if (kts < 40.0f) return kts * 0.75f; // 0..30 deg
+                float d = 30.0f + (kts - 40.0f) * (290.0f / 160.0f); // 40..200 kts -> 30..320 deg
+                return (d > 335.0f) ? 335.0f : d;
+            };
+            if (m_gauges.airspeedDial.srv && m_gauges.airspeedNeedle.srv) {
+                drawTexQuad(m_gauges.airspeedDial, 185.0f, 167.0f, 78.0f, 78.0f, litR, litG, litB, 1.0f);
+                drawGaugeNeedle(m_gauges.airspeedNeedle, m_gauges.airspeedDial, cx, cy, 78.0f, iasToDeg(st->airspeedKts));
+            } else {
+                pushDialBezel(cx, cy, rad);
+                pushArc(cx, cy, rad - 7.5f, rad - 5.0f, iasToDeg(40), iasToDeg(85),  0.90f, 0.92f, 0.95f, 0.9f, 10);
+                pushArc(cx, cy, rad - 5.0f, rad - 2.5f, iasToDeg(45), iasToDeg(128), 0.18f, 0.78f, 0.28f, 0.9f, 16);
+                pushArc(cx, cy, rad - 5.0f, rad - 2.5f, iasToDeg(128),iasToDeg(163), 0.95f, 0.82f, 0.15f, 0.9f, 10);
+                pushArc(cx, cy, rad - 7.0f, rad - 2.5f, iasToDeg(163),iasToDeg(166), 0.95f, 0.18f, 0.15f, 1.0f, 4);
+                for (int kts = 40; kts <= 200; kts += 10) {
+                    bool maj = (kts % 20 == 0);
+                    pushRadialTick(cx, cy, iasToDeg(static_cast<float>(kts)), rad - (maj ? 10.0f : 6.0f), rad - 2.5f, litR, litG, litB, 0.95f);
+                }
+                pushGaugeText("KTS", cx - 7.0f, cy + 12.0f, 3.2f, 5.0f, litR, litG, litB, 0.85f);
+                pushNeedle(cx, cy, iasToDeg(st->airspeedKts), rad - 6.0f, 8.0f, 1.8f, 0.98f, 0.98f, 0.98f, 1.0f);
+            }
+        }
+
+        // (B) ATTITUDE INDICATOR (266,167, 78,78) -> center (305, 206)
+        {
+            float cx = 305.0f, cy = 206.0f, rad = 37.0f;
+            float bankRad = -st->bankDeg * (kPi / 180.0f);
+            float cosB = cosf(bankRad), sinB = sinf(bankRad);
+            float pitchPx = st->pitchDeg * 0.85f;
+            if (pitchPx > 18.0f) pitchPx = 18.0f;
+            if (pitchPx < -18.0f) pitchPx = -18.0f;
+            const FSXGaugeTex& attBezel = m_gauges.bellAttBezel.srv ? m_gauges.bellAttBezel : m_gauges.attitudeBezel;
+            const FSXGaugeTex& attCard  = m_gauges.bellAttCard.srv  ? m_gauges.bellAttCard  : m_gauges.attitudeCard;
+            if (attBezel.srv && attCard.srv && m_panelTexVs && m_panelTexPs && m_panelTexLayout && m_panelSamp) {
+                const float rWin = 33.5f;
+                const float cardSpan = 80.0f;
+                float bankRot = st->bankDeg * (kPi / 180.0f);
+                float csB = cosf(bankRot), snB = sinf(bankRot);
+                std::vector<PanelTexVertex> fan;
+                fan.reserve(32 * 3);
+                auto uvAt = [&](float dx, float dy, float& outU, float& outV) {
+                    float lx =  dx * csB + dy * snB;
+                    float ly = -dx * snB + dy * csB - pitchPx * 0.75f;
+                    outU = 0.5f + lx / cardSpan;
+                    outV = 0.5f + ly / cardSpan;
+                };
+                float uc, vc;
+                uvAt(0.0f, 0.0f, uc, vc);
+                for (int i = 0; i < 32; ++i) {
+                    float a0 = (static_cast<float>(i) / 32.0f) * 2.0f * kPi;
+                    float a1 = (static_cast<float>(i + 1) / 32.0f) * 2.0f * kPi;
+                    float dx0 = cosf(a0) * rWin, dy0 = sinf(a0) * rWin;
+                    float dx1 = cosf(a1) * rWin, dy1 = sinf(a1) * rWin;
+                    float u0, v0, u1, v1;
+                    uvAt(dx0, dy0, u0, v0);
+                    uvAt(dx1, dy1, u1, v1);
+                    fan.push_back({toX(cx), toY(cy), uc, vc, litR, litG, litB, 1.0f});
+                    fan.push_back({toX(cx + dx0), toY(cy + dy0), u0, v0, litR, litG, litB, 1.0f});
+                    fan.push_back({toX(cx + dx1), toY(cy + dy1), u1, v1, litR, litG, litB, 1.0f});
+                }
+                D3D11_BUFFER_DESC fbd = {};
+                fbd.ByteWidth = static_cast<UINT>(fan.size() * sizeof(PanelTexVertex));
+                fbd.Usage = D3D11_USAGE_IMMUTABLE;
+                fbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                D3D11_SUBRESOURCE_DATA fsd = { fan.data(), 0, 0 };
+                ID3D11Buffer* fanVb = nullptr;
+                if (SUCCEEDED(m_device->CreateBuffer(&fbd, &fsd, &fanVb)) && fanVb) {
+                    UINT texStride = sizeof(PanelTexVertex);
+                    m_context->IASetInputLayout(m_panelTexLayout);
+                    m_context->IASetVertexBuffers(0, 1, &fanVb, &texStride, &offset);
+                    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    m_context->OMSetDepthStencilState(m_hudDs, 0);
+                    m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+                    m_context->VSSetShader(m_panelTexVs, nullptr, 0);
+                    m_context->PSSetShader(m_panelTexPs, nullptr, 0);
+                    m_context->PSSetShaderResources(0, 1, &attCard.srv);
+                    m_context->PSSetSamplers(0, 1, &m_panelSamp);
+                    m_context->Draw(static_cast<UINT>(fan.size()), 0);
+                    ID3D11ShaderResourceView* nullSrv = nullptr;
+                    m_context->PSSetShaderResources(0, 1, &nullSrv);
+                    fanVb->Release();
+                }
+                drawTexQuad(attBezel, 266.0f, 167.0f, 78.0f, 78.0f, litR, litG, litB, 1.0f);
+                if (m_gauges.bellAttOverlay.srv) {
+                    drawRotTexQuad(m_gauges.bellAttOverlay, cx, cy, 78.0f, 78.0f, 0.5f, 0.5f, -st->bankDeg, litR, litG, litB, 1.0f);
+                }
+                if (m_gauges.attitudePlane.srv) {
+                    drawTexQuad(m_gauges.attitudePlane, cx - 18.0f, cy - 6.0f, 36.0f, 21.0f, litR, litG, litB, 1.0f);
+                } else {
+                    push_line(v, toX(cx - 14), toY(cy), toX(cx - 4), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                    push_line(v, toX(cx - 4),  toY(cy), toX(cx),     toY(cy + 3.5f), 1.0f, 0.65f, 0.10f, 1.0f);
+                    push_line(v, toX(cx),      toY(cy + 3.5f), toX(cx + 4), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                    push_line(v, toX(cx + 4),  toY(cy), toX(cx + 14), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                }
+            } else {
+                pushDialBezel(cx, cy, rad);
+                float rIn = rad - 3.0f;
+                const int segs = 32;
+                for (int i = 0; i < segs; ++i) {
+                    float a0 = (static_cast<float>(i) / segs) * 2.0f * kPi;
+                    float a1 = (static_cast<float>(i + 1) / segs) * 2.0f * kPi;
+                    float lx0 = cosf(a0) * rIn, ly0 = sinf(a0) * rIn;
+                    float lx1 = cosf(a1) * rIn, ly1 = sinf(a1) * rIn;
+                    float amid = 0.5f * (a0 + a1);
+                    float dy = (cosf(amid) * rIn * 0.6f) * sinB + (sinf(amid) * rIn * 0.6f) * cosB;
+                    bool isGround = (dy > pitchPx);
+                    float sr = isGround ? 0.44f : 0.16f;
+                    float sg = isGround ? 0.27f : 0.46f;
+                    float sb = isGround ? 0.14f : 0.78f;
+                    push_tri(t, toX(cx), toY(cy), toX(cx + lx0), toY(cy + ly0), toX(cx + lx1), toY(cy + ly1), sr, sg, sb, 1.0f);
+                }
+                float hLen = sqrtf((rIn * rIn > pitchPx * pitchPx) ? (rIn * rIn - pitchPx * pitchPx) : 0.0f);
+                if (hLen > 2.0f) {
+                    float hx0 = -hLen * cosB - pitchPx * sinB, hy0 = -hLen * sinB + pitchPx * cosB;
+                    float hx1 =  hLen * cosB - pitchPx * sinB, hy1 =  hLen * sinB + pitchPx * cosB;
+                    push_line(v, toX(cx + hx0), toY(cy + hy0), toX(cx + hx1), toY(cy + hy1), 1.0f, 1.0f, 1.0f, 0.95f);
+                }
+                for (int p = -10; p <= 10; p += 10) {
+                    if (p == 0) continue;
+                    float pyOff = pitchPx - p * 0.85f;
+                    if (fabsf(pyOff) < rIn - 5.0f) {
+                        float w = 10.0f;
+                        float px0 = -w * cosB - pyOff * sinB, py0 = -w * sinB + pyOff * cosB;
+                        float px1 =  w * cosB - pyOff * sinB, py1 =  w * sinB + pyOff * cosB;
+                        push_line(v, toX(cx + px0), toY(cy + py0), toX(cx + px1), toY(cy + py1), 1.0f, 1.0f, 1.0f, 0.85f);
+                    }
+                }
+                static const float kBankTicks[] = {-60, -30, -20, -10, 0, 10, 20, 30, 60};
+                for (float bt : kBankTicks) {
+                    pushRadialTick(cx, cy, bt, rIn - 4.0f, rIn, 1.0f, 1.0f, 1.0f, 0.9f);
+                }
+                push_line(v, toX(cx - 16), toY(cy), toX(cx - 5), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                push_line(v, toX(cx - 5),  toY(cy), toX(cx),     toY(cy + 4), 1.0f, 0.65f, 0.10f, 1.0f);
+                push_line(v, toX(cx),      toY(cy + 4), toX(cx + 5), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                push_line(v, toX(cx + 5),  toY(cy), toX(cx + 16), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+            }
+        }
+
+        // (C) ALTIMETER (346,167, 79,79) -> center (385.5, 206.5)
+        {
+            float cx = 385.5f, cy = 206.5f, rad = 37.5f;
+            float altFt = st->altMeters * 3.28084f + (st->kollsmanHpa - 1013.25f) * 28.0f;
+            if (altFt < 0.0f) altFt = 0.0f;
+            float deg10k = fmodf(altFt, 100000.0f) / 100000.0f * 360.0f;
+            float deg1k  = fmodf(altFt, 10000.0f)  / 10000.0f  * 360.0f;
+            float deg100 = fmodf(altFt, 1000.0f)   / 1000.0f   * 360.0f;
+            const FSXGaugeTex& altFace = (st->panelLightsOn && m_gauges.altimeterDialNight.srv)
+                                             ? m_gauges.altimeterDialNight : m_gauges.altimeterDial;
+            if (altFace.srv && m_gauges.altNeedle100.srv) {
+                drawTexQuad(altFace, 346.0f, 167.0f, 79.0f, 79.0f, litR, litG, litB, 1.0f);
+                char hpaBuf[16];
+                snprintf(hpaBuf, sizeof(hpaBuf), "%d", static_cast<int>(st->kollsmanHpa + 0.5f));
+                pushGaugeText(hpaBuf, cx + 11.5f, cy - 3.0f, 2.5f, 4.8f, 0.95f, 0.90f, 0.70f, 1.0f);
+                if (m_gauges.altNeedle10k.srv) {
+                    float sc = 79.0f / static_cast<float>(altFace.w);
+                    drawRotTexQuad(m_gauges.altNeedle10k, cx, cy,
+                                   static_cast<float>(m_gauges.altNeedle10k.w) * sc,
+                                   static_cast<float>(m_gauges.altNeedle10k.h) * sc,
+                                   0.5f, 0.5f, deg10k, litR, litG, litB, 1.0f);
+                }
+                if (m_gauges.altNeedle1k.srv) {
+                    drawGaugeNeedle(m_gauges.altNeedle1k, altFace, cx, cy, 79.0f, deg1k);
+                }
+                drawGaugeNeedle(m_gauges.altNeedle100, altFace, cx, cy, 79.0f, deg100);
+            } else {
+                pushDialBezel(cx, cy, rad);
+                for (int i = 0; i < 50; ++i) {
+                    bool maj = (i % 5 == 0);
+                    pushRadialTick(cx, cy, i * 7.2f, rad - (maj ? 9.0f : 5.0f), rad - 2.5f, litR, litG, litB, 0.95f);
+                }
+                push_quad(t, toX(cx + 10.0f), toY(cy + 5.0f), toX(cx + 29.0f), toY(cy - 5.0f), 0.10f, 0.11f, 0.13f, 1.0f);
+                char hpaBuf[16];
+                snprintf(hpaBuf, sizeof(hpaBuf), "%d", static_cast<int>(st->kollsmanHpa + 0.5f));
+                pushGaugeText(hpaBuf, cx + 11.5f, cy - 3.0f, 2.8f, 5.5f, 0.95f, 0.90f, 0.70f, 1.0f);
+                pushCircle(353.0f, 238.0f, 5.5f, 0.22f, 0.23f, 0.26f, 1.0f, 14);
+                pushGaugeText("BAR", 348.5f, 236.0f, 2.0f, 3.8f, 0.85f, 0.85f, 0.85f, 0.9f);
+                pushGaugeText("ALT", cx - 7.0f, cy + 12.0f, 3.2f, 5.0f, litR, litG, litB, 0.85f);
+                pushNeedle(cx, cy, deg10k, rad - 3.0f,  6.0f, 1.0f, 0.80f, 0.85f, 0.90f, 0.9f);
+                pushNeedle(cx, cy, deg1k,  rad - 15.0f, 6.0f, 2.8f, 0.96f, 0.96f, 0.96f, 1.0f);
+                pushNeedle(cx, cy, deg100, rad - 5.0f,  8.0f, 1.5f, 1.00f, 1.00f, 1.00f, 1.0f);
+            }
+        }
+
+        // (D) TURN COORDINATOR (185,247, 78,78) -> center (224, 286)
+        {
+            float cx = 224.0f, cy = 286.0f, rad = 37.0f;
+            float tilt = st->bankDeg * 0.7f;
+            if (tilt > 25.0f) tilt = 25.0f;
+            if (tilt < -25.0f) tilt = -25.0f;
+            const FSXGaugeTex& tcFace = (st->panelLightsOn && m_gauges.turnDialNight.srv)
+                                            ? m_gauges.turnDialNight : m_gauges.turnDial;
+            if (tcFace.srv && m_gauges.turnPlane.srv) {
+                drawTexQuad(tcFace, 185.0f, 247.0f, 78.0f, 78.0f, litR, litG, litB, 1.0f);
+                float sc = 78.0f / static_cast<float>(tcFace.w);
+                drawRotTexQuad(m_gauges.turnPlane, cx, cy - 3.0f,
+                               static_cast<float>(m_gauges.turnPlane.w) * sc,
+                               static_cast<float>(m_gauges.turnPlane.h) * sc,
+                               0.5f, 0.5f, tilt, litR, litG, litB, 1.0f);
+                float ballX = cx + st->rudder * 10.0f - st->aileron * 4.0f;
+                if (ballX < cx - 12.0f) ballX = cx - 12.0f;
+                if (ballX > cx + 12.0f) ballX = cx + 12.0f;
+                pushCircle(ballX, cy + 16.5f, 2.8f, 0.08f, 0.08f, 0.10f, 1.0f, 12);
+            } else {
+                pushDialBezel(cx, cy, rad);
+                pushRadialTick(cx, cy, -90.0f, rad - 9.0f, rad - 2.5f, litR, litG, litB, 0.95f);
+                pushRadialTick(cx, cy, -70.0f, rad - 9.0f, rad - 2.5f, litR, litG, litB, 0.95f);
+                pushRadialTick(cx, cy,  90.0f, rad - 9.0f, rad - 2.5f, litR, litG, litB, 0.95f);
+                pushRadialTick(cx, cy,  70.0f, rad - 9.0f, rad - 2.5f, litR, litG, litB, 0.95f);
+                float tr = tilt * (kPi / 180.0f);
+                float ct = cosf(tr), st_ = sinf(tr);
+                push_line(v, toX(cx - 20 * ct), toY(cy - 3 - 20 * st_), toX(cx + 20 * ct), toY(cy - 3 + 20 * st_), 1.0f, 1.0f, 1.0f, 1.0f);
+                push_line(v, toX(cx + 5 * st_), toY(cy - 3 - 5 * ct),  toX(cx - 2 * st_), toY(cy - 3 + 2 * ct), 1.0f, 1.0f, 1.0f, 1.0f);
+                push_quad(t, toX(cx - 16), toY(cy + 20), toX(cx + 16), toY(cy + 13), 0.78f, 0.82f, 0.85f, 0.9f);
+                float ballX = cx + st->rudder * 10.0f - st->aileron * 4.0f;
+                if (ballX < cx - 12.0f) ballX = cx - 12.0f;
+                if (ballX > cx + 12.0f) ballX = cx + 12.0f;
+                pushCircle(ballX, cy + 16.5f, 3.0f, 0.08f, 0.08f, 0.10f, 1.0f, 12);
+            }
+        }
+
+        // (E) HEADING INDICATOR (264,247, 81,81) -> center (304.5, 287.5)
+        {
+            float cx = 304.5f, cy = 287.5f, rad = 38.5f;
+            const FSXGaugeTex& hdgFace = (st->panelLightsOn && m_gauges.hdgBezelNight.srv)
+                                             ? m_gauges.hdgBezelNight : m_gauges.hdgBezel;
+            if (hdgFace.srv && m_gauges.hdgCompass.srv) {
+                drawTexQuad(hdgFace, 264.0f, 247.0f, 81.0f, 81.0f, litR, litG, litB, 1.0f);
+                float sc = 81.0f / static_cast<float>(hdgFace.w);
+                float cw = static_cast<float>(m_gauges.hdgCompass.w) * sc;
+                float ch = static_cast<float>(m_gauges.hdgCompass.h) * sc;
+                drawRotTexQuad(m_gauges.hdgCompass, cx, cy, cw, ch, 0.5f, 0.5f, -st->headingDeg, litR, litG, litB, 1.0f);
+                if (m_gauges.hdgBug.srv) {
+                    drawRotTexQuad(m_gauges.hdgBug, cx, cy,
+                                   static_cast<float>(m_gauges.hdgBug.w) * sc,
+                                   static_cast<float>(m_gauges.hdgBug.h) * sc,
+                                   0.5f, 0.5f, 0.0f, litR, litG, litB, 1.0f);
+                }
+                float bugRel = (st->headingBugDeg - st->headingDeg) * (kPi / 180.0f);
+                float bx = sinf(bugRel), by = -cosf(bugRel), bpx = -by, bpy = bx;
+                push_tri(t, toX(cx + bx * (rad - 9)), toY(cy + by * (rad - 9)),
+                         toX(cx + bx * (rad - 3) + bpx * 3.5f), toY(cy + by * (rad - 3) + bpy * 3.5f),
+                         toX(cx + bx * (rad - 3) - bpx * 3.5f), toY(cy + by * (rad - 3) - bpy * 3.5f),
+                         1.0f, 0.55f, 0.10f, 1.0f);
+            } else {
+                pushDialBezel(cx, cy, rad);
+                for (int deg = 0; deg < 360; deg += 10) {
+                    float rel = static_cast<float>(deg) - st->headingDeg;
+                    bool maj = (deg % 30 == 0);
+                    pushRadialTick(cx, cy, rel, rad - (maj ? 9.5f : 5.5f), rad - 2.5f, litR, litG, litB, 0.95f);
+                    if (deg % 90 == 0) {
+                        const char* card = (deg == 0) ? "N" : (deg == 90 ? "E" : (deg == 180 ? "S" : "W"));
+                        float rCard = rad - 15.0f;
+                        float rRad = rel * (kPi / 180.0f);
+                        pushGaugeText(card, cx + sinf(rRad) * rCard - 2.2f, cy - cosf(rRad) * rCard - 3.0f, 4.0f, 6.0f,
+                                      (deg == 0) ? 1.0f : litR, (deg == 0) ? 0.35f : litG, (deg == 0) ? 0.25f : litB, 1.0f);
+                    }
+                }
+                float bugRel = (st->headingBugDeg - st->headingDeg) * (kPi / 180.0f);
+                float bx = sinf(bugRel), by = -cosf(bugRel);
+                float bpx = -by, bpy = bx;
+                push_tri(t, toX(cx + bx * (rad - 8)), toY(cy + by * (rad - 8)),
+                         toX(cx + bx * (rad - 1) + bpx * 4), toY(cy + by * (rad - 1) + bpy * 4),
+                         toX(cx + bx * (rad - 1) - bpx * 4), toY(cy + by * (rad - 1) - bpy * 4),
+                         1.0f, 0.55f, 0.10f, 1.0f);
+                push_tri(t, toX(cx), toY(cy - rad + 7), toX(cx - 3), toY(cy - rad + 1), toX(cx + 3), toY(cy - rad + 1), 1.0f, 0.85f, 0.20f, 1.0f);
+                push_line(v, toX(cx - 10), toY(cy), toX(cx + 10), toY(cy), 1.0f, 0.80f, 0.20f, 0.95f);
+                push_line(v, toX(cx), toY(cy - 10), toX(cx), toY(cy + 10), 1.0f, 0.80f, 0.20f, 0.95f);
+                pushCircle(337.0f, 320.0f, 5.5f, 0.80f, 0.42f, 0.12f, 1.0f, 14);
+                pushGaugeText("HDG", 332.5f, 318.0f, 2.0f, 3.8f, 1.0f, 1.0f, 1.0f, 0.95f);
+            }
+        }
+
+        // (F) VERTICAL SPEED INDICATOR (346,247, 79,79) -> center (385.5, 286.5)
+        {
+            float cx = 385.5f, cy = 286.5f, rad = 37.5f;
+            auto vsiToDeg = [](float fpm) -> float {
+                float c = fpm;
+                if (c > 2000.0f) c = 2000.0f;
+                if (c < -2000.0f) c = -2000.0f;
+                return -90.0f + (c / 2000.0f) * 165.0f;
+            };
+            const FSXGaugeTex& vsiFace = (st->panelLightsOn && m_gauges.vsiDialNight.srv)
+                                             ? m_gauges.vsiDialNight : m_gauges.vsiDial;
+            if (vsiFace.srv && m_gauges.vsiNeedle.srv) {
+                drawTexQuad(vsiFace, 346.0f, 247.0f, 79.0f, 79.0f, litR, litG, litB, 1.0f);
+                drawGaugeNeedle(m_gauges.vsiNeedle, vsiFace, cx, cy, 79.0f, vsiToDeg(st->verticalSpeedFpm));
+            } else {
+                pushDialBezel(cx, cy, rad);
+                for (int fpm = -2000; fpm <= 2000; fpm += 250) {
+                    bool maj = (fpm % 500 == 0);
+                    pushRadialTick(cx, cy, vsiToDeg(static_cast<float>(fpm)), rad - (maj ? 9.0f : 5.0f), rad - 2.5f, litR, litG, litB, 0.95f);
+                }
+                pushGaugeText("VSI", cx - 7.0f, cy - 14.0f, 3.2f, 5.0f, litR, litG, litB, 0.85f);
+                pushNeedle(cx, cy, vsiToDeg(st->verticalSpeedFpm), rad - 5.0f, 8.0f, 1.6f, 1.0f, 1.0f, 1.0f, 1.0f);
+            }
+        }
+
+        // (G) TACHOMETER (347,329, 78,78) -> center (386, 368)
+        {
+            float cx = 386.0f, cy = 368.0f, rad = 37.0f;
+            auto rpmToDeg = [](float rpm) -> float {
+                float c = rpm;
+                if (c < 0.0f) c = 0.0f;
+                if (c > 3500.0f) c = 3500.0f;
+                return -135.0f + (c / 3500.0f) * 270.0f;
+            };
+            if (m_gauges.tachDial.srv && m_gauges.tachNeedle.srv) {
+                drawTexQuad(m_gauges.tachDial, 347.0f, 329.0f, 78.0f, 78.0f, litR, litG, litB, 1.0f);
+                drawGaugeNeedle(m_gauges.tachNeedle, m_gauges.tachDial, cx, cy, 78.0f, rpmToDeg(st->rpm));
+            } else {
+                pushDialBezel(cx, cy, rad);
+                pushArc(cx, cy, rad - 5.5f, rad - 2.5f, rpmToDeg(2100), rpmToDeg(2700), 0.18f, 0.78f, 0.28f, 0.9f, 10);
+                pushArc(cx, cy, rad - 7.0f, rad - 2.5f, rpmToDeg(2700), rpmToDeg(2760), 0.95f, 0.18f, 0.15f, 1.0f, 4);
+                for (int r = 0; r <= 3500; r += 500) {
+                    pushRadialTick(cx, cy, rpmToDeg(static_cast<float>(r)), rad - 9.0f, rad - 2.5f, litR, litG, litB, 0.95f);
+                }
+                pushGaugeText("RPM", cx - 7.0f, cy + 12.0f, 3.2f, 5.0f, litR, litG, litB, 0.85f);
+                pushNeedle(cx, cy, rpmToDeg(st->rpm), rad - 5.0f, 8.0f, 1.6f, 1.0f, 1.0f, 1.0f, 1.0f);
+            }
+        }
+
+        // (G2) VOR1 (431,167, 79,79), VOR2 (431,247, 79,79), ADF (431,329, 79,79), Clock/Fuel/EGT/Vac/Oil (58x58)
+        if (m_gauges.vor1Dial.srv) {
+            drawTexQuad(m_gauges.vor1Dial, 431.0f, 167.0f, 79.0f, 79.0f, litR, litG, litB, 1.0f);
+            if (m_gauges.vor1Card.srv)   drawRotTexQuad(m_gauges.vor1Card, 470.5f, 206.5f, 79.0f, 79.0f, 0.5f, 0.5f, -st->obs1Deg, litR, litG, litB, 1.0f);
+            if (m_gauges.vor1Needle.srv) drawRotTexQuad(m_gauges.vor1Needle, 470.5f + st->nav1Cdi * 11.0f, 206.5f, 36.0f, 2.5f, 0.5f, 0.5f, 90.0f, litR, litG, litB, 1.0f);
+            if (st->nav1HasGs && m_gauges.vor1Needle.srv) {
+                drawRotTexQuad(m_gauges.vor1Needle, 470.5f, 206.5f - st->nav1Gs * 11.0f, 36.0f, 2.5f, 0.5f, 0.5f, 0.0f, litR, litG, litB, 1.0f);
+            }
+            if (st->nav1ToFrom == 1 || st->nav1ToFrom == 2) {
+                pushGaugeText(st->nav1ToFrom == 1 ? "TO" : "FR", 478.0f, 202.0f, 2.5f, 4.0f, 0.95f, 0.85f, 0.35f, 0.95f);
+            }
+        }
+        if (m_gauges.vor2Dial.srv) {
+            drawTexQuad(m_gauges.vor2Dial, 431.0f, 247.0f, 79.0f, 79.0f, litR, litG, litB, 1.0f);
+            if (m_gauges.vor2Card.srv)   drawTexQuad(m_gauges.vor2Card, 431.0f, 247.0f, 79.0f, 79.0f, litR, litG, litB, 1.0f);
+            if (m_gauges.vor2Needle.srv) drawRotTexQuad(m_gauges.vor2Needle, 470.5f, 286.5f, 36.0f, 2.5f, 0.5f, 0.5f, 90.0f, litR, litG, litB, 1.0f);
+        }
+        if (m_gauges.adfDial.srv) {
+            drawTexQuad(m_gauges.adfDial, 431.0f, 329.0f, 79.0f, 79.0f, litR, litG, litB, 1.0f);
+            if (m_gauges.adfCard.srv)   drawRotTexQuad(m_gauges.adfCard, 470.5f, 368.5f, 79.0f, 79.0f, 0.5f, 0.5f, -st->headingDeg, litR, litG, litB, 1.0f);
+            float adfRel = st->adfValid ? (st->adfBearingDeg - st->headingDeg) : (st->headingBugDeg - st->headingDeg);
+            if (m_gauges.adfNeedle.srv) drawRotTexQuad(m_gauges.adfNeedle, 470.5f, 368.5f, 48.0f, 5.5f, 0.5f, 0.5f, adfRel - 90.0f, litR, litG, litB, 1.0f);
+        }
+        drawTexQuad(m_gauges.clockDial, 122.0f, 193.0f, 58.0f, 58.0f, litR, litG, litB, 1.0f);
+        auto draw2dDualEng = [&](const FSXGaugeTex& dial, const FSXGaugeTex& needle, float x, float y, float angL, float angR) {
+            if (dial.srv) {
+                drawTexQuad(dial, x, y, 58.0f, 58.0f, litR, litG, litB, 1.0f);
+                if (needle.srv) {
+                    drawRotTexQuad(needle, x + 12.0f, y + 29.0f, 13.0f, 4.0f, 0.2f, 0.5f, angL, litR, litG, litB, 1.0f);
+                    drawRotTexQuad(needle, x + 46.0f, y + 29.0f, 13.0f, 4.0f, 0.2f, 0.5f, angR, litR, litG, litB, 1.0f);
+                }
+            }
+        };
+        draw2dDualEng(m_gauges.fuelDial, m_gauges.egtNeedle,  61.0f, 270.0f, -25.0f, 205.0f);
+        draw2dDualEng(m_gauges.egtDial,  m_gauges.egtNeedle, 122.0f, 271.0f, -10.0f + (st->rpm / 2700.0f) * 30.0f, 190.0f);
+        draw2dDualEng(m_gauges.oilDial,  m_gauges.oilNeedle,  62.0f, 334.0f, -20.0f, 195.0f);
+        draw2dDualEng(m_gauges.vacDial,  m_gauges.vacNeedle, 122.0f, 334.0f, -15.0f, 180.0f);
+
+        // (H) WHISKEY COMPASS (499,98, 35,23)
+        {
+            push_quad(t, toX(499), toY(121), toX(534), toY(98), 0.10f, 0.11f, 0.13f, 0.95f);
+            char hdgBuf[16];
+            int h = (static_cast<int>(st->headingDeg + 0.5f) % 360 + 360) % 360;
+            snprintf(hdgBuf, sizeof(hdgBuf), "%03d", h);
+            pushGaugeText(hdgBuf, 506.0f, 104.0f, 4.2f, 9.0f, 0.98f, 0.92f, 0.70f, 1.0f);
+        }
+
+        // -----------------------------------------------------------------
+        // 3. INTERACTIVE SWITCHES, THROTTLE, FLAPS & BENDIX-KING RADIO STACK
+        // -----------------------------------------------------------------
+
+        // Master Battery/Alt (121,425, 40,45)
+        {
+            push_quad(t, toX(123), toY(468), toX(159), toY(427), 0.12f, 0.12f, 0.14f, 0.95f);
+            float ty = st->masterBat ? 433.0f : 448.0f;
+            push_quad(t, toX(128), toY(ty + 14), toX(154), toY(ty), st->masterBat ? 0.85f : 0.45f, 0.14f, 0.14f, 1.0f);
+            pushGaugeText("BAT", 129.0f, 456.0f, 3.0f, 5.0f, 0.92f, 0.92f, 0.92f, 0.95f);
+        }
+
+        // Avionics Switch (288,426, 37,47)
+        {
+            push_quad(t, toX(290), toY(471), toX(323), toY(428), 0.12f, 0.12f, 0.14f, 0.95f);
+            float ty = st->avionicsOn ? 434.0f : 449.0f;
+            push_quad(t, toX(295), toY(ty + 14), toX(318), toY(ty), st->avionicsOn ? 0.85f : 0.45f, st->avionicsOn ? 0.85f : 0.45f, 0.88f, 1.0f);
+            pushGaugeText("AVN", 295.0f, 457.0f, 3.0f, 5.0f, 0.92f, 0.92f, 0.92f, 0.95f);
+        }
+
+        // Panel Lights Switch (342,418, 30,34)
+        {
+            push_quad(t, toX(343), toY(450), toX(371), toY(419), 0.12f, 0.12f, 0.14f, 0.95f);
+            float ty = st->panelLightsOn ? 423.0f : 434.0f;
+            push_quad(t, toX(348), toY(ty + 11), toX(366), toY(ty), st->panelLightsOn ? 0.98f : 0.40f, st->panelLightsOn ? 0.72f : 0.40f, 0.22f, 1.0f);
+            pushGaugeText("PNL", 346.0f, 441.0f, 2.8f, 4.8f, 0.92f, 0.92f, 0.92f, 0.95f);
+        }
+
+        // Throttle Vernier (375,425, 81,55)
+        {
+            push_quad(t, toX(377), toY(478), toX(454), toY(427), 0.10f, 0.10f, 0.12f, 0.95f);
+            float thr = st->throttle;
+            if (thr < 0.0f) thr = 0.0f; if (thr > 1.0f) thr = 1.0f;
+            push_quad(t, toX(383), toY(458), toX(448), toY(450), 0.22f, 0.22f, 0.25f, 1.0f);
+            float knobX = 385.0f + thr * 60.0f;
+            push_quad(t, toX(383), toY(458), toX(knobX), toY(450), 0.85f, 0.35f, 0.15f, 1.0f);
+            pushCircle(knobX, 454.0f, 6.5f, 0.16f, 0.16f, 0.18f, 1.0f, 14);
+            char thrBuf[16];
+            snprintf(thrBuf, sizeof(thrBuf), "THR %d", static_cast<int>(thr * 100.0f + 0.5f));
+            pushGaugeText(thrBuf, 386.0f, 434.0f, 3.0f, 5.5f, 0.95f, 0.92f, 0.85f, 0.95f);
+        }
+
+        // Flaps Lever & Indicator (467,415, 48,64)
+        {
+            if (m_gauges.flapsBg.srv) {
+                drawTexQuad(m_gauges.flapsBg, 467.0f, 415.0f, 48.0f, 64.0f, litR, litG, litB, 1.0f);
+            } else {
+                push_quad(t, toX(469), toY(477), toX(513), toY(417), 0.10f, 0.10f, 0.12f, 0.95f);
+            }
+            float flp = st->flaps;
+            if (flp < 0.0f) flp = 0.0f; if (flp > 1.0f) flp = 1.0f;
+            float barTop = 428.0f + flp * 32.0f;
+            push_quad(t, toX(476), toY(barTop + 8.0f), toX(486), toY(barTop), 0.95f, 0.95f, 0.95f, 1.0f);
+            char flpBuf[16];
+            snprintf(flpBuf, sizeof(flpBuf), "F%d", static_cast<int>(flp * 30.0f + 0.5f));
+            pushGaugeText(flpBuf, 490.0f, 442.0f, 3.0f, 5.5f, 0.90f, 0.95f, 0.90f, 0.95f);
+        }
+
+        // Annunciator Lamps (517,159, 62,15)
+        {
+            push_quad(t, toX(517), toY(174), toX(579), toY(159), 0.06f, 0.06f, 0.07f, 0.98f);
+            if (st->brakesOn) {
+                pushGaugeText("BRK", 520.0f, 163.0f, 2.4f, 6.0f, 1.0f, 0.75f, 0.15f, 1.0f);
+            }
+            if (st->isStalling) {
+                pushGaugeText("STAL", 538.0f, 163.0f, 2.4f, 6.0f, 1.0f, 0.18f, 0.15f, 1.0f);
+            }
+            if (!st->masterBat) {
+                pushGaugeText("BAT", 560.0f, 163.0f, 2.4f, 6.0f, 1.0f, 0.22f, 0.18f, 1.0f);
+            }
+        }
+
+        // Bendix-King Radio Stack (519,177, 120,234)
+        {
+            if (m_gauges.bkAudio.srv) {
+                drawTexQuad(m_gauges.bkAudio,   519.0f, 177.0f, 120.0f, 24.0f, litR, litG, litB, 1.0f);
+                drawTexQuad(m_gauges.bkNavCom1, 519.0f, 200.0f, 120.0f, 41.0f, litR, litG, litB, 1.0f);
+                drawTexQuad(m_gauges.bkNavCom2, 519.0f, 240.0f, 120.0f, 42.0f, litR, litG, litB, 1.0f);
+                drawTexQuad(m_gauges.bkAdf,     519.0f, 281.0f, 120.0f, 32.0f, litR, litG, litB, 1.0f);
+                drawTexQuad(m_gauges.bkDme,     519.0f, 313.0f, 120.0f, 30.0f, litR, litG, litB, 1.0f);
+                drawTexQuad(m_gauges.bkXpndr,   519.0f, 343.0f, 120.0f, 34.0f, litR, litG, litB, 1.0f);
+                drawTexQuad(m_gauges.bkAp,      519.0f, 377.0f, 121.0f, 34.0f, litR, litG, litB, 1.0f);
+            } else {
+                push_quad(t, toX(521), toY(408), toX(636), toY(179), 0.08f, 0.08f, 0.09f, 0.96f);
+            }
+            bool radioPowered = (st->masterBat != 0) && (st->avionicsOn != 0);
+            float lr = radioPowered ? 1.00f : 0.25f;
+            float lg = radioPowered ? 0.45f : 0.15f;
+            float lb = radioPowered ? 0.12f : 0.10f;
+            char cBuf[24], nBuf[24], xBuf[24], aBuf[24];
+            snprintf(cBuf, sizeof(cBuf), "%d.%02d", st->com1Khz / 1000, (st->com1Khz % 1000) / 10);
+            snprintf(nBuf, sizeof(nBuf), "%d.%02d", st->nav1Khz / 1000, (st->nav1Khz % 1000) / 10);
+            snprintf(xBuf, sizeof(xBuf), "%04d", st->xpdrCode);
+            snprintf(aBuf, sizeof(aBuf), "%03d", (static_cast<int>(st->headingBugDeg + 0.5f) % 360 + 360) % 360);
+            pushGaugeText(cBuf, 531.0f, 207.0f, 3.4f, 6.5f, lr, lg, lb, 1.0f);
+            pushGaugeText(nBuf, 531.0f, 247.0f, 3.4f, 6.5f, lr, lg, lb, 1.0f);
+            pushGaugeText(xBuf, 558.0f, 351.0f, 3.4f, 6.5f, lr, lg, lb, 1.0f);
+            pushGaugeText(aBuf, 566.0f, 385.0f, 3.4f, 6.5f, lr, lg, lb, 1.0f);
+        }
+
+        // Upload & draw solid triangle geometry first, then crisp vector lines
+        m_context->IASetInputLayout(m_hudLayout);
+        m_context->OMSetDepthStencilState(m_hudDs, 0);
+        m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+        m_context->VSSetShader(m_hudVs, nullptr, 0);
+        m_context->PSSetShader(m_hudPs, nullptr, 0);
+
+        if (!t.empty() && m_panelTriVb) {
+            D3D11_MAPPED_SUBRESOURCE mt = {};
+            if (SUCCEEDED(m_context->Map(m_panelTriVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mt))) {
+                memcpy(mt.pData, t.data(), t.size() * sizeof(HudVertex));
+                m_context->Unmap(m_panelTriVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_panelTriVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->Draw(static_cast<UINT>(t.size()), 0);
+            }
+        }
+        if (!v.empty() && m_hudVb) {
+            D3D11_MAPPED_SUBRESOURCE mv = {};
+            if (SUCCEEDED(m_context->Map(m_hudVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv))) {
+                memcpy(mv.pData, v.data(), v.size() * sizeof(HudVertex));
+                m_context->Unmap(m_hudVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_hudVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                m_context->Draw(static_cast<UINT>(v.size()), 0);
+            }
+        }
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        return 0;
+    }
+
+private:
+    int initHudResources() {
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errBlob = nullptr;
+        if (FAILED(D3DCompile(kHudHlsl, strlen(kHudHlsl), "fsx_hud.hlsl", nullptr, nullptr,
+                              "VS_Hud", "vs_4_0", 0, 0, &vsBlob, &errBlob))) {
+            if (errBlob) errBlob->Release();
+            return -1;
+        }
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+        if (FAILED(D3DCompile(kHudHlsl, strlen(kHudHlsl), "fsx_hud.hlsl", nullptr, nullptr,
+                              "PS_Hud", "ps_4_0", 0, 0, &psBlob, &errBlob))) {
+            if (errBlob) errBlob->Release();
+            vsBlob->Release();
+            return -1;
+        }
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+        HRESULT hr = m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_hudVs);
+        if (SUCCEEDED(hr)) {
+            hr = m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_hudPs);
+        }
+        const D3D11_INPUT_ELEMENT_DESC desc[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (SUCCEEDED(hr)) {
+            hr = m_device->CreateInputLayout(desc, 2, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &m_hudLayout);
+        }
+        vsBlob->Release();
+        psBlob->Release();
+        if (FAILED(hr)) return -1;
+
+        D3D11_BUFFER_DESC vbd = {};
+        vbd.ByteWidth = kMaxHudVertices * sizeof(HudVertex);
+        vbd.Usage = D3D11_USAGE_DYNAMIC;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(m_device->CreateBuffer(&vbd, nullptr, &m_hudVb))) return -1;
+
+        D3D11_DEPTH_STENCIL_DESC dsDesc = {};
+        dsDesc.DepthEnable = FALSE;
+        m_device->CreateDepthStencilState(&dsDesc, &m_hudDs);
+
+        D3D11_BLEND_DESC bd = {};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        m_device->CreateBlendState(&bd, &m_hudBlend);
+
+        m_hudReady = true;
+        return 0;
+    }
+
+    void releaseHudResources() {
+        m_hudReady = false;
+        if (m_hudBlend)  { m_hudBlend->Release();  m_hudBlend = nullptr; }
+        if (m_hudDs)     { m_hudDs->Release();     m_hudDs = nullptr; }
+        if (m_hudVb)     { m_hudVb->Release();     m_hudVb = nullptr; }
+        if (m_hudLayout) { m_hudLayout->Release(); m_hudLayout = nullptr; }
+        if (m_hudPs)     { m_hudPs->Release();     m_hudPs = nullptr; }
+        if (m_hudVs)     { m_hudVs->Release();     m_hudVs = nullptr; }
+    }
+
+    int initPanelResources() {
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errBlob = nullptr;
+        if (FAILED(D3DCompile(kPanelTexHlsl, strlen(kPanelTexHlsl), "fsx_panel.hlsl", nullptr, nullptr,
+                              "VS_PanelTex", "vs_4_0", 0, 0, &vsBlob, &errBlob))) {
+            if (errBlob) errBlob->Release();
+            return -1;
+        }
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (FAILED(D3DCompile(kPanelTexHlsl, strlen(kPanelTexHlsl), "fsx_panel.hlsl", nullptr, nullptr,
+                              "PS_PanelTex", "ps_4_0", 0, 0, &psBlob, &errBlob))) {
+            if (errBlob) errBlob->Release();
+            vsBlob->Release();
+            return -1;
+        }
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+        HRESULT hr = m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_panelTexVs);
+        if (SUCCEEDED(hr)) {
+            hr = m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_panelTexPs);
+        }
+        const D3D11_INPUT_ELEMENT_DESC desc[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (SUCCEEDED(hr)) {
+            hr = m_device->CreateInputLayout(desc, 3, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &m_panelTexLayout);
+        }
+        vsBlob->Release();
+        psBlob->Release();
+        if (FAILED(hr)) return -1;
+
+        D3D11_BUFFER_DESC qbd = {};
+        qbd.ByteWidth = 6 * sizeof(PanelTexVertex);
+        qbd.Usage = D3D11_USAGE_DYNAMIC;
+        qbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        qbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(m_device->CreateBuffer(&qbd, nullptr, &m_panelTexVb))) return -1;
+
+        D3D11_BUFFER_DESC tbd = {};
+        tbd.ByteWidth = kMaxPanelTriVertices * sizeof(HudVertex);
+        tbd.Usage = D3D11_USAGE_DYNAMIC;
+        tbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        tbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(m_device->CreateBuffer(&tbd, nullptr, &m_panelTriVb))) return -1;
+
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        if (FAILED(m_device->CreateSamplerState(&sd, &m_panelSamp))) return -1;
+
+        D3D11_RASTERIZER_DESC rd = {};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        if (FAILED(m_device->CreateRasterizerState(&rd, &m_panelRs))) return -1;
+
+        m_panelReady = true;
+        return 0;
+    }
+
+    void releasePanelResources() {
+        m_panelReady = false;
+        m_gauges.release();
+        if (m_panelNightSrv)  { m_panelNightSrv->Release();  m_panelNightSrv = nullptr; }
+        if (m_panelDaySrv)    { m_panelDaySrv->Release();    m_panelDaySrv = nullptr; }
+        if (m_panelSamp)      { m_panelSamp->Release();      m_panelSamp = nullptr; }
+        if (m_panelRs)        { m_panelRs->Release();        m_panelRs = nullptr; }
+        if (m_panelTriVb)     { m_panelTriVb->Release();     m_panelTriVb = nullptr; }
+        if (m_panelTexVb)     { m_panelTexVb->Release();     m_panelTexVb = nullptr; }
+        if (m_panelTexLayout) { m_panelTexLayout->Release(); m_panelTexLayout = nullptr; }
+        if (m_panelTexPs)     { m_panelTexPs->Release();     m_panelTexPs = nullptr; }
+        if (m_panelTexVs)     { m_panelTexVs->Release();     m_panelTexVs = nullptr; }
+    }
+
+    int initResolveResources() {
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errBlob = nullptr;
+        if (FAILED(D3DCompile(kSgssaaHlsl, strlen(kSgssaaHlsl), "fsx_sgssaa.hlsl", nullptr, nullptr,
+                              "VS_Resolve", "vs_4_0", 0, 0, &vsBlob, &errBlob))) {
+            if (errBlob) errBlob->Release();
+            return -1;
+        }
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+        if (FAILED(D3DCompile(kSgssaaHlsl, strlen(kSgssaaHlsl), "fsx_sgssaa.hlsl", nullptr, nullptr,
+                              "PS_Resolve", "ps_4_0", 0, 0, &psBlob, &errBlob))) {
+            if (errBlob) errBlob->Release();
+            vsBlob->Release();
+            return -1;
+        }
+        if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+
+        HRESULT hr = m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_resolveVs);
+        if (SUCCEEDED(hr)) {
+            hr = m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_resolvePs);
+        }
+        vsBlob->Release();
+        psBlob->Release();
+        if (FAILED(hr)) return -1;
+
+        D3D11_BUFFER_DESC cbd = {};
+        cbd.ByteWidth = 16;
+        cbd.Usage = D3D11_USAGE_DEFAULT;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(m_device->CreateBuffer(&cbd, nullptr, &m_resolveCb))) return -1;
+
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        if (FAILED(m_device->CreateSamplerState(&sd, &m_resolveSamp))) return -1;
+
+        m_resolveReady = true;
+        return 0;
+    }
+
+    void releaseResolveResources() {
+        m_resolveReady = false;
+        if (m_resolveSamp) { m_resolveSamp->Release(); m_resolveSamp = nullptr; }
+        if (m_resolveCb)   { m_resolveCb->Release();   m_resolveCb = nullptr; }
+        if (m_resolvePs)   { m_resolvePs->Release();   m_resolvePs = nullptr; }
+        if (m_resolveVs)   { m_resolveVs->Release();   m_resolveVs = nullptr; }
+    }
+
+    void releaseRenderTargets() {
+        if (m_context) m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        if (m_dsv) { m_dsv->Release(); m_dsv = nullptr; }
+        if (m_depthTex) { m_depthTex->Release(); m_depthTex = nullptr; }
+        if (m_ssaaSrv) { m_ssaaSrv->Release(); m_ssaaSrv = nullptr; }
+        if (m_ssaaRtv) { m_ssaaRtv->Release(); m_ssaaRtv = nullptr; }
+        if (m_ssaaTex) { m_ssaaTex->Release(); m_ssaaTex = nullptr; }
+        if (m_rtv) { m_rtv->Release(); m_rtv = nullptr; }
+    }
+
+    int createRenderTargets(uint32_t width, uint32_t height) {
+        ID3D11Texture2D* backBuffer = nullptr;
+        HRESULT hr = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer));
+        if (FAILED(hr) || !backBuffer) return -1;
+        hr = m_device->CreateRenderTargetView(backBuffer, nullptr, &m_rtv);
+        backBuffer->Release();
+        if (FAILED(hr) || !m_rtv) return -1;
+
+        UINT q4 = 0;
+        UINT msaaCount = 1;
+        if (SUCCEEDED(m_device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &q4)) && q4 > 0) {
+            msaaCount = 4;
+        }
+
+        if (msaaCount == 4) {
+            D3D11_TEXTURE2D_DESC ssDesc = {};
+            ssDesc.Width = width;
+            ssDesc.Height = height;
+            ssDesc.MipLevels = 1;
+            ssDesc.ArraySize = 1;
+            ssDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            ssDesc.SampleDesc.Count = 4;
+            ssDesc.SampleDesc.Quality = 0;
+            ssDesc.Usage = D3D11_USAGE_DEFAULT;
+            ssDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(m_device->CreateTexture2D(&ssDesc, nullptr, &m_ssaaTex)) && m_ssaaTex) {
+                D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+                rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+                m_device->CreateRenderTargetView(m_ssaaTex, &rtvDesc, &m_ssaaRtv);
+
+                D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+                srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+                m_device->CreateShaderResourceView(m_ssaaTex, &srvDesc, &m_ssaaSrv);
+            }
+        }
+
+        D3D11_TEXTURE2D_DESC depthDesc = {};
+        depthDesc.Width = width;
+        depthDesc.Height = height;
+        depthDesc.MipLevels = 1;
+        depthDesc.ArraySize = 1;
+        depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        depthDesc.SampleDesc.Count = m_ssaaRtv ? 4 : 1;
+        depthDesc.SampleDesc.Quality = 0;
+        depthDesc.Usage = D3D11_USAGE_DEFAULT;
+        depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+        hr = m_device->CreateTexture2D(&depthDesc, nullptr, &m_depthTex);
+        if (SUCCEEDED(hr) && m_depthTex) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
+            dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            dsvDesc.ViewDimension = m_ssaaRtv ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+            m_device->CreateDepthStencilView(m_depthTex, &dsvDesc, &m_dsv);
+        }
+
+        m_width = width;
+        m_height = height;
+        return 0;
+    }
+
+    IDXGIFactory1*          m_dxgiFactory  = nullptr;
+    ID3D11Device*           m_device       = nullptr;
+    ID3D11DeviceContext*    m_context      = nullptr;
+    IDXGISwapChain*         m_swapChain    = nullptr;
+    ID3D11RenderTargetView* m_rtv          = nullptr;
+    ID3D11Texture2D*        m_ssaaTex      = nullptr;
+    ID3D11RenderTargetView* m_ssaaRtv      = nullptr;
+    ID3D11ShaderResourceView* m_ssaaSrv    = nullptr;
+    ID3D11Texture2D*        m_depthTex     = nullptr;
+    ID3D11DepthStencilView* m_dsv          = nullptr;
+    ID3D11VertexShader*     m_resolveVs    = nullptr;
+    ID3D11PixelShader*      m_resolvePs    = nullptr;
+    ID3D11Buffer*           m_resolveCb    = nullptr;
+    ID3D11SamplerState*     m_resolveSamp  = nullptr;
+    ID3D11VertexShader*     m_hudVs        = nullptr;
+    ID3D11PixelShader*      m_hudPs        = nullptr;
+    ID3D11InputLayout*      m_hudLayout    = nullptr;
+    ID3D11Buffer*           m_hudVb        = nullptr;
+    ID3D11DepthStencilState* m_hudDs       = nullptr;
+    ID3D11BlendState*       m_hudBlend     = nullptr;
+    ID3D11VertexShader*     m_panelTexVs   = nullptr;
+    ID3D11PixelShader*      m_panelTexPs   = nullptr;
+    ID3D11InputLayout*      m_panelTexLayout = nullptr;
+    ID3D11Buffer*           m_panelTexVb   = nullptr;
+    ID3D11Buffer*           m_panelTriVb   = nullptr;
+    ID3D11SamplerState*     m_panelSamp    = nullptr;
+    ID3D11RasterizerState*  m_panelRs      = nullptr;
+    ID3D11ShaderResourceView* m_panelDaySrv = nullptr;
+    ID3D11ShaderResourceView* m_panelNightSrv = nullptr;
+    FSXGaugeTextureSet        m_gauges;
+    HWND                    m_hwnd         = nullptr;
+    uint32_t                m_width        = 0;
+    uint32_t                m_height       = 0;
+    D3D_FEATURE_LEVEL       m_featureLevel = D3D_FEATURE_LEVEL_11_0;
+    bool                    m_initialized  = false;
+    bool                    m_hudReady     = false;
+    bool                    m_panelReady   = false;
+    bool                    m_resolveReady = false;
+};
+
+CGraphicsDeviceD3D11* g_device = nullptr;
+uint32_t              g_isD3D10PlusActive = 0;
+int                   g_2dRendererReady = 0;
+
+} // namespace
+
+extern "C" {
+
+void __cdecl G2D_Init(void) {
+    if (!g_device) g_device = new CGraphicsDeviceD3D11();
+    g_isD3D10PlusActive = (g_device->Init() == 0) ? 1 : 0;
+}
+
+void __cdecl G2D_Deinit(void) {
+    g_2dRendererReady = 0;
+    g_isD3D10PlusActive = 0;
+    if (g_device) {
+        g_device->Destroy(1);
+        g_device = nullptr;
+    }
+}
+
+uint32_t __cdecl G2D_IsD3D10Active(void) { return g_isD3D10PlusActive; }
+void* __cdecl G2D_GetGraphicsDevice(void) { return g_device; }
+
+int __cdecl G2D_2DRendererDraw(uint32_t p1, uint32_t p2, uint32_t p3, uint32_t p4) {
+    (void)p1; (void)p2; (void)p3; (void)p4;
+    return g_2dRendererReady ? 0 : -1;
+}
+
+void __cdecl G2D_2DRendererInit(void) { g_2dRendererReady = 1; }
+void __cdecl G2D_2DRendererCreate(void) { g_2dRendererReady = 1; }
+
+int __cdecl G2D_AttachWindow(HWND hwnd, uint32_t width, uint32_t height) {
+    if (!g_device) G2D_Init();
+    return g_device ? g_device->AttachWindow(hwnd, width, height) : -1;
+}
+
+int __cdecl G2D_BeginFrame(float r, float g, float b, float a) {
+    return g_device ? g_device->BeginFrame(r, g, b, a) : -1;
+}
+
+int __cdecl G2D_Present(uint32_t syncInterval) {
+    return g_device ? g_device->Present(syncInterval) : -1;
+}
+
+int __cdecl G2D_Resize(uint32_t width, uint32_t height) {
+    return g_device ? g_device->Resize(width, height) : -1;
+}
+
+void* __cdecl G2D_GetD3D11Device(void) {
+    return g_device ? g_device->GetD3D11Device() : nullptr;
+}
+
+void* __cdecl G2D_GetD3D11Context(void) {
+    return g_device ? g_device->GetD3D11Context() : nullptr;
+}
+
+int __cdecl G2D_DrawHUD(float pitchDeg, float bankDeg, float iasKts, float altMeters, float headingDeg, float vsiFpm) {
+    return g_device ? g_device->DrawHUD(pitchDeg, bankDeg, iasKts, altMeters, headingDeg, vsiFpm) : -1;
+}
+
+int __cdecl G2D_LoadCockpitPanel(const char* dayBmpPath, const char* nightBmpPath) {
+    return g_device ? g_device->LoadCockpitPanel(dayBmpPath, nightBmpPath) : -1;
+}
+
+int __cdecl G2D_DrawCockpitPanel(const FSX_CockpitGaugeState* state) {
+    return g_device ? g_device->DrawCockpitPanel(state) : -1;
+}
+
+int __cdecl G2D_MapClientToPanel(int clientX, int clientY, float* outX640, float* outY480) {
+    return g_device ? g_device->MapClientToPanel(clientX, clientY, outX640, outY480) : 0;
+}
+
+} // extern "C"

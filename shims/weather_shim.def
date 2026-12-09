@@ -1,0 +1,10 @@
+; Ordinal-compatible module definition for clean-room weather.dll
+LIBRARY weather
+EXPORTS
+    Weather_Init                        @1   NONAME
+    Weather_Deinit                      @2   NONAME
+    Weather_GetDefaultAtmosphere        @4   NONAME
+    Weather_ParseMetar                  @35  NONAME
+    Weather_GetAtmosphereAtAlt          @39  NONAME
+    Weather_SetTimeOfDay                @40  NONAME
+    Weather_GetSkyState                 @41  NONAME

@@ -1,0 +1,10 @@
+; Ordinal-compatible module definition for clean-room panels.dll
+LIBRARY panels
+EXPORTS
+    Panels_Init                         @1   NONAME
+    Panels_Deinit                       @2   NONAME
+    Panels_LoadAircraft                 @3   NONAME
+    Panels_UnloadAircraft               @4   NONAME
+    Panels_GetSDKTable                  @93  NONAME
+    Panels_SyncTelemetry                @94  NONAME
+    Panels_SyncCockpitState             @95  NONAME

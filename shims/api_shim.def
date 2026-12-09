@@ -1,0 +1,14 @@
+; Ordinal-compatible module definition for clean-room API.DLL shim
+LIBRARY API
+EXPORTS
+    FSX_IsSteamCoExistence              @1   NONAME
+    FSX_API_SetHostCallbacks            @2   NONAME
+    FSX_MemInit                         @104 NONAME
+    FSX_MemShutdown                     @105 NONAME
+    FSX_MemAlloc                        @107 NONAME
+    FSX_MemFree                         @109 NONAME
+    FSX_MemMove                         @111 NONAME
+    FSX_StrNCopyMBCS                    @158 NONAME
+    FSX_SafeStrLen                      @160 NONAME
+    FSX_StrICmpMBCS                     @163 NONAME
+    GetApplication                      @280

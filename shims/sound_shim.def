@@ -1,0 +1,10 @@
+; Ordinal-compatible module definition for clean-room sound.dll
+LIBRARY sound
+EXPORTS
+    Sound_Nop                           @1   NONAME
+    Sound_Init                          @3   NONAME
+    Sound_Deinit                        @4   NONAME
+    Sound_UpdateListener                @5   NONAME
+    Sound_IsMuted                       @6   NONAME
+    Sound_SetEngineState                @7   NONAME
+    Sound_SetFlightWarnings             @8   NONAME

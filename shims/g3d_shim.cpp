@@ -1,0 +1,5432 @@
+// Clean-room g3d.dll D3D11 3D perspective terrain mesh + fixed HUD reticle
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <DirectXMath.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include "fsx_gauge_res.h"
+#include "fsx_autogen_spb.h"
+
+using namespace DirectX;
+
+namespace {
+
+struct VertexPosColor {
+    float x, y, z;
+    float r, g, b, a;
+    float u, v;
+    float w0, w1, w2, w3;
+};
+
+struct FrameConstants {
+    XMFLOAT4X4 transform;
+    XMFLOAT4   camPos;     // xyz = camera world pos, w = elapsedTimeSec
+    XMFLOAT4   texFlags;   // x = useTex, y = blend4, z = alphaClip, w = mode (0=world,1=sky,2=cloud,3=hud)
+    XMFLOAT4   sunDir;     // xyz = normalized sun dir, w = fogRange
+    XMFLOAT4   fogColor;    // xyz = horizon fog color, w = fogStart
+    XMFLOAT4   windParams;  // x = windDirRad, y = windSpeedKts, z = 0, w = 0
+    XMFLOAT4   terrainRect; // x = baseX, y = baseZ, z = invSpan, w = hasWaterMask
+    XMFLOAT4X4 worldMat;
+};
+
+const char* kCleanRoomHlsl = R"(
+Texture2D    g_tex       : register(t0);
+Texture2D    g_tex1      : register(t1);
+Texture2D    g_tex2      : register(t2);
+Texture2D    g_tex3      : register(t3);
+Texture2D    g_waterTex  : register(t4);
+Texture2D    g_waterTex2 : register(t5);
+Texture2D    g_waterTex3 : register(t6);
+Texture2D    g_waterDet  : register(t7);
+Texture2D    g_waterCap  : register(t8);
+Texture2D    g_waterMask : register(t9);
+Texture2D    g_detailTex : register(t10);
+SamplerState g_samp      : register(s0);
+SamplerState g_clampSamp : register(s1);
+cbuffer FrameConstants : register(b0) {
+    matrix transform;
+    float4 camPos;
+    float4 texFlags;
+    float4 sunDir;
+    float4 fogColor;
+    float4 windParams;
+    float4 terrainRect;
+    matrix worldMat;
+};
+struct VS_IN {
+    float3 pos    : POSITION;
+    float4 col    : COLOR;
+    float2 uv     : TEXCOORD0;
+    float4 blendW : TEXCOORD1;
+};
+struct PS_IN {
+    float4 pos      : SV_POSITION;
+    float4 col      : COLOR;
+    float2 uv       : TEXCOORD0;
+    float  fog      : TEXCOORD1;
+    float4 blendW   : TEXCOORD2;
+    float3 worldPos : TEXCOORD3;
+};
+PS_IN VS_Main(VS_IN input) {
+    PS_IN output;
+    output.pos = mul(float4(input.pos, 1.0f), transform);
+    output.col = input.col;
+    output.uv  = input.uv;
+    output.blendW = input.blendW;
+    float3 wp = mul(float4(input.pos, 1.0f), worldMat).xyz;
+    output.worldPos = wp;
+    float d = length(wp - camPos.xyz);
+    output.fog = (texFlags.w > 0.5f && texFlags.w < 3.5f) ? 0.0f : saturate((d - fogColor.w) / max(sunDir.w, 1000.0f));
+    return output;
+}
+float hash31(float3 p) {
+    p = frac(p * 0.1031f);
+    p += dot(p, p.yzx + 33.33f);
+    return frac((p.x + p.y) * p.z);
+}
+float noise3D(float3 p) {
+    float3 i = floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float n000 = hash31(i + float3(0,0,0));
+    float n100 = hash31(i + float3(1,0,0));
+    float n010 = hash31(i + float3(0,1,0));
+    float n110 = hash31(i + float3(1,1,0));
+    float n001 = hash31(i + float3(0,0,1));
+    float n101 = hash31(i + float3(1,0,1));
+    float n011 = hash31(i + float3(0,1,1));
+    float n111 = hash31(i + float3(1,1,1));
+    return lerp(
+        lerp(lerp(n000, n100, f.x), lerp(n010, n110, f.x), f.y),
+        lerp(lerp(n001, n101, f.x), lerp(n011, n111, f.x), f.y),
+        f.z);
+}
+float cloudDensity(float3 pos, float coverage, float timeSec) {
+    float h = saturate((pos.y - 1500.0f) / 1100.0f);
+    float hShape = smoothstep(0.0f, 0.18f, h) * smoothstep(1.0f, 0.30f, h);
+    if (hShape < 0.01f) return 0.0f;
+    float3 p = pos * 0.00052f + float3(timeSec * 0.006f, 0.0f, timeSec * 0.003f);
+    float f = 0.55f * noise3D(p)
+            + 0.30f * noise3D(p * 2.13f + float3(3.1f, 1.7f, 5.2f))
+            + 0.15f * noise3D(p * 4.47f + float3(7.4f, 2.3f, 1.9f));
+    float thresh = lerp(0.68f, 0.32f, saturate(coverage));
+    float d = saturate((f - thresh) / max(1.0f - thresh, 0.05f));
+    return d * hShape;
+}
+float hash21(float2 p) {
+    p = frac(p * float2(123.34f, 456.21f));
+    p += dot(p, p + 45.32f);
+    return frac(p.x * p.y);
+}
+float noise2D(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0f, 0.0f));
+    float c = hash21(i + float2(0.0f, 1.0f));
+    float d = hash21(i + float2(1.0f, 1.0f));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+float2 computeWaterBumpUV(float2 xz, float rotDeg, float uvScale, float sx, float sy, float t) {
+    float waveDir = windParams.x + radians(rotDeg);
+    float2 bmp = fmod(xz * (uvScale * 0.00045f), 256.0f);
+    float2 sc = float2(sin(waveDir), cos(waveDir));
+    float2 tb = bmp + t * float2(sx, sy) * 0.012f;
+    return float2(tb.x * sc.y - tb.y * sc.x, tb.x * sc.x + tb.y * sc.y);
+}
+float4 PS_Main(PS_IN input) : SV_TARGET {
+    float3 sun = normalize(sunDir.xyz);
+    float3 wPos = input.worldPos;
+    if (texFlags.w > 0.5f && texFlags.w < 1.5f) wPos += float3(camPos.x, camPos.y - 400.0f, camPos.z);
+    else if (texFlags.w > 1.5f && texFlags.w < 2.5f) wPos += float3(camPos.x, 0.0f, camPos.z);
+    float3 viewVec = wPos - camPos.xyz;
+    float  viewDist = max(length(viewVec), 0.001f);
+    float3 viewDir = viewVec / viewDist;
+
+    float dayFactor  = smoothstep(-0.12f, 0.25f, sun.y);
+    float nightFactor = 1.0f - dayFactor;
+    float duskFactor = saturate(1.0f - abs(sun.y - 0.02f) * 6.0f);
+
+    if (texFlags.w > 3.5f) {
+        // World-space emissive lights (runway/PAPI/taxiway/aircraft nav lights) with horizon fog
+        return lerp(input.col, float4(fogColor.rgb, input.col.a), input.fog * 0.65f);
+    }
+    if (texFlags.w > 2.5f) {
+        return input.col; // HUD
+    }
+    if (texFlags.w > 0.5f && texFlags.w < 1.5f) {
+        // Sky dome: smooth day/dusk/night zenith-to-horizon gradient + sun disc/glow + stars
+        float elev = saturate(viewDir.y);
+        float3 zenithDay   = float3(0.11f, 0.28f, 0.56f);
+        float3 zenithNight = float3(0.012f, 0.020f, 0.055f);
+        float3 zenithCol   = lerp(zenithNight, zenithDay, dayFactor);
+        float3 horizonCol  = fogColor.rgb;
+        float3 skyGrad     = lerp(horizonCol, zenithCol, pow(elev, 0.55f));
+        if (texFlags.x > 0.5f && dayFactor > 0.05f) {
+            float3 texSky = g_tex.Sample(g_samp, input.uv).rgb;
+            skyGrad = lerp(skyGrad, texSky, 0.35f * dayFactor);
+        }
+        float sunCos = saturate(dot(viewDir, sun));
+        float sunVis = smoothstep(-0.08f, 0.08f, sun.y);
+        float sunGlow = (pow(sunCos, 12.0f) * 0.35f + pow(sunCos, 256.0f) * 1.4f) * sunVis;
+        float3 sunCol = lerp(float3(1.0f, 0.55f, 0.25f), float3(1.0f, 0.92f, 0.76f), saturate(sun.y * 4.0f));
+        skyGrad += sunCol * sunGlow;
+        if (nightFactor > 0.15f && elev > 0.05f) {
+            float3 starCell = floor(viewDir * 240.0f);
+            float sh = hash31(starCell);
+            if (sh > 0.994f) {
+                float twinkle = 0.6f + 0.4f * sin(camPos.w * 2.5f + sh * 100.0f);
+                skyGrad += float3(0.85f, 0.90f, 1.0f) * nightFactor * smoothstep(0.05f, 0.25f, elev) * twinkle * 0.85f;
+            }
+        }
+        return float4(skyGrad, 1.0f);
+    }
+    if (texFlags.w > 1.5f && texFlags.w < 2.5f) {
+        // Full 3D Raymarched Volumetric Clouds (FBM + Beer-Lambert self-shadow + HG scattering)
+        float t0 = (1500.0f - camPos.y) / (abs(viewDir.y) > 1e-4f ? viewDir.y : 1e-4f);
+        float t1 = (2600.0f - camPos.y) / (abs(viewDir.y) > 1e-4f ? viewDir.y : 1e-4f);
+        float tEnter = max(0.0f, min(t0, t1));
+        float tExit  = min(22000.0f, max(t0, t1));
+        if (camPos.y >= 1500.0f && camPos.y <= 2600.0f) {
+            tEnter = 0.0f;
+            tExit  = (viewDir.y > 0.0f) ? min(22000.0f, t1) : min(22000.0f, t0);
+            if (tExit <= 0.0f) tExit = 22000.0f;
+        }
+        if (tExit <= tEnter + 10.0f) discard;
+
+        const int kSteps = 20;
+        float marchLen = min(tExit - tEnter, 9000.0f);
+        float stepLen = marchLen / (float)kSteps;
+        float dither = frac(sin(dot(input.pos.xy, float2(12.9898f, 78.233f))) * 43758.5453f);
+        float tCur = tEnter + dither * stepLen;
+
+        float coverage = saturate(texFlags.x);
+        float cosTheta = dot(viewDir, sun);
+        float g = 0.45f;
+        float hg = (1.0f - g * g) / (4.0f * 3.14159265f * pow(max(1.0f + g * g - 2.0f * g * cosTheta, 0.05f), 1.5f));
+        float phase = 0.75f + hg * 1.8f;
+
+        float3 accumCol = float3(0.0f, 0.0f, 0.0f);
+        float transmittance = 1.0f;
+        float3 ambientCol = lerp(float3(0.04f, 0.06f, 0.11f), lerp(float3(0.45f, 0.54f, 0.68f), fogColor.rgb, 0.35f), dayFactor);
+        float3 sunLitBase = lerp(float3(0.95f, 0.58f, 0.35f), float3(1.00f, 0.97f, 0.92f), 1.0f - duskFactor * 0.75f);
+        float3 sunLitCol  = lerp(float3(0.08f, 0.11f, 0.18f), sunLitBase * (0.90f + 0.25f * saturate(sun.y)), dayFactor);
+
+        [loop]
+        for (int s = 0; s < kSteps; ++s) {
+            if (transmittance < 0.02f) break;
+            float3 samplePos = camPos.xyz + viewDir * tCur;
+            float dens = cloudDensity(samplePos, coverage, camPos.w);
+            if (dens > 0.004f) {
+                float dShadow = cloudDensity(samplePos + sun * 220.0f, coverage, camPos.w) * 0.65f
+                              + cloudDensity(samplePos + sun * 520.0f, coverage, camPos.w) * 0.35f;
+                float lightT = exp(-dShadow * 2.4f);
+                float hFrac = saturate((samplePos.y - 1500.0f) / 1100.0f);
+                float3 stepCol = lerp(ambientCol, sunLitCol * phase, saturate(lightT * (0.45f + 0.55f * hFrac)));
+                float stepAlpha = 1.0f - exp(-dens * stepLen * 0.0028f);
+                accumCol += transmittance * stepCol * stepAlpha;
+                transmittance *= (1.0f - stepAlpha);
+            }
+            tCur += stepLen;
+        }
+        float cloudAlpha = saturate(1.0f - transmittance);
+        if (cloudAlpha < 0.01f) discard;
+        float distFade = 1.0f - saturate((tEnter - 10000.0f) / 12000.0f);
+        float3 finalCol = lerp(fogColor.rgb, accumCol / max(cloudAlpha, 0.001f), distFade);
+        return float4(finalCol, cloudAlpha * distFade);
+    }
+
+    float blueDom = min(input.col.b - input.col.g * 1.12f, input.col.b - input.col.r * 1.45f);
+    if (terrainRect.w > 0.5f) {
+        float2 maskUV = (input.worldPos.xz - terrainRect.xy) * terrainRect.z;
+        float vecMask = g_waterMask.Sample(g_clampSamp, maskUV).r;
+        blueDom = (vecMask - 0.5f) * 2.0f;
+    }
+    float shoreZone = saturate(1.0f - abs(blueDom) * 2.2f);
+    float cNoise = (noise2D(input.worldPos.xz * 0.0065f) - 0.5f) * 0.14f
+                 + (noise2D(input.worldPos.xz * 0.0220f) - 0.5f) * 0.05f;
+    float bluePerturbed = blueDom + cNoise * shoreZone;
+    float aaWidth = max(fwidth(bluePerturbed) * 2.0f, 0.045f);
+    float waterMask = smoothstep(-aaWidth, aaWidth, bluePerturbed);
+
+    float4 texCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (texFlags.x > 0.5f && waterMask < 0.999f) {
+        if (texFlags.y > 0.5f) {
+            float4 t0 = g_tex.Sample(g_samp, input.uv);
+            float4 t1 = g_tex1.Sample(g_samp, input.uv);
+            float4 t2 = g_tex2.Sample(g_samp, input.uv);
+            float4 t3 = g_tex3.Sample(g_samp, input.uv);
+            float4 w = input.blendW;
+            float detail = (t0.g - 0.5f) * 0.16f;
+            w = saturate(w + float4(detail, -detail * 0.5f, -detail * 0.5f, detail * 0.5f));
+            float wsum = max(w.x + w.y + w.z + w.w, 0.0001f);
+            w /= wsum;
+            texCol = t0 * w.x + t1 * w.y + t2 * w.z + t3 * w.w;
+        } else {
+            texCol = g_tex.Sample(g_samp, input.uv);
+        }
+        if (texFlags.y > 0.5f) {
+            float det = g_detailTex.Sample(g_samp, input.uv * 22.0f).g;
+            float detBlend = 1.0f - smoothstep(600.0f, 3800.0f, viewDist);
+            texCol.rgb *= lerp(1.0f, 0.76f + 0.48f * det, detBlend);
+        }
+    }
+    float sunFactor = lerp(0.14f, 1.08f, dayFactor);
+    float4 litCol = float4(input.col.rgb * texCol.rgb * sunFactor, input.col.a * texCol.a);
+    if (texFlags.z > 0.5f) clip(litCol.a - 0.35f);
+    if (windParams.z > 0.5f && nightFactor > 0.05f) {
+        // Warm night-lit windows on buildings & autogen houses
+        float wy = frac(wPos.y * 0.36f);
+        float wx = frac((wPos.x + wPos.z) * 0.28f);
+        float winCell = hash21(floor(float2((wPos.x + wPos.z) * 0.28f, wPos.y * 0.36f)));
+        if (wy > 0.28f && wy < 0.72f && wx > 0.25f && wx < 0.75f && winCell > 0.48f) {
+            litCol.rgb += float3(1.0f, 0.80f, 0.42f) * nightFactor * 0.95f;
+        }
+    }
+    if (waterMask < 0.999f && shoreZone > 0.01f && terrainRect.w > 0.5f) {
+        float beachMask = smoothstep(-0.18f, -0.01f, bluePerturbed) * (1.0f - waterMask);
+        litCol.rgb = lerp(litCol.rgb, float3(0.75f, 0.69f, 0.53f) * sunFactor, beachMask * 0.75f);
+    }
+
+    if (waterMask > 0.001f) {
+        // FSX Water40.fx-derived multi-layer animated water + whitecaps + Fresnel + sun specular
+        float t = camPos.w;
+        float windFactor = 0.9f + sqrt(max(windParams.y, 1.0f) / 32.0f) * 0.25f;
+        float2 uv1 = computeWaterBumpUV(input.worldPos.xz,   0.0f, 12.0f,  0.40f, -0.40f, t);
+        float2 uv2 = computeWaterBumpUV(input.worldPos.xz,  42.0f, 19.0f, -0.55f,  0.35f, t);
+        float2 uv3 = computeWaterBumpUV(input.worldPos.xz, -35.0f, 27.0f,  0.30f,  0.60f, t);
+        float2 uvD = computeWaterBumpUV(input.worldPos.xz,  18.0f, 65.0f, -0.80f, -0.50f, t);
+
+        float DetailBumpBlend = pow(saturate(1.0f - viewDist / 350.0f), 2.0f);
+        float3 Bump = float3(0.0f, 0.0f, 0.45f);
+        float crashFactor = 0.0f;
+
+        float3 b1 = normalize(g_waterTex.Sample(g_samp, uv1).xyz * 2.0f - 1.0f);
+        crashFactor += 0.40f * (1.0f - abs(dot(b1, Bump)));
+        Bump = normalize(Bump + 0.40f * b1);
+
+        float3 b2 = normalize(g_waterTex2.Sample(g_samp, uv2).xyz * 2.0f - 1.0f) * 0.35f;
+        crashFactor += 0.35f * (1.0f - abs(dot(b2, Bump)));
+        Bump = normalize(Bump + b2);
+
+        float3 b3 = normalize(g_waterTex3.Sample(g_samp, uv3).xyz * 2.0f - 1.0f) * 0.25f;
+        crashFactor += 0.25f * (1.0f - abs(dot(b3, Bump)));
+        Bump = normalize(Bump + b3);
+
+        float3 bDet = normalize(g_waterDet.Sample(g_samp, uvD).xyz * 2.0f - 1.0f) * 0.30f;
+        Bump = normalize(float3(Bump.xy + DetailBumpBlend * bDet.xy, Bump.z));
+        float waveDistAtten = 1.0f - smoothstep(800.0f, 5000.0f, viewDist);
+        float normScale = 0.08f + 0.37f * waveDistAtten;
+        float3 vSurfaceNorm = normalize(float3(Bump.x * normScale, Bump.z, Bump.y * normScale));
+
+        // Use flat sea-level Y for water view vector so sloped coastal triangles never show seams
+        float3 waterViewDir = normalize(float3(wPos.x, 0.0f, wPos.z) - camPos.xyz);
+
+        crashFactor = saturate((0.8f + windParams.y / 32.0f) * pow(1.45f * crashFactor, 6.0f)) * waveDistAtten;
+        float3 whiteCap = g_waterCap.Sample(g_samp, uv1 * 10.0f).rgb;
+
+        float lightFactor_sun = saturate(dot(sun, vSurfaceNorm));
+        float3 vHN = normalize(sun - waterViewDir);
+        float specBase = saturate(dot(vSurfaceNorm, vHN));
+        float specPow  = lerp(24.0f, 96.0f, waveDistAtten);
+        float specularFactor = 0.50f * pow(specBase, specPow) * (0.20f + 0.80f * waveDistAtten);
+
+        float3 reflDir = reflect(waterViewDir, vSurfaceNorm);
+        float3 reflSky = lerp(fogColor.rgb, float3(0.11f, 0.28f, 0.56f), pow(saturate(reflDir.y), 0.55f));
+        float fresnel = 0.08f + 0.78f * pow(1.0f - saturate(dot(-waterViewDir, vSurfaceNorm)), 4.0f);
+
+        float shallowMask = 1.0f - smoothstep(0.0f, 0.28f, bluePerturbed);
+        float3 baseWater = lerp(float3(0.04f, 0.16f, 0.32f), float3(0.09f, 0.36f, 0.46f), shallowMask);
+        float3 waterCol = (0.72f * lightFactor_sun * dayFactor + lerp(0.12f, 0.58f, dayFactor)) * lerp(baseWater, reflSky, fresnel);
+
+        // Animated rolling shore surf & wave splashing along coastlines
+        float shoreDist = saturate(bluePerturbed / 0.24f);
+        float wavePhase1 = frac(shoreDist * 2.5f + t * 0.22f);
+        float wavePhase2 = frac(shoreDist * 2.5f + t * 0.22f + 0.5f);
+        float crest1 = smoothstep(0.0f, 0.15f, wavePhase1) * smoothstep(0.55f, 0.15f, wavePhase1);
+        float crest2 = smoothstep(0.0f, 0.15f, wavePhase2) * smoothstep(0.55f, 0.15f, wavePhase2);
+        float splashNoise = g_waterCap.Sample(g_samp, input.worldPos.xz * 0.035f + float2(t * 0.02f, -t * 0.015f)).r;
+        float shoreSplash = saturate((crest1 + crest2) * (0.55f + 0.75f * splashNoise) * (1.0f - shoreDist) * 1.35f);
+        float edgeWash = smoothstep(0.08f, 0.0f, shoreDist) * (0.5f + 0.5f * sin(t * 1.6f + noise2D(input.worldPos.xz * 0.02f) * 6.283f));
+        float totalSurf = saturate(shoreSplash + edgeWash * 0.65f) * waveDistAtten;
+
+        waterCol = lerp(waterCol, float3(0.88f, 0.93f, 0.96f) * (0.72f + 0.28f * lightFactor_sun), totalSurf * 0.75f);
+        waterCol = lerp(waterCol, (0.8f * lightFactor_sun + 0.2f) * whiteCap, crashFactor * 0.65f);
+        waterCol += float3(1.0f, 0.94f, 0.80f) * specularFactor;
+        litCol = lerp(litCol, float4(waterCol, 1.0f), waterMask);
+    }
+    return lerp(litCol, float4(fogColor.rgb, litCol.a), input.fog);
+}
+)";
+
+enum RenderBucket {
+    BUCKET_TERRAIN = 0,
+    BUCKET_OPAQUE  = 1,
+    BUCKET_ALPHA   = 2,
+    BUCKET_SHADOW  = 3,
+    BUCKET_UI      = 4,
+    BUCKET_COUNT   = 5
+};
+
+constexpr int kGridN = 129; // 129x129 vertices = 128x128 quads (16 km half-span @ 250 m)
+
+HMODULE                  g_hG2d         = nullptr;
+ID3D11Device*            g_dev          = nullptr;
+ID3D11DeviceContext*     g_ctx          = nullptr;
+ID3D11VertexShader*      g_vs           = nullptr;
+ID3D11PixelShader*       g_ps           = nullptr;
+ID3D11InputLayout*       g_layout       = nullptr;
+ID3D11Buffer*            g_terrainVb    = nullptr;
+ID3D11Buffer*            g_terrainIb    = nullptr;
+ID3D11Buffer*            g_runwayVb     = nullptr;
+ID3D11Buffer*            g_apBgVb       = nullptr;
+ID3D11Buffer*            g_mdlVb        = nullptr;
+ID3D11Buffer*            g_mdlIb        = nullptr;
+ID3D11Buffer*            g_hudVb        = nullptr;
+ID3D11Buffer*            g_cb           = nullptr;
+ID3D11RasterizerState*   g_rsSolid      = nullptr;
+ID3D11RasterizerState*   g_rsApBg       = nullptr;
+ID3D11RasterizerState*   g_rsRunway     = nullptr;
+ID3D11RasterizerState*   g_rsMarkings   = nullptr;
+ID3D11DepthStencilState* g_dsWorld      = nullptr;
+ID3D11DepthStencilState* g_dsHud        = nullptr;
+ID3D11BlendState*        g_bsAlpha      = nullptr;
+ID3D11SamplerState*      g_texSamp      = nullptr;
+ID3D11ShaderResourceView* g_terrainSrv  = nullptr;
+ID3D11ShaderResourceView* g_rwyTexSrv      = nullptr;
+ID3D11ShaderResourceView* g_taxiTexSrv     = nullptr;
+ID3D11ShaderResourceView* g_apronTexSrv    = nullptr;
+ID3D11ShaderResourceView* g_roadTexSrv     = nullptr;
+ID3D11ShaderResourceView* g_rwyMarkTexSrv  = nullptr;
+ID3D11ShaderResourceView* g_taxiMarkTexSrv = nullptr;
+ID3D11ShaderResourceView* g_parkTexSrv     = nullptr;
+ID3D11ShaderResourceView* g_bldgTexSrv     = nullptr;
+ID3D11ShaderResourceView* g_roofTexSrv     = nullptr;
+ID3D11Buffer*             g_navLightVb     = nullptr;
+ID3D11ShaderResourceView* g_treeTexSrv  = nullptr;
+ID3D11ShaderResourceView* g_skyTexSrv   = nullptr;
+ID3D11ShaderResourceView* g_cloudTexSrv = nullptr;
+ID3D11ShaderResourceView* g_waterTexSrv  = nullptr;
+ID3D11ShaderResourceView* g_waterTex2Srv = nullptr;
+ID3D11ShaderResourceView* g_waterTex3Srv = nullptr;
+ID3D11ShaderResourceView* g_waterDetSrv  = nullptr;
+ID3D11ShaderResourceView* g_waterCapSrv  = nullptr;
+ID3D11ShaderResourceView* g_detTexSrv    = nullptr;
+ID3D11Texture2D*          g_waterMaskTex = nullptr;
+ID3D11ShaderResourceView* g_waterMaskSrv = nullptr;
+ID3D11SamplerState*       g_clampSamp    = nullptr;
+float                     g_terrainBaseX = 0.0f;
+float                     g_terrainBaseZ = 0.0f;
+float                     g_terrainInvSpan = 0.0f;
+bool                      g_hasWaterMask = false;
+ID3D11DepthStencilState*  g_dsCloud     = nullptr;
+ID3D11RasterizerState*    g_rsCloud     = nullptr;
+ID3D11Buffer*             g_skyVb       = nullptr;
+ID3D11Buffer*             g_cloudVb     = nullptr;
+UINT                      g_skyVertCount   = 0;
+UINT                      g_cloudVertCount = 0;
+
+struct FSX_SkyState {
+    double sunDirX, sunDirY, sunDirZ;
+    double visibilityMeters;
+    double cloudCoverage;
+    double windDirDeg;
+    double windSpeedKts;
+    double timeOfDayHours;
+};
+using WeatherGetSkyFn = int(__cdecl*)(FSX_SkyState*);
+HMODULE         g_hWeather    = nullptr;
+WeatherGetSkyFn g_pGetSky     = nullptr;
+double          g_worldTimeSec = 0.0;
+
+enum AnimChannel {
+    ANIM_NONE = 0,
+    ANIM_PROP,
+    ANIM_ELEVATOR,
+    ANIM_AILERON_L,
+    ANIM_AILERON_R,
+    ANIM_RUDDER,
+    ANIM_FLAPS,
+    ANIM_WHEEL,
+    ANIM_STEER,
+    ANIM_YOKE_X,
+    ANIM_YOKE_Y,
+    ANIM_RUDDER_PEDAL,
+    ANIM_THROTTLE,
+    ANIM_FLAPS_HANDLE
+};
+enum VisCond {
+    VIS_ALWAYS = 0,
+    VIS_PROP_STILL,
+    VIS_PROP_SLOW,
+    VIS_PROP_BLUR,
+    VIS_WHEEL_STILL,
+    VIS_WHEEL_BLUR,
+    VIS_HIDDEN
+};
+struct MdlRotKey   { float t, qx, qy, qz, qw; };
+struct MdlTransKey { float t, x, y, z; };
+struct MdlAnimStream {
+    AnimChannel channel = ANIM_NONE;
+    float length = 100.0f;
+    std::vector<MdlRotKey>   rotKeys;
+    std::vector<MdlTransKey> transKeys;
+};
+struct MdlScenNode {
+    int16_t  child = -1, peer = -1;
+    uint32_t tranIdx = 0;
+    int16_t  streamId = -1;
+    VisCond  vis = VIS_ALWAYS;
+};
+struct MdlPartBatch {
+    UINT startIndex;
+    UINT indexCount;
+    ID3D11ShaderResourceView* srv;
+    uint32_t nodeIdx;
+    VisCond  vis;
+    bool     isAlpha;
+    bool     alphaClip;
+};
+std::vector<ID3D11ShaderResourceView*> g_mdlSrvs;
+std::vector<MdlPartBatch>              g_mdlBatches;
+std::vector<MdlScenNode>               g_mdlScen;
+std::vector<XMFLOAT4X4>                g_mdlBaseTrans;
+std::vector<MdlAnimStream>             g_mdlStreams;
+std::vector<XMMATRIX>                  g_mdlNodeMats;
+
+double g_animPropRpm  = 1800.0;
+double g_animElev     = 0.0;
+double g_animAil      = 0.0;
+double g_animRud      = 0.0;
+double g_animFlaps    = 0.0;
+double g_animFlapsCur = 0.0;
+double g_animSpeedKts = 0.0;
+bool   g_animOnGround = false;
+double g_propPhase01  = 0.0;
+double g_wheelPhase01 = 0.0;
+LARGE_INTEGER g_animPrevQpc = {};
+double        g_animQpcFreq = 0.0;
+UINT                     g_terrainIdxCount = 0;
+UINT                     g_mdlIdxCount     = 0;
+std::vector<VertexPosColor> g_runwayVerts;
+std::vector<VertexPosColor> g_rwySurfVerts;
+std::vector<VertexPosColor> g_taxiSurfVerts;
+std::vector<VertexPosColor> g_apronSurfVerts;
+std::vector<VertexPosColor> g_roadSurfVerts;
+std::vector<VertexPosColor> g_rwyMarkVerts;
+std::vector<VertexPosColor> g_taxiMarkVerts;
+std::vector<VertexPosColor> g_parkVerts;
+std::vector<VertexPosColor> g_bldgSurfVerts;
+std::vector<VertexPosColor> g_bldgRoofVerts;
+std::vector<VertexPosColor> g_lightVerts;
+std::vector<VertexPosColor> g_markingVerts;
+bool                     g_runwayDirty  = false;
+constexpr UINT           kMaxRunwayVerts = 262144;
+
+struct FSX_GenericBldgDesc {
+    float    wx, wy, wz, headingDeg, scale;
+    uint16_t gbShape, sizeX, sizeZ;
+    uint16_t botTex, sizeBotY, texBotX, texBotZ;
+    uint16_t winTex, sizeWinY, texWinX, texWinY, texWinZ;
+    uint16_t topTex, sizeTopY, texTopX, texTopZ;
+    uint16_t roofTex, texRoofX, texRoofZ, sizeRoofY, texRoofY;
+    uint16_t gableTex, texGable;
+};
+
+struct GbTexturedBatch {
+    ID3D11ShaderResourceView* srv;
+    std::vector<VertexPosColor> verts;
+};
+ID3D11Buffer*                                               g_gbVb = nullptr;
+UINT                                                        g_gbVbCap = 0;
+bool                                                        g_gbDirty = false;
+std::unordered_map<ID3D11ShaderResourceView*, std::vector<VertexPosColor>> g_gbBuckets;
+std::vector<GbTexturedBatch>                                g_gbDrawList;
+std::unordered_map<std::string, ID3D11ShaderResourceView*>  g_sceneryTexCache;
+
+struct StaticMdlAsset {
+    ID3D11Buffer*                          vb = nullptr;
+    ID3D11Buffer*                          ib = nullptr;
+    UINT                                   idxCount = 0;
+    std::vector<ID3D11ShaderResourceView*> srvs;
+    std::vector<MdlPartBatch>              batches;
+};
+struct StaticMdlPlacement {
+    std::string guidKey;
+    float wx, wy, wz;
+    float pitchDeg, bankDeg, headingDeg, scale;
+};
+std::unordered_map<std::string, StaticMdlAsset> g_staticMdlAssets;
+std::vector<StaticMdlPlacement>                 g_staticMdlPlacements;
+struct ApBgBatch {
+    UINT startVertex;
+    UINT vertexCount;
+    ID3D11ShaderResourceView* srv;
+};
+std::vector<VertexPosColor> g_apBgVerts;
+std::vector<ApBgBatch>      g_apBgBatches;
+bool                        g_apBgDirty  = false;
+constexpr UINT              kMaxApBgVerts = 16384;
+
+float g_mdlX = 0.0f, g_mdlY = 18.5f, g_mdlZ = 0.0f;
+float g_mdlMinY = -1.35f;
+float g_mdlPitch = 0.0f, g_mdlBank = 0.0f, g_mdlHeading = 0.0f;
+bool  g_chaseCam = true;
+int   g_cockpitMode = 0; // 0 = Chase, 1 = 3D Virtual Cockpit, 2 = 2D Cockpit
+float g_camYawOffsetDeg   = 0.0f;
+float g_camPitchOffsetDeg = 0.0f;
+
+ID3D11Buffer*                          g_vcVb = nullptr;
+ID3D11Buffer*                          g_vcIb = nullptr;
+UINT                                   g_vcIdxCount = 0;
+std::vector<ID3D11ShaderResourceView*> g_vcSrvs;
+std::vector<MdlPartBatch>              g_vcBatches;
+std::vector<MdlScenNode>               g_vcScen;
+std::vector<XMFLOAT4X4>                g_vcBaseTrans;
+std::vector<MdlAnimStream>             g_vcStreams;
+std::vector<XMMATRIX>                  g_vcNodeMats;
+
+struct FSX_VcTelemetry {
+    float pitchDeg, bankDeg, airspeedKts, altMeters, headingDeg, verticalSpeedFpm;
+    float rpm, throttle, flaps, aileron, elevator, rudder;
+    float kollsmanHpa, headingBugDeg, sunY;
+    int   brakesOn, isStalling, masterBat, avionicsOn, panelLightsOn;
+    int   com1Khz, nav1Khz, xpdrCode;
+    float obs1Deg, nav1Cdi, nav1Gs, nav1DmeNm;
+    int   nav1ToFrom, nav1HasGs, nav1HasDme;
+    float adfBearingDeg;
+    int   adfKhz, adfValid;
+    char  nav1Ident[8];
+    char  adfIdent[8];
+};
+FSX_VcTelemetry g_vcTel = {0, 0, 92.0f, 300.0f, 360.0f, 0, 2100.0f, 0.75f, 0, 0, 0, 0, 1013.25f, 360.0f, 0.65f, 0, 0, 1, 1, 0, 118500, 110300, 1200, 360.0f, 0, 0, 0, 0, 0, 0, 0, 350, 0, "", ""};
+bool g_hasVcTel = false;
+
+ID3D11RenderTargetView*   g_vcRtv1 = nullptr;
+ID3D11ShaderResourceView* g_vcSrv1 = nullptr;
+ID3D11RenderTargetView*   g_vcRtv2 = nullptr;
+ID3D11ShaderResourceView* g_vcSrv2 = nullptr;
+ID3D11VertexShader*       g_vc2dVs = nullptr;
+ID3D11PixelShader*        g_vc2dPs = nullptr;
+ID3D11InputLayout*        g_vc2dLayout = nullptr;
+ID3D11Buffer*             g_vc2dVb = nullptr;
+ID3D11VertexShader*       g_vcTex2dVs = nullptr;
+ID3D11PixelShader*        g_vcTex2dPs = nullptr;
+ID3D11InputLayout*        g_vcTex2dLayout = nullptr;
+ID3D11Buffer*             g_vcTex2dVb = nullptr;
+ID3D11SamplerState*       g_vcTexSamp = nullptr;
+FSXGaugeTextureSet        g_vcGauges;
+
+using TerrElevFn     = int(__cdecl*)(double, double, double*);
+using TerrGetLcTexFn = int(__cdecl*)(double, double, int, char*, int);
+using TerrIsWaterFn  = int(__cdecl*)(double, double);
+using TerrGetMdlFn   = int(__cdecl*)(const char*, const uint8_t*, uint8_t*, uint32_t, uint32_t*, char*, int);
+using TerrExclAgnFn  = int(__cdecl*)(double, double);
+using TerrRegClassFn = int(__cdecl*)(double, double, int, uint8_t*, uint8_t*, uint8_t*);
+HMODULE        g_hTerr        = nullptr;
+TerrElevFn     g_pTerrElev    = nullptr;
+TerrGetLcTexFn g_pTerrLcTex   = nullptr;
+TerrGetLcTexFn g_pTerrApTex   = nullptr;
+TerrIsWaterFn  g_pTerrIsWater = nullptr;
+TerrGetMdlFn   g_pTerrGetMdl  = nullptr;
+TerrExclAgnFn  g_pTerrExclAgn = nullptr;
+TerrRegClassFn g_pTerrRegClass = nullptr;
+double         g_originLat   = 37.92013;
+double         g_originLon   = 21.29265;
+int            g_lastCellX   = 0x7fffffff;
+int            g_lastCellZ   = 0x7fffffff;
+
+// Exact FSX QMID15 (LOD13) ground/autogen cell math
+constexpr double kQ15DLon = 3.75 / 256.0;
+constexpr double kQ15DLat = 2.8125 / 256.0;
+
+static void fsx_qmid15_from_latlon(double lat, double lon, int32_t& qx, int32_t& qy) {
+    qx = static_cast<int32_t>(floor((lon + 180.0) / kQ15DLon));
+    qy = static_cast<int32_t>(floor((90.0 - lat) / kQ15DLat));
+}
+
+static void fsx_qmid15_bounds(int32_t qx, int32_t qy, double& lat0, double& lat1, double& lon0, double& lon1) {
+    lon0 = -180.0 + static_cast<double>(qx) * kQ15DLon;
+    lon1 = lon0 + kQ15DLon;
+    lat1 = 90.0 - static_cast<double>(qy) * kQ15DLat;
+    lat0 = lat1 - kQ15DLat;
+}
+
+static uint32_t fsx_qmid15_seed(int32_t qx, int32_t qy) {
+    return (static_cast<uint32_t>(qx) * 73856093u) ^ (static_cast<uint32_t>(qy) * 19349663u);
+}
+
+struct TerrainBatch {
+    UINT startIndex;
+    UINT indexCount;
+    ID3D11ShaderResourceView* srv[4];
+    bool blended;
+};
+std::vector<TerrainBatch> g_terrainBatches;
+std::unordered_map<std::string, ID3D11ShaderResourceView*> g_lcSrvCache;
+std::unordered_map<std::string, std::vector<std::string>>  g_lcVarsCache;
+
+struct AgnBuildingRec { float x, y, dirX, dirY, w, d; };
+struct AgnVegRec      { float x, y, w, d; };
+struct AgnPolyRec {
+    uint8_t guid[16];
+    std::vector<std::pair<float, float>> pts;
+};
+struct AgnVegGroup {
+    uint8_t guid[16];
+    std::vector<AgnVegRec> rects;
+};
+struct AgnBldgGroup {
+    uint8_t guid[16];
+    std::vector<AgnBuildingRec> recs;
+};
+struct Agn2ObjRec {
+    uint8_t guid[16];
+    AgnBuildingRec rec;
+};
+struct AgnTileData {
+    int32_t heightWeights[4] = {10, 0, 0, 0};
+    std::vector<AgnBldgGroup>   bldgGroups;
+    std::vector<AgnBuildingRec> rowHouses;
+    std::vector<AgnPolyRec>     polyBldgs;
+    std::vector<AgnVegGroup>    vegGroups;
+    std::vector<AgnVegRec>      vegSpots;
+    std::vector<AgnPolyRec>     vegPolys;
+    std::vector<Agn2ObjRec>     agn2Objs;
+    bool loaded = false;
+};
+struct AgnCpuSubMesh {
+    std::vector<VertexPosColor> verts;
+    std::vector<uint32_t>       indices;
+    std::string                 texRelPath;
+    float minX = 0, maxX = 0, minY = 0, maxY = 0, minZ = 0, maxZ = 0;
+    bool valid = false;
+    bool alphaClip = false;
+};
+struct AgnTexBucketCpu {
+    std::string                 texRelPath;
+    std::vector<VertexPosColor> verts;
+};
+struct AgnTexBucketGpu {
+    ID3D11ShaderResourceView* srv = nullptr;
+    UINT startVertex = 0;
+    UINT vertexCount = 0;
+};
+std::unordered_map<std::string, AgnTileData>   g_agnCache;
+std::unordered_map<std::string, AgnCpuSubMesh> g_agnMeshCache;
+std::mutex                  g_agnMeshMtx;
+fsx_agn::AutogenDatabase    g_agnDb;
+ID3D11Buffer*               g_agnTreeVb    = nullptr;
+ID3D11Buffer*               g_agnBldgVb    = nullptr;
+std::vector<AgnTexBucketGpu> g_agnTreeDrawList;
+std::vector<AgnTexBucketGpu> g_agnBldgDrawList;
+std::vector<AgnTexBucketCpu> g_agnTreeBucketsCpu;
+std::vector<AgnTexBucketCpu> g_agnBldgBucketsCpu;
+bool                        g_agnDirty     = false;
+size_t                      g_agnLastApBgCount = 0;
+constexpr UINT              kMaxAgnTreeVerts = 1048576;
+constexpr UINT              kMaxAgnBldgVerts = 524288;
+
+// CVX Road/Stream/Railroad textured strip overlays
+std::unordered_map<std::string, std::vector<VertexPosColor>> g_vecStrips;
+ID3D11Buffer*                g_vecVb = nullptr;
+std::vector<AgnTexBucketGpu> g_vecDrawList;
+bool                         g_vecDirty = false;
+constexpr UINT               kMaxVecVerts = 524288;
+
+struct ChunkBuildResult {
+    int cellX = 0, cellZ = 0;
+    float baseX = 0.0f, baseZ = 0.0f, totalSpan = 0.0f;
+    float centerX = 0.0f, centerZ = 0.0f;
+    std::vector<VertexPosColor>  gridPts;
+    std::vector<std::string>     cornerPrefixes;
+    std::vector<uint32_t>        cornerSeeds;
+    std::vector<uint8_t>         waterMaskBuf;
+    std::vector<AgnTexBucketCpu> agnTreeBuckets;
+    std::vector<AgnTexBucketCpu> agnBldgBuckets;
+    size_t                       apBgCount = 0;
+    bool                         hasWaterMask = false;
+};
+std::thread       g_chunkWorker;
+std::atomic<bool> g_chunkBuilding{false};
+std::atomic<bool> g_chunkReady{false};
+ChunkBuildResult  g_pendingChunk;
+float             g_chunkCenterX = 1e9f;
+float             g_chunkCenterZ = 1e9f;
+std::mutex        g_agnCacheMtx;
+
+float g_camX       = 0.0f;
+float g_camZ       = 0.0f;
+float g_camAlt     = 350.0f;
+float g_pitchDeg   = -6.0f;
+float g_bankDeg    = 0.0f;
+float g_headingDeg = 0.0f;
+
+uint32_t g_bucketDraws[BUCKET_COUNT] = {};
+bool     g_g3dReady = false;
+
+float terrain_height(float wx, float wz) {
+    if (g_pTerrElev) {
+        double lat = g_originLat + static_cast<double>(wz) / 111130.55;
+        double lon = g_originLon + static_cast<double>(wx) / (111130.55 * cos(g_originLat * 3.14159265358979323846 / 180.0));
+        double alt = 0.0;
+        if (g_pTerrElev(lat, lon, &alt) == 0) {
+            return static_cast<float>(alt);
+        }
+    }
+    float h = 110.0f * sinf(wx * 0.0018f) * cosf(wz * 0.0018f)
+            + 55.0f  * sinf(wx * 0.0045f + 0.7f) * sinf(wz * 0.0042f);
+    return (h > 0.0f) ? h : 0.0f;
+}
+
+void terrain_color(float h, float& r, float& g, float& b) {
+    if (h <= 0.5f) {
+        r = 0.09f; g = 0.25f; b = 0.45f; // Coastal water
+    } else if (h < 60.0f) {
+        float t = h / 60.0f;
+        r = 0.14f + 0.08f * t; g = 0.40f + 0.10f * t; b = 0.18f;
+    } else {
+        float t = (h - 60.0f) / 110.0f;
+        if (t > 1.0f) t = 1.0f;
+        r = 0.28f + 0.35f * t; g = 0.36f + 0.28f * t; b = 0.22f + 0.35f * t;
+    }
+}
+
+static ID3D11ShaderResourceView* load_fsx_texture_srv(const char* path) {
+    if (!g_dev || !path || !*path) return nullptr;
+    FILE* f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 64) { fclose(f); return nullptr; }
+    std::vector<uint8_t> data(static_cast<size_t>(fsize));
+    fread(data.data(), 1, data.size(), f);
+    fclose(f);
+
+    uint32_t w = 0, h = 0, mips = 1, fourcc = 0;
+    size_t dataOff = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    uint32_t blockBytes = 0;
+
+    if (data.size() >= 128 && memcmp(data.data(), "DDS ", 4) == 0) {
+        memcpy(&h, &data[12], 4);
+        memcpy(&w, &data[16], 4);
+        memcpy(&mips, &data[28], 4);
+        if (mips == 0) mips = 1;
+        uint32_t pfFlags = 0, rgbBits = 0;
+        memcpy(&pfFlags, &data[80], 4);
+        memcpy(&fourcc, &data[84], 4);
+        memcpy(&rgbBits, &data[88], 4);
+        dataOff = 128;
+        if (fourcc == 0x31545844) { fmt = DXGI_FORMAT_BC1_UNORM; blockBytes = 8; }
+        else if (fourcc == 0x33545844) { fmt = DXGI_FORMAT_BC2_UNORM; blockBytes = 16; }
+        else if (fourcc == 0x35545844) { fmt = DXGI_FORMAT_BC3_UNORM; blockBytes = 16; }
+        else if ((pfFlags & 0x40) && rgbBits == 32) { fmt = DXGI_FORMAT_B8G8R8A8_UNORM; blockBytes = 4; }
+    } else if (data.size() >= 54 && data[0] == 'B' && data[1] == 'M') {
+        uint32_t offBits = 0, biSize = 0, biComp = 0;
+        int32_t bw = 0, bh = 0;
+        uint16_t bpp = 0;
+        memcpy(&offBits, &data[10], 4);
+        memcpy(&biSize, &data[14], 4);
+        memcpy(&bw, &data[18], 4);
+        memcpy(&bh, &data[22], 4);
+        memcpy(&bpp, &data[28], 2);
+        memcpy(&biComp, &data[30], 4);
+        w = static_cast<uint32_t>(bw > 0 ? bw : -bw);
+        h = static_cast<uint32_t>(bh > 0 ? bh : -bh);
+        dataOff = offBits;
+        if (biComp == 0x31545844) { fmt = DXGI_FORMAT_BC1_UNORM; blockBytes = 8; }
+        else if (biComp == 0x33545844) { fmt = DXGI_FORMAT_BC2_UNORM; blockBytes = 16; }
+        else if (biComp == 0x35545844) { fmt = DXGI_FORMAT_BC3_UNORM; blockBytes = 16; }
+        if (fmt != DXGI_FORMAT_UNKNOWN) {
+            // FSX DXT BMPs store full mipmap chain down to 1x1
+            uint32_t dim = (w > h) ? w : h;
+            mips = 1;
+            while (dim > 1) { dim >>= 1; ++mips; }
+        } else if (biComp == 0 && (bpp == 8 || bpp == 24 || bpp == 32) && w > 0 && h > 0 && offBits < data.size()) {
+            const uint32_t rowStride = ((w * (bpp / 8u)) + 3u) & ~3u;
+            if (static_cast<size_t>(offBits) + static_cast<size_t>(rowStride) * h <= data.size()) {
+                std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4u, 255);
+                const size_t palOff = 14u + biSize;
+                for (uint32_t y = 0; y < h; ++y) {
+                    uint32_t srcY = (bh > 0) ? (h - 1u - y) : y;
+                    const uint8_t* srcRow = &data[offBits + static_cast<size_t>(srcY) * rowStride];
+                    uint8_t* dstRow = &bgra[static_cast<size_t>(y) * w * 4u];
+                    for (uint32_t x = 0; x < w; ++x) {
+                        if (bpp == 8) {
+                            uint8_t idx = srcRow[x];
+                            size_t po = palOff + static_cast<size_t>(idx) * 4u;
+                            if (po + 4 <= offBits) {
+                                dstRow[x * 4 + 0] = data[po + 0];
+                                dstRow[x * 4 + 1] = data[po + 1];
+                                dstRow[x * 4 + 2] = data[po + 2];
+                                dstRow[x * 4 + 3] = 255;
+                            }
+                        } else if (bpp == 24) {
+                            dstRow[x * 4 + 0] = srcRow[x * 3 + 0];
+                            dstRow[x * 4 + 1] = srcRow[x * 3 + 1];
+                            dstRow[x * 4 + 2] = srcRow[x * 3 + 2];
+                            dstRow[x * 4 + 3] = 255;
+                        } else {
+                            memcpy(&dstRow[x * 4], &srcRow[x * 4], 4);
+                        }
+                    }
+                }
+                D3D11_TEXTURE2D_DESC td = {};
+                td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA sd = {bgra.data(), w * 4u, 0};
+                ID3D11Texture2D* tex = nullptr;
+                if (FAILED(g_dev->CreateTexture2D(&td, &sd, &tex)) || !tex) return nullptr;
+                ID3D11ShaderResourceView* srv = nullptr;
+                g_dev->CreateShaderResourceView(tex, nullptr, &srv);
+                tex->Release();
+                return srv;
+            }
+        }
+    }
+
+    if (fmt == DXGI_FORMAT_UNKNOWN || w == 0 || h == 0 || dataOff >= data.size()) return nullptr;
+
+    std::vector<D3D11_SUBRESOURCE_DATA> subData;
+    size_t off = dataOff;
+    uint32_t mw = w, mh = h;
+    uint32_t validMips = 0;
+    for (uint32_t m = 0; m < mips; ++m) {
+        uint32_t pitch = 0, sz = 0;
+        if (blockBytes == 4) {
+            pitch = mw * 4;
+            sz = pitch * mh;
+        } else {
+            uint32_t bw = (mw + 3) / 4; if (bw < 1) bw = 1;
+            uint32_t bh = (mh + 3) / 4; if (bh < 1) bh = 1;
+            pitch = bw * blockBytes;
+            sz = pitch * bh;
+        }
+        if (off + sz > data.size()) break;
+        D3D11_SUBRESOURCE_DATA sd = {};
+        sd.pSysMem = &data[off];
+        sd.SysMemPitch = pitch;
+        subData.push_back(sd);
+        off += sz;
+        ++validMips;
+        mw = (mw > 1) ? (mw >> 1) : 1;
+        mh = (mh > 1) ? (mh >> 1) : 1;
+    }
+    if (validMips == 0) return nullptr;
+
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = validMips;
+    td.ArraySize = 1;
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_dev->CreateTexture2D(&td, subData.data(), &tex)) || !tex) return nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    g_dev->CreateShaderResourceView(tex, nullptr, &srv);
+    tex->Release();
+    return srv;
+}
+
+static const char* get_fsx_root() {
+    static char s_root[MAX_PATH] = {};
+    if (s_root[0]) return s_root;
+    DWORD n = GetEnvironmentVariableA("FSX_ROOT", s_root, sizeof(s_root));
+    if (n == 0 || n >= sizeof(s_root)) {
+        _snprintf_s(s_root, sizeof(s_root), _TRUNCATE, "C:\\Program Files (x86)\\Steam\\steamapps\\common\\FSX");
+    }
+    return s_root;
+}
+
+static ID3D11ShaderResourceView* load_fsx_rel_srv(const char* relPath) {
+    char full[MAX_PATH] = {};
+    _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\%s", get_fsx_root(), relPath);
+    return load_fsx_texture_srv(full);
+}
+
+static ID3D11ShaderResourceView* load_scenery_tex_cached(const char* texName, const char* primaryDir) {
+    if (!g_dev || !texName || !*texName) return nullptr;
+    std::string key;
+    if (primaryDir && *primaryDir) { key += primaryDir; key += "|"; }
+    for (const char* p = texName; *p; ++p) key.push_back(static_cast<char>(tolower(static_cast<unsigned char>(*p))));
+    auto it = g_sceneryTexCache.find(key);
+    if (it != g_sceneryTexCache.end()) return it->second;
+
+    auto tryDir = [&](const char* dir) -> ID3D11ShaderResourceView* {
+        if (!dir || !*dir) return nullptr;
+        std::string full = std::string(dir) + texName;
+        if (ID3D11ShaderResourceView* s = load_fsx_texture_srv(full.c_str())) return s;
+        size_t dot = full.find_last_of('.');
+        if (dot != std::string::npos) {
+            std::string ext = full.substr(dot);
+            std::string alt = full.substr(0, dot);
+            if (_stricmp(ext.c_str(), ".dds") == 0) alt += ".bmp";
+            else if (_stricmp(ext.c_str(), ".bmp") == 0) alt += ".dds";
+            if (alt.size() != full.size() || _stricmp(alt.c_str(), full.c_str()) != 0) {
+                if (ID3D11ShaderResourceView* s = load_fsx_texture_srv(alt.c_str())) return s;
+            }
+        }
+        return nullptr;
+    };
+
+    ID3D11ShaderResourceView* srv = tryDir(primaryDir);
+    if (!srv && (strchr(texName, '\\') != nullptr || strchr(texName, '/') != nullptr)) {
+        char rootDir[MAX_PATH] = {};
+        _snprintf_s(rootDir, sizeof(rootDir), _TRUNCATE, "%s\\", get_fsx_root());
+        srv = tryDir(rootDir);
+    }
+    if (!srv) {
+        char gDir[MAX_PATH] = {};
+        _snprintf_s(gDir, sizeof(gDir), _TRUNCATE, "%s\\Scenery\\Global\\Texture\\", get_fsx_root());
+        srv = tryDir(gDir);
+    }
+    if (!srv) {
+        char rDir[MAX_PATH] = {};
+        _snprintf_s(rDir, sizeof(rDir), _TRUNCATE, "%s\\Texture\\", get_fsx_root());
+        srv = tryDir(rDir);
+    }
+    g_sceneryTexCache[key] = srv;
+    return srv;
+}
+
+// Authentic FSX g3d.dll GenericBuilding texture tables (VA 0x207c2798 / 0x207c2f50 / 0x207c47b0)
+static const char* const kGbRoofTex[38] = {
+    nullptr, nullptr, nullptr, nullptr,
+    "roof1.dds", "roof2.dds", "roof3.dds", "roof4.dds", "roof5.dds",
+    "flatroof_1.dds", "flatroof_2.dds", "flatroof_3.dds", "flatroof_4.dds",
+    "flatroof_5.dds", "flatroof_6.dds", "flatroof_7.dds", "flatroof_8.dds",
+    "tileroof_1.dds", "tileroof_2.dds", "tileroof_3.dds", "tileroof_4.dds", "tileroof_5.dds",
+    "blueroof.dds", "blueroof2.dds", "blueroof3.dds", "dkgray.dds",
+    "dkgrayroof.dds", "dkgrayroof3.dds", "ltgrayroof.dds", "ltgrayroof2.dds", "mdgrayroof.dds",
+    "tanroof.dds", "tanroof2.dds", "tanroof3.dds",
+    "lightgravelroof.dds", "darkgravelroof.dds", "shingleroof.dds", "corrugatedroof.dds"
+};
+static const char* const kGbWinTex[120] = {
+    nullptr, nullptr, nullptr, nullptr,
+    "br_apt1w.dds", "br_apt2w.dds", "br_apt3w.dds", "br_apt4w.dds", "br_apt5w.dds", "br_apt6w.dds",
+    "fr_apt1w.dds", "fr_apt2w.dds", "fr_apt3w.dds", "fr_apt4w.dds",
+    "gr_apt1w.dds", "gr_apt2w.dds", "gr_apt3w.dds", "gr_apt4w.dds", "gr_apt5w.dds", "gr_apt6w.dds",
+    "ap_w1.dds", "ap_w2.dds", "ap_w3.dds", "ap_w4.dds", "ap_w5.dds", "ap_w6.dds",
+    "gv_w1.dds", "gv_w2.dds", "gv_w3.dds",
+    "wh_w1.dds", "wh_w2.dds", "wh_w3.dds", "wh_w4.dds", "wh_w5.dds", "wh_w6.dds",
+    "sky_w_black1.dds", "sky_w_black2.dds", "sky_w_black3.dds",
+    "sky_w_blue1.dds", "sky_w_blue2.dds", "sky_w_blue3.dds",
+    "sky_w_dkgray1.dds", "sky_w_dkgray2.dds", "sky_w_dkgray3.dds",
+    "sky_w_ltgray1.dds", "sky_w_ltgray2.dds", "sky_w_ltgray3.dds", "sky_w_ltgray4.dds",
+    "sky_w_midgray1.dds", "sky_w_midgray2.dds", "sky_w_midgray3.dds",
+    "sky_w_red1.dds", "sky_w_red2.dds", "sky_w_red3.dds",
+    "sky_w_tan1.dds", "sky_w_tan2.dds", "sky_w_tan3.dds",
+    "sky_w_white1.dds", "sky_w_white2.dds", "sky_w_white3.dds",
+    "air_w1.dds", "air_w2.dds", "air_w3.dds", "air_w4.dds", "air_w5.dds",
+    "air_w6.dds", "air_w7.dds", "air_w8.dds", "air_w9.dds", "air_w10.dds",
+    "ba_w1.dds", "ba_w2.dds", "ba_w3.dds", "ba_w4.dds", "ba_w5.dds", "ap_w7.dds",
+    "sky_w_black4.dds", "sky_w_black5.dds", "sky_w_blue4.dds", "sky_w_dkgray4.dds",
+    "sky_w_midgray4.dds", "sky_w_midgray5.dds", "sky_w_midgray6.dds", "sky_w_tan4.dds", "sky_w_white4.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "parkinggarage.dds", "parkinggarage.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds"
+};
+static const char* const kGbTbTex[76] = {
+    nullptr, nullptr, nullptr, nullptr,
+    "br_apt1_2.dds", "br_apt3_4.dds", "br_apt5_6.dds",
+    "fr_apt1_2.dds", "fr_apt3_4.dds",
+    "gr_apt1_2.dds", "gr_apt3_4.dds", "gr_apt5_6.dds",
+    "ap_tb1_2.dds", "ap_tb3_4.dds", "ap_tb5_6.dds",
+    "gv_tb1_2.dds", "gv_tb3_4.dds",
+    "wh_tb1_2.dds", "wh_tb3_4.dds",
+    "sky_tb_black1_2.dds", "sky_tb_black3_4.dds",
+    "sky_tb_blue1_2.dds", "sky_tb_blue3_4.dds",
+    "sky_tb_dkgray1_2.dds", "sky_tb_dkgray3_4.dds",
+    "sky_tb_ltgray1_2.dds", "sky_tb_ltgray3_4.dds",
+    "sky_tb_midgray1_2.dds", "sky_tb_midgray3_4.dds",
+    "sky_tb_red1_2.dds", "sky_tb_red3_4.dds",
+    "sky_tb_tan1_2.dds", "sky_tb_tan3_4.dds",
+    "sky_tb_white1_2.dds", "sky_tb_white3_4.dds",
+    "air_tb1_2.dds", "air_tb3_4.dds", "air_tb5_6.dds", "air_tb7_8.dds", "air_tb9_10.dds",
+    "ba_tb1_2.dds", "ba_tb3_4.dds", "sky_tb_tan5_6.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "smallairport.dds", "mediumairport.dds", "largeairport.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds",
+    "airporthangars_small.dds", "airporthangars_medium.dds", "airporthangars_large.dds"
+};
+
+static ID3D11ShaderResourceView* resolve_gb_tex(uint16_t rawId, bool isRoof, bool isWindowOrEncoded, float& outV0, float& outV1) {
+    outV0 = 0.0f; outV1 = 1.0f;
+    const char* name = nullptr;
+    if (isRoof) {
+        if (rawId < 38) name = kGbRoofTex[rawId];
+    } else if (isWindowOrEncoded) {
+        if (rawId >= 2000 && rawId < 2038) {
+            name = kGbRoofTex[rawId - 2000];
+        } else if (rawId >= 1000 && rawId < 1120) {
+            name = kGbWinTex[rawId - 1000];
+        } else if (rawId < 120) {
+            name = kGbWinTex[rawId];
+        }
+    } else {
+        uint16_t idx = rawId >> 1;
+        if (idx < 76) {
+            name = kGbTbTex[idx];
+            if (idx < 43) {
+                if (rawId & 1) { outV0 = 0.5f; outV1 = 1.0f; }
+                else           { outV0 = 0.0f; outV1 = 0.5f; }
+            }
+        }
+    }
+    return name ? load_scenery_tex_cached(name, nullptr) : nullptr;
+}
+
+} // namespace
+
+extern "C" {
+
+int __cdecl G3D_Init(void) {
+    if (g_g3dReady) return 0;
+
+    g_hG2d = LoadLibraryA("g2d.dll");
+    if (!g_hG2d) return -1;
+
+    using GetPtrFn = void*(__cdecl*)(void);
+    auto pGetDev = reinterpret_cast<GetPtrFn>(reinterpret_cast<void*>(GetProcAddress(g_hG2d, MAKEINTRESOURCEA(18))));
+    auto pGetCtx = reinterpret_cast<GetPtrFn>(reinterpret_cast<void*>(GetProcAddress(g_hG2d, MAKEINTRESOURCEA(19))));
+    if (!pGetDev || !pGetCtx) return -1;
+
+    g_dev = static_cast<ID3D11Device*>(pGetDev());
+    g_ctx = static_cast<ID3D11DeviceContext*>(pGetCtx());
+    if (!g_dev || !g_ctx) return -1;
+
+    ID3DBlob* vsBlob = nullptr;
+    ID3DBlob* psBlob = nullptr;
+    ID3DBlob* errBlob = nullptr;
+
+    HRESULT hr = D3DCompile(kCleanRoomHlsl, strlen(kCleanRoomHlsl), "fsx_3d.hlsl",
+                            nullptr, nullptr, "VS_Main", "vs_4_0", 0, 0, &vsBlob, &errBlob);
+    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+    if (FAILED(hr) || !vsBlob) return -1;
+
+    hr = D3DCompile(kCleanRoomHlsl, strlen(kCleanRoomHlsl), "fsx_3d.hlsl",
+                    nullptr, nullptr, "PS_Main", "ps_4_0", 0, 0, &psBlob, &errBlob);
+    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+    if (FAILED(hr) || !psBlob) {
+        vsBlob->Release();
+        return -1;
+    }
+
+    hr = g_dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_vs);
+    if (SUCCEEDED(hr)) {
+        hr = g_dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &g_ps);
+    }
+
+    const D3D11_INPUT_ELEMENT_DESC layoutDesc[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (SUCCEEDED(hr)) {
+        hr = g_dev->CreateInputLayout(layoutDesc, 4, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &g_layout);
+    }
+    vsBlob->Release();
+    psBlob->Release();
+    if (FAILED(hr)) return -1;
+
+    // Build dynamic 3D terrain mesh centered around camera cell (seamless infinite flight)
+    std::vector<uint32_t> indices;
+    indices.reserve((kGridN - 1) * (kGridN - 1) * 6);
+    for (int gz = 0; gz < kGridN - 1; ++gz) {
+        for (int gx = 0; gx < kGridN - 1; ++gx) {
+            uint32_t i0 = static_cast<uint32_t>(gz * kGridN + gx);
+            uint32_t i1 = i0 + 1;
+            uint32_t i2 = i0 + kGridN;
+            uint32_t i3 = i2 + 1;
+            indices.push_back(i0); indices.push_back(i2); indices.push_back(i1);
+            indices.push_back(i1); indices.push_back(i2); indices.push_back(i3);
+        }
+    }
+    g_terrainIdxCount = static_cast<UINT>(indices.size());
+
+    D3D11_BUFFER_DESC vbd = {};
+    vbd.ByteWidth = static_cast<UINT>((kGridN - 1) * (kGridN - 1) * 4 * sizeof(VertexPosColor));
+    vbd.Usage = D3D11_USAGE_DYNAMIC;
+    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(g_dev->CreateBuffer(&vbd, nullptr, &g_terrainVb))) return -1;
+
+    D3D11_BUFFER_DESC ibd = {};
+    ibd.ByteWidth = static_cast<UINT>(indices.size() * sizeof(uint32_t));
+    ibd.Usage = D3D11_USAGE_DYNAMIC;
+    ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    ibd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    D3D11_SUBRESOURCE_DATA iInit = {indices.data(), 0, 0};
+    if (FAILED(g_dev->CreateBuffer(&ibd, &iInit, &g_terrainIb))) return -1;
+
+    // Dynamic runway geometry buffer (asphalt + centerlines from BGL)
+    D3D11_BUFFER_DESC rbd = {};
+    rbd.ByteWidth = kMaxRunwayVerts * sizeof(VertexPosColor);
+    rbd.Usage = D3D11_USAGE_DYNAMIC;
+    rbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    rbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(g_dev->CreateBuffer(&rbd, nullptr, &g_runwayVb))) return -1;
+
+    D3D11_BUFFER_DESC abbd = {};
+    abbd.ByteWidth = kMaxApBgVerts * sizeof(VertexPosColor);
+    abbd.Usage = D3D11_USAGE_DYNAMIC;
+    abbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    abbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(g_dev->CreateBuffer(&abbd, nullptr, &g_apBgVb))) return -1;
+
+    D3D11_BUFFER_DESC atbd = {};
+    atbd.ByteWidth = kMaxAgnTreeVerts * sizeof(VertexPosColor);
+    atbd.Usage = D3D11_USAGE_DYNAMIC;
+    atbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    atbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(g_dev->CreateBuffer(&atbd, nullptr, &g_agnTreeVb))) return -1;
+
+    D3D11_BUFFER_DESC abgbd = {};
+    abgbd.ByteWidth = kMaxAgnBldgVerts * sizeof(VertexPosColor);
+    abgbd.Usage = D3D11_USAGE_DYNAMIC;
+    abgbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    abgbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(g_dev->CreateBuffer(&abgbd, nullptr, &g_agnBldgVb))) return -1;
+
+    D3D11_BUFFER_DESC vcbd = {};
+    vcbd.ByteWidth = kMaxVecVerts * sizeof(VertexPosColor);
+    vcbd.Usage = D3D11_USAGE_DYNAMIC;
+    vcbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    vcbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    g_dev->CreateBuffer(&vcbd, nullptr, &g_vecVb);
+
+    D3D11_BUFFER_DESC nlbd = {};
+    nlbd.ByteWidth = 64 * sizeof(VertexPosColor);
+    nlbd.Usage = D3D11_USAGE_DYNAMIC;
+    nlbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    nlbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    g_dev->CreateBuffer(&nlbd, nullptr, &g_navLightVb);
+
+    // Fixed HUD aircraft reticle (screen-space NDC)
+    const VertexPosColor hudVerts[6] = {
+        { 0.0f,   0.04f, 0.0f, 1.0f, 0.85f, 0.20f, 1.0f, 0.0f, 0.0f},
+        { 0.045f,-0.03f, 0.0f, 1.0f, 0.85f, 0.20f, 1.0f, 0.0f, 0.0f},
+        {-0.045f,-0.03f, 0.0f, 1.0f, 0.85f, 0.20f, 1.0f, 0.0f, 0.0f},
+        {-0.12f,  0.005f,0.0f, 0.20f, 0.95f, 0.35f, 1.0f, 0.0f, 0.0f},
+        { 0.12f,  0.005f,0.0f, 0.20f, 0.95f, 0.35f, 1.0f, 0.0f, 0.0f},
+        { 0.0f,  -0.005f,0.0f, 0.20f, 0.95f, 0.35f, 1.0f, 0.0f, 0.0f},
+    };
+    D3D11_BUFFER_DESC hbd = {};
+    hbd.ByteWidth = sizeof(hudVerts);
+    hbd.Usage = D3D11_USAGE_IMMUTABLE;
+    hbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA hInit = {hudVerts, 0, 0};
+    if (FAILED(g_dev->CreateBuffer(&hbd, &hInit, &g_hudVb))) return -1;
+
+    D3D11_BUFFER_DESC cbd = {};
+    cbd.ByteWidth = sizeof(FrameConstants);
+    cbd.Usage = D3D11_USAGE_DEFAULT;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(g_dev->CreateBuffer(&cbd, nullptr, &g_cb))) return -1;
+
+    D3D11_RASTERIZER_DESC rsDesc = {};
+    rsDesc.FillMode = D3D11_FILL_SOLID;
+    rsDesc.CullMode = D3D11_CULL_NONE;
+    rsDesc.MultisampleEnable = TRUE;
+    rsDesc.AntialiasedLineEnable = TRUE;
+    g_dev->CreateRasterizerState(&rsDesc, &g_rsSolid);
+
+    rsDesc.DepthBias = -2000;
+    rsDesc.SlopeScaledDepthBias = -4.0f;
+    g_dev->CreateRasterizerState(&rsDesc, &g_rsApBg);
+
+    rsDesc.DepthBias = -4000;
+    rsDesc.SlopeScaledDepthBias = -6.0f;
+    g_dev->CreateRasterizerState(&rsDesc, &g_rsRunway);
+
+    rsDesc.DepthBias = -6500;
+    rsDesc.SlopeScaledDepthBias = -8.0f;
+    g_dev->CreateRasterizerState(&rsDesc, &g_rsMarkings);
+
+    D3D11_RASTERIZER_DESC cloudRs = {};
+    cloudRs.FillMode = D3D11_FILL_SOLID;
+    cloudRs.CullMode = D3D11_CULL_FRONT;
+    cloudRs.DepthClipEnable = TRUE;
+    g_dev->CreateRasterizerState(&cloudRs, &g_rsCloud);
+
+    D3D11_DEPTH_STENCIL_DESC dsWorld = {};
+    dsWorld.DepthEnable = TRUE;
+    dsWorld.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dsWorld.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+    g_dev->CreateDepthStencilState(&dsWorld, &g_dsWorld);
+
+    D3D11_DEPTH_STENCIL_DESC dsHud = {};
+    dsHud.DepthEnable = FALSE;
+    g_dev->CreateDepthStencilState(&dsHud, &g_dsHud);
+
+    D3D11_DEPTH_STENCIL_DESC dsCloud = {};
+    dsCloud.DepthEnable = TRUE;
+    dsCloud.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dsCloud.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+    g_dev->CreateDepthStencilState(&dsCloud, &g_dsCloud);
+
+    D3D11_BLEND_DESC bsDesc = {};
+    bsDesc.RenderTarget[0].BlendEnable = TRUE;
+    bsDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bsDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bsDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bsDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bsDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+    bsDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    g_dev->CreateBlendState(&bsDesc, &g_bsAlpha);
+
+    D3D11_SAMPLER_DESC sampDesc = {};
+    sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    sampDesc.MaxAnisotropy = 8;
+    sampDesc.MipLODBias = 0.5f;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    g_dev->CreateSamplerState(&sampDesc, &g_texSamp);
+
+    D3D11_SAMPLER_DESC clampDesc = sampDesc;
+    clampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    clampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    clampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    clampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    g_dev->CreateSamplerState(&clampDesc, &g_clampSamp);
+
+    {
+        D3D11_TEXTURE2D_DESC wmd = {};
+        wmd.Width = 512;
+        wmd.Height = 512;
+        wmd.MipLevels = 1;
+        wmd.ArraySize = 1;
+        wmd.Format = DXGI_FORMAT_R8_UNORM;
+        wmd.SampleDesc.Count = 1;
+        wmd.Usage = D3D11_USAGE_DYNAMIC;
+        wmd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        wmd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (SUCCEEDED(g_dev->CreateTexture2D(&wmd, nullptr, &g_waterMaskTex)) && g_waterMaskTex) {
+            g_dev->CreateShaderResourceView(g_waterMaskTex, nullptr, &g_waterMaskSrv);
+        }
+    }
+
+    for (uint32_t i = 0; i < BUCKET_COUNT; ++i) g_bucketDraws[i] = 0;
+    g_hTerr = LoadLibraryA("terrain.dll");
+    if (g_hTerr) {
+        g_pTerrElev    = reinterpret_cast<TerrElevFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(10))));
+        g_pTerrIsWater = reinterpret_cast<TerrIsWaterFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(38))));
+        g_pTerrLcTex   = reinterpret_cast<TerrGetLcTexFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(42))));
+        g_pTerrApTex   = reinterpret_cast<TerrGetLcTexFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(43))));
+        g_pTerrGetMdl  = reinterpret_cast<TerrGetMdlFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(49))));
+        g_pTerrExclAgn = reinterpret_cast<TerrExclAgnFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(50))));
+        g_pTerrRegClass = reinterpret_cast<TerrRegClassFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(57))));
+    }
+    g_agnDb.ensureLoaded(get_fsx_root());
+    g_hWeather = LoadLibraryA("weather.dll");
+    if (g_hWeather) {
+        g_pGetSky = reinterpret_cast<WeatherGetSkyFn>(reinterpret_cast<void*>(GetProcAddress(g_hWeather, MAKEINTRESOURCEA(41))));
+    }
+    g_terrainSrv     = load_fsx_rel_srv("Scenery\\World\\Texture\\027b2su1.bmp");
+    g_detTexSrv      = load_fsx_rel_srv("Scenery\\World\\Texture\\detail1.bmp");
+    g_rwyTexSrv      = load_fsx_rel_srv("Texture\\taxi_asphalt.dds");
+    g_taxiTexSrv     = load_fsx_rel_srv("Texture\\taxi_asphalt.dds");
+    g_apronTexSrv    = load_fsx_rel_srv("Texture\\taxi_concrete.dds");
+    g_roadTexSrv     = load_fsx_rel_srv("Scenery\\World\\Texture\\o_tansand_ls.bmp");
+    if (!g_roadTexSrv) g_roadTexSrv = load_fsx_rel_srv("Scenery\\World\\Texture\\hiway_2_lane_asphalt_su.bmp");
+    g_rwyMarkTexSrv  = load_fsx_rel_srv("Texture\\runway_marks.dds");
+    g_taxiMarkTexSrv = load_fsx_rel_srv("Texture\\taxiway_marks.dds");
+    g_parkTexSrv     = load_fsx_rel_srv("Texture\\AirportParkingSpace.dds");
+    g_bldgTexSrv     = load_fsx_rel_srv("Texture\\BLD_Concrete_Concrete_1.dds");
+    g_roofTexSrv     = load_fsx_rel_srv("Texture\\roof_Oceania_South.dds");
+    g_treeTexSrv  = load_fsx_rel_srv("Scenery\\Global\\Texture\\veg_Broadleaf_MesquiteOlive.dds");
+    if (!g_treeTexSrv) g_treeTexSrv = load_fsx_rel_srv("Scenery\\Global\\Texture\\veg_acacia1.dds");
+    g_skyTexSrv   = load_fsx_rel_srv("Texture\\sky_afternoon_0.bmp");
+    g_cloudTexSrv = load_fsx_rel_srv("Texture\\cumulus01.bmp");
+    g_waterTexSrv  = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer1.dds");
+    g_waterTex2Srv = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer2.dds");
+    g_waterTex3Srv = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer3.dds");
+    g_waterDetSrv  = load_fsx_rel_srv("Texture\\OceanHeight20FieldHigh.dds");
+    g_waterCapSrv  = load_fsx_rel_srv("Scenery\\World\\Texture\\water_detail01.bmp");
+
+    // Build Sky Dome hemisphere (radius 18 km, centered on camera at draw time)
+    {
+        std::vector<VertexPosColor> skyVerts;
+        const int kRings = 10, kSlices = 24;
+        const float kR = 18000.0f;
+        const float kPi = 3.14159265f;
+        auto domePt = [&](int r, int s) -> VertexPosColor {
+            float phi = (static_cast<float>(r) / kRings) * (kPi * 0.52f) - 0.04f; // slightly below horizon
+            float theta = (static_cast<float>(s) / kSlices) * (kPi * 2.0f);
+            float cp = cosf(phi), sp = sinf(phi);
+            float x = kR * cp * cosf(theta);
+            float y = kR * sp;
+            float z = kR * cp * sinf(theta);
+            float u = static_cast<float>(s) / kSlices;
+            float v = 1.0f - (static_cast<float>(r) / kRings);
+            return {x, y, z, 1.0f, 1.0f, 1.0f, 1.0f, u, v};
+        };
+        for (int r = 0; r < kRings; ++r) {
+            for (int s = 0; s < kSlices; ++s) {
+                VertexPosColor v0 = domePt(r, s);
+                VertexPosColor v1 = domePt(r, s + 1);
+                VertexPosColor v2 = domePt(r + 1, s + 1);
+                VertexPosColor v3 = domePt(r + 1, s);
+                skyVerts.push_back(v0); skyVerts.push_back(v1); skyVerts.push_back(v2);
+                skyVerts.push_back(v0); skyVerts.push_back(v2); skyVerts.push_back(v3);
+            }
+        }
+        g_skyVertCount = static_cast<UINT>(skyVerts.size());
+        D3D11_BUFFER_DESC sbd = {};
+        sbd.ByteWidth = static_cast<UINT>(skyVerts.size() * sizeof(VertexPosColor));
+        sbd.Usage = D3D11_USAGE_IMMUTABLE;
+        sbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA sInit = {skyVerts.data(), 0, 0};
+        g_dev->CreateBuffer(&sbd, &sInit, &g_skyVb);
+    }
+
+    // Build 3D Volumetric Cloud Slab Proxy Box ([-24km..+24km] x [1500m..2600m])
+    {
+        std::vector<VertexPosColor> cloudVerts;
+        const float R = 24000.0f, y0 = 1500.0f, y1 = 2600.0f;
+        auto pushFace = [&](VertexPosColor a, VertexPosColor b, VertexPosColor c, VertexPosColor d) {
+            cloudVerts.push_back(a); cloudVerts.push_back(b); cloudVerts.push_back(c);
+            cloudVerts.push_back(a); cloudVerts.push_back(c); cloudVerts.push_back(d);
+        };
+        VertexPosColor b0 = {-R, y0, -R, 1,1,1,1}, b1 = { R, y0, -R, 1,1,1,1};
+        VertexPosColor b2 = { R, y0,  R, 1,1,1,1}, b3 = {-R, y0,  R, 1,1,1,1};
+        VertexPosColor t0 = {-R, y1, -R, 1,1,1,1}, t1 = { R, y1, -R, 1,1,1,1};
+        VertexPosColor t2 = { R, y1,  R, 1,1,1,1}, t3 = {-R, y1,  R, 1,1,1,1};
+        pushFace(b0, b1, b2, b3); // bottom
+        pushFace(t0, t3, t2, t1); // top
+        pushFace(b0, t0, t1, b1); // -Z
+        pushFace(b1, t1, t2, b2); // +X
+        pushFace(b2, t2, t3, b3); // +Z
+        pushFace(b3, t3, t0, b0); // -X
+
+        g_cloudVertCount = static_cast<UINT>(cloudVerts.size());
+        D3D11_BUFFER_DESC cbd2 = {};
+        cbd2.ByteWidth = static_cast<UINT>(cloudVerts.size() * sizeof(VertexPosColor));
+        cbd2.Usage = D3D11_USAGE_IMMUTABLE;
+        cbd2.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA cInit = {cloudVerts.data(), 0, 0};
+        g_dev->CreateBuffer(&cbd2, &cInit, &g_cloudVb);
+    }
+    g_lastCellX = 0x7fffffff;
+    g_lastCellZ = 0x7fffffff;
+    g_g3dReady = true;
+    return 0;
+}
+
+void __cdecl G3D_Deinit(void) {
+    g_g3dReady = false;
+    if (g_chunkWorker.joinable()) g_chunkWorker.join();
+    g_chunkBuilding = false;
+    g_chunkReady = false;
+    g_chunkCenterX = 1e9f;
+    g_chunkCenterZ = 1e9f;
+    g_pTerrElev = nullptr;
+    g_pTerrIsWater = nullptr;
+    g_pTerrLcTex = nullptr;
+    g_pTerrApTex = nullptr;
+    g_pTerrGetMdl = nullptr;
+    g_pTerrExclAgn = nullptr;
+    g_pTerrRegClass = nullptr;
+    g_vecStrips.clear();
+    g_vecDrawList.clear();
+    g_agnTreeDrawList.clear();
+    g_agnBldgDrawList.clear();
+    g_agnTreeBucketsCpu.clear();
+    g_agnBldgBucketsCpu.clear();
+    g_agnMeshCache.clear();
+    g_agnCache.clear();
+    if (g_vecVb) { g_vecVb->Release(); g_vecVb = nullptr; }
+    if (g_detTexSrv) { g_detTexSrv->Release(); g_detTexSrv = nullptr; }
+    g_hasWaterMask = false;
+    if (g_hTerr) { FreeLibrary(g_hTerr); g_hTerr = nullptr; }
+    for (auto& kv : g_lcSrvCache) if (kv.second) kv.second->Release();
+    g_lcSrvCache.clear();
+    g_lcVarsCache.clear();
+    g_terrainBatches.clear();
+    for (auto* srv : g_mdlSrvs) if (srv) srv->Release();
+    g_mdlSrvs.clear();
+    g_mdlBatches.clear();
+    g_mdlScen.clear();
+    g_mdlBaseTrans.clear();
+    g_mdlStreams.clear();
+    g_mdlNodeMats.clear();
+    g_pGetSky = nullptr;
+    if (g_hWeather) { FreeLibrary(g_hWeather); g_hWeather = nullptr; }
+    if (g_waterMaskSrv) { g_waterMaskSrv->Release(); g_waterMaskSrv = nullptr; }
+    if (g_waterMaskTex) { g_waterMaskTex->Release(); g_waterMaskTex = nullptr; }
+    if (g_clampSamp)    { g_clampSamp->Release();    g_clampSamp = nullptr; }
+    if (g_waterCapSrv)  { g_waterCapSrv->Release();  g_waterCapSrv = nullptr; }
+    if (g_waterDetSrv)  { g_waterDetSrv->Release();  g_waterDetSrv = nullptr; }
+    if (g_waterTex3Srv) { g_waterTex3Srv->Release(); g_waterTex3Srv = nullptr; }
+    if (g_waterTex2Srv) { g_waterTex2Srv->Release(); g_waterTex2Srv = nullptr; }
+    if (g_waterTexSrv)  { g_waterTexSrv->Release();  g_waterTexSrv = nullptr; }
+    if (g_cloudTexSrv) { g_cloudTexSrv->Release(); g_cloudTexSrv = nullptr; }
+    if (g_skyTexSrv)   { g_skyTexSrv->Release();   g_skyTexSrv = nullptr; }
+    if (g_cloudVb)     { g_cloudVb->Release();     g_cloudVb = nullptr; }
+    if (g_skyVb)       { g_skyVb->Release();       g_skyVb = nullptr; }
+    if (g_rsCloud)     { g_rsCloud->Release();     g_rsCloud = nullptr; }
+    if (g_dsCloud)     { g_dsCloud->Release();     g_dsCloud = nullptr; }
+    if (g_treeTexSrv)  { g_treeTexSrv->Release();  g_treeTexSrv = nullptr; }
+    if (g_roofTexSrv)     { g_roofTexSrv->Release();     g_roofTexSrv = nullptr; }
+    if (g_bldgTexSrv)     { g_bldgTexSrv->Release();     g_bldgTexSrv = nullptr; }
+    if (g_parkTexSrv)     { g_parkTexSrv->Release();     g_parkTexSrv = nullptr; }
+    if (g_taxiMarkTexSrv) { g_taxiMarkTexSrv->Release(); g_taxiMarkTexSrv = nullptr; }
+    if (g_rwyMarkTexSrv)  { g_rwyMarkTexSrv->Release();  g_rwyMarkTexSrv = nullptr; }
+    if (g_roadTexSrv)     { g_roadTexSrv->Release();     g_roadTexSrv = nullptr; }
+    if (g_apronTexSrv) { g_apronTexSrv->Release(); g_apronTexSrv = nullptr; }
+    if (g_taxiTexSrv)  { g_taxiTexSrv->Release();  g_taxiTexSrv = nullptr; }
+    if (g_rwyTexSrv)   { g_rwyTexSrv->Release();   g_rwyTexSrv = nullptr; }
+    if (g_terrainSrv)  { g_terrainSrv->Release();  g_terrainSrv = nullptr; }
+    g_vcGauges.release();
+    if (g_vcTexSamp)     { g_vcTexSamp->Release();     g_vcTexSamp = nullptr; }
+    if (g_vcTex2dVb)     { g_vcTex2dVb->Release();     g_vcTex2dVb = nullptr; }
+    if (g_vcTex2dLayout) { g_vcTex2dLayout->Release(); g_vcTex2dLayout = nullptr; }
+    if (g_vcTex2dPs)     { g_vcTex2dPs->Release();     g_vcTex2dPs = nullptr; }
+    if (g_vcTex2dVs)     { g_vcTex2dVs->Release();     g_vcTex2dVs = nullptr; }
+    if (g_vc2dVb)        { g_vc2dVb->Release();        g_vc2dVb = nullptr; }
+    if (g_vc2dLayout)    { g_vc2dLayout->Release();    g_vc2dLayout = nullptr; }
+    if (g_vc2dPs)        { g_vc2dPs->Release();        g_vc2dPs = nullptr; }
+    if (g_vc2dVs)        { g_vc2dVs->Release();        g_vc2dVs = nullptr; }
+    if (g_vcSrv2)        { g_vcSrv2->Release();        g_vcSrv2 = nullptr; }
+    if (g_vcRtv2)        { g_vcRtv2->Release();        g_vcRtv2 = nullptr; }
+    if (g_vcSrv1)        { g_vcSrv1->Release();        g_vcSrv1 = nullptr; }
+    if (g_vcRtv1)        { g_vcRtv1->Release();        g_vcRtv1 = nullptr; }
+    if (g_texSamp)    { g_texSamp->Release();    g_texSamp = nullptr; }
+    if (g_bsAlpha)    { g_bsAlpha->Release();    g_bsAlpha = nullptr; }
+    if (g_dsHud)      { g_dsHud->Release();      g_dsHud = nullptr; }
+    if (g_dsWorld)   { g_dsWorld->Release();   g_dsWorld = nullptr; }
+    if (g_rsMarkings){ g_rsMarkings->Release();g_rsMarkings = nullptr; }
+    if (g_rsRunway)  { g_rsRunway->Release();  g_rsRunway = nullptr; }
+    if (g_rsApBg)    { g_rsApBg->Release();    g_rsApBg = nullptr; }
+    if (g_rsSolid)   { g_rsSolid->Release();   g_rsSolid = nullptr; }
+    if (g_cb)        { g_cb->Release();        g_cb = nullptr; }
+    if (g_hudVb)     { g_hudVb->Release();     g_hudVb = nullptr; }
+    if (g_mdlIb)     { g_mdlIb->Release();     g_mdlIb = nullptr; }
+    if (g_mdlVb)     { g_mdlVb->Release();     g_mdlVb = nullptr; }
+    if (g_runwayVb)  { g_runwayVb->Release();  g_runwayVb = nullptr; }
+    if (g_apBgVb)    { g_apBgVb->Release();    g_apBgVb = nullptr; }
+    if (g_agnTreeVb) { g_agnTreeVb->Release(); g_agnTreeVb = nullptr; }
+    if (g_navLightVb) { g_navLightVb->Release(); g_navLightVb = nullptr; }
+    if (g_agnBldgVb) { g_agnBldgVb->Release(); g_agnBldgVb = nullptr; }
+    if (g_gbVb)      { g_gbVb->Release();      g_gbVb = nullptr; }
+    g_gbVbCap = 0;
+    g_gbBuckets.clear();
+    g_gbDrawList.clear();
+    for (auto& kv : g_staticMdlAssets) {
+        if (kv.second.vb) kv.second.vb->Release();
+        if (kv.second.ib) kv.second.ib->Release();
+    }
+    g_staticMdlAssets.clear();
+    g_staticMdlPlacements.clear();
+    for (auto& kv : g_sceneryTexCache) {
+        if (kv.second) kv.second->Release();
+    }
+    g_sceneryTexCache.clear();
+    g_agnTreeDrawList.clear();
+    g_agnBldgDrawList.clear();
+    g_agnTreeBucketsCpu.clear();
+    g_agnBldgBucketsCpu.clear();
+    g_agnCache.clear();
+    g_apBgVerts.clear();
+    g_apBgBatches.clear();
+    if (g_terrainIb) { g_terrainIb->Release(); g_terrainIb = nullptr; }
+    g_mdlIdxCount = 0;
+    g_runwayVerts.clear();
+    g_roadSurfVerts.clear();
+    g_rwyMarkVerts.clear();
+    g_taxiMarkVerts.clear();
+    g_parkVerts.clear();
+    g_bldgSurfVerts.clear();
+    g_bldgRoofVerts.clear();
+    g_lightVerts.clear();
+    g_markingVerts.clear();
+    if (g_terrainVb) { g_terrainVb->Release(); g_terrainVb = nullptr; }
+    if (g_layout)    { g_layout->Release();    g_layout = nullptr; }
+    if (g_ps)        { g_ps->Release();        g_ps = nullptr; }
+    if (g_vs)        { g_vs->Release();        g_vs = nullptr; }
+    g_ctx = nullptr;
+    g_dev = nullptr;
+    if (g_hG2d) {
+        FreeLibrary(g_hG2d);
+        g_hG2d = nullptr;
+    }
+}
+
+void __cdecl G3D_SetCameraAttitude(float pitchDeg, float bankDeg, float altMeters) {
+    g_pitchDeg = pitchDeg;
+    g_bankDeg  = bankDeg;
+    g_camAlt   = (altMeters > 20.0f) ? altMeters : 20.0f;
+}
+
+void __cdecl G3D_SetCameraWorldPos(float xMeters, float zMeters, float headingDeg) {
+    g_camX = xMeters;
+    g_camZ = zMeters;
+    g_headingDeg = headingDeg;
+}
+
+static ID3D11ShaderResourceView* get_or_load_lc_srv(const char* prefix, uint32_t seed, char* outVarChar = nullptr) {
+    if (!prefix || !*prefix) return g_terrainSrv;
+    auto& vars = g_lcVarsCache[prefix];
+    if (vars.empty()) {
+        static const char kVarChars[] = "0123456789abcdef";
+        char texDir[MAX_PATH] = {};
+        _snprintf_s(texDir, sizeof(texDir), _TRUNCATE, "%s\\Scenery\\World\\Texture\\", get_fsx_root());
+        for (int i = 0; i < 16; ++i) {
+            char path[512];
+            _snprintf_s(path, sizeof(path), _TRUNCATE, "%s%s%c.bmp", texDir, prefix, kVarChars[i]);
+            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+                char vc[2] = {kVarChars[i], '\0'};
+                vars.emplace_back(std::string(vc) + "|" + path);
+            }
+        }
+        if (vars.empty()) return g_terrainSrv;
+    }
+    const std::string& entry = vars[seed % vars.size()];
+    if (outVarChar && !entry.empty()) *outVarChar = entry[0];
+    const std::string chosen = (entry.size() > 2) ? entry.substr(2) : entry;
+    auto it = g_lcSrvCache.find(chosen);
+    if (it != g_lcSrvCache.end()) return it->second ? it->second : g_terrainSrv;
+    ID3D11ShaderResourceView* srv = load_fsx_texture_srv(chosen.c_str());
+    g_lcSrvCache[chosen] = srv;
+    return srv ? srv : g_terrainSrv;
+}
+
+static char choose_lc_variant_char(const char* prefix, uint32_t seed) {
+    static const char kVarChars[] = "0123456789abcdef";
+    char texDir[MAX_PATH] = {};
+    _snprintf_s(texDir, sizeof(texDir), _TRUNCATE, "%s\\Scenery\\World\\Texture\\", get_fsx_root());
+    std::vector<char> avail;
+    avail.reserve(16);
+    for (int i = 0; i < 16; ++i) {
+        char path[512];
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s%s%c.bmp", texDir, prefix, kVarChars[i]);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) avail.push_back(kVarChars[i]);
+    }
+    if (!avail.empty()) return avail[seed % avail.size()];
+    return kVarChars[seed & 15u];
+}
+
+static const AgnTileData& load_agn_tile(const char* lcPrefix, uint32_t seed) {
+    static const AgnTileData kEmptyAgn;
+    if (!lcPrefix || strlen(lcPrefix) < 7) return kEmptyAgn;
+    char agnPrefix[32] = {};
+    _snprintf_s(agnPrefix, sizeof(agnPrefix), _TRUNCATE, "%s", lcPrefix);
+    agnPrefix[5] = 'a';
+    agnPrefix[6] = 'n';
+
+    static const char kVarChars[] = "0123456789abcdef";
+    char texDir[MAX_PATH] = {};
+    _snprintf_s(texDir, sizeof(texDir), _TRUNCATE, "%s\\Scenery\\World\\Texture\\", get_fsx_root());
+    char path[512] = {};
+    char chosenVar = choose_lc_variant_char(lcPrefix, seed);
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s%s%c.agn", texDir, agnPrefix, chosenVar);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        bool found = false;
+        for (int i = 0; i < 16; ++i) {
+            _snprintf_s(path, sizeof(path), _TRUNCATE, "%s%s%c.agn", texDir, agnPrefix, kVarChars[i]);
+            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return kEmptyAgn;
+    }
+
+    std::lock_guard<std::mutex> agnLock(g_agnCacheMtx);
+    auto it = g_agnCache.find(path);
+    if (it != g_agnCache.end()) return it->second;
+
+    AgnTileData& data = g_agnCache[path];
+    data.loaded = true;
+
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, path, "rb") != 0 || !fp) return data;
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz < 12 || fsz > 4 * 1024 * 1024) {
+        fclose(fp);
+        return data;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+    if (fread(buf.data(), 1, buf.size(), fp) != buf.size()) {
+        fclose(fp);
+        return data;
+    }
+    fclose(fp);
+
+    if (memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "AGNX", 4) != 0) {
+        return data;
+    }
+
+    auto readU32 = [&](size_t off) -> uint32_t {
+        uint32_t v = 0;
+        memcpy(&v, buf.data() + off, 4);
+        return v;
+    };
+
+    size_t pos = 12;
+    while (pos + 8 <= buf.size()) {
+        const uint8_t* cid = buf.data() + pos;
+        uint32_t csz = readU32(pos + 4);
+        size_t cstart = pos + 8;
+        size_t cend = (cstart + csz <= buf.size()) ? (cstart + csz) : buf.size();
+
+        if (memcmp(cid, "GBDD", 4) == 0 && cstart + 16 <= cend) {
+            memcpy(data.heightWeights, buf.data() + cstart, 16);
+        } else if (memcmp(cid, "GBLD", 4) == 0) {
+            size_t sub = cstart;
+            while (sub + 8 <= cend) {
+                const uint8_t* sid = buf.data() + sub;
+                uint32_t ssz = readU32(sub + 4);
+                size_t sstart = sub + 8;
+                size_t send = (sstart + ssz <= cend) ? (sstart + ssz) : cend;
+                if (memcmp(sid, "GBLR", 4) == 0 && send >= sstart + 16) {
+                    AgnBldgGroup grp;
+                    memcpy(grp.guid, buf.data() + sstart, 16);
+                    size_t recOff = sstart + 16;
+                    while (recOff + 24 <= send) {
+                        AgnBuildingRec r = {};
+                        memcpy(&r, buf.data() + recOff, 24);
+                        grp.recs.push_back(r);
+                        recOff += 24;
+                    }
+                    if (!grp.recs.empty()) data.bldgGroups.push_back(std::move(grp));
+                }
+                sub = sstart + ((static_cast<size_t>(ssz) + 1u) & ~1u);
+            }
+        } else if (memcmp(cid, "ROWH", 4) == 0) {
+            size_t recOff = cstart;
+            while (recOff + 24 <= cend) {
+                AgnBuildingRec r = {};
+                memcpy(&r, buf.data() + recOff, 24);
+                data.rowHouses.push_back(r);
+                recOff += 24;
+            }
+        } else if (memcmp(cid, "PBLD", 4) == 0) {
+            size_t sub = cstart;
+            while (sub + 8 <= cend) {
+                const uint8_t* sid = buf.data() + sub;
+                uint32_t ssz = readU32(sub + 4);
+                size_t sstart = sub + 8;
+                size_t send = (sstart + ssz <= cend) ? (sstart + ssz) : cend;
+                if (memcmp(sid, "PBDE", 4) == 0 && sstart + 28 <= send) {
+                    AgnPolyRec pr;
+                    memcpy(pr.guid, buf.data() + sstart, 16);
+                    uint32_t nV = readU32(sstart + 24);
+                    size_t pOff = sstart + 28;
+                    for (uint32_t vi = 0; vi < nV && pOff + 8 <= send; ++vi, pOff += 8) {
+                        float px = 0, py = 0;
+                        memcpy(&px, buf.data() + pOff, 4);
+                        memcpy(&py, buf.data() + pOff + 4, 4);
+                        pr.pts.emplace_back(px, py);
+                    }
+                    if (pr.pts.size() >= 3) data.polyBldgs.push_back(std::move(pr));
+                }
+                sub = sstart + ((static_cast<size_t>(ssz) + 1u) & ~1u);
+            }
+        } else if (memcmp(cid, "VGRG", 4) == 0) {
+            size_t sub = cstart;
+            while (sub + 8 <= cend) {
+                const uint8_t* sid = buf.data() + sub;
+                uint32_t ssz = readU32(sub + 4);
+                size_t sstart = sub + 8;
+                size_t send = (sstart + ssz <= cend) ? (sstart + ssz) : cend;
+                if (memcmp(sid, "VGRE", 4) == 0 && send >= sstart + 16) {
+                    AgnVegGroup vg;
+                    memcpy(vg.guid, buf.data() + sstart, 16);
+                    size_t recOff = sstart + 16;
+                    while (recOff + 16 <= send) {
+                        AgnVegRec r = {};
+                        memcpy(&r, buf.data() + recOff, 16);
+                        vg.rects.push_back(r);
+                        recOff += 16;
+                    }
+                    if (!vg.rects.empty()) data.vegGroups.push_back(std::move(vg));
+                }
+                sub = sstart + ((static_cast<size_t>(ssz) + 1u) & ~1u);
+            }
+        } else if (memcmp(cid, "VGRO", 4) == 0) {
+            size_t recOff = cstart;
+            while (recOff + 16 <= cend) {
+                AgnVegRec r = {};
+                memcpy(&r, buf.data() + recOff, 16);
+                data.vegSpots.push_back(r);
+                recOff += 16;
+            }
+        } else if (memcmp(cid, "PREG", 4) == 0) {
+            size_t sub = cstart;
+            while (sub + 8 <= cend) {
+                const uint8_t* sid = buf.data() + sub;
+                uint32_t ssz = readU32(sub + 4);
+                size_t sstart = sub + 8;
+                size_t send = (sstart + ssz <= cend) ? (sstart + ssz) : cend;
+                if (memcmp(sid, "PRDE", 4) == 0 && sstart + 20 <= send) {
+                    AgnPolyRec pr;
+                    memcpy(pr.guid, buf.data() + sstart, 16);
+                    uint32_t nV = readU32(sstart + 16);
+                    size_t pOff = sstart + 20;
+                    for (uint32_t vi = 0; vi < nV && pOff + 8 <= send; ++vi, pOff += 8) {
+                        float px = 0, py = 0;
+                        memcpy(&px, buf.data() + pOff, 4);
+                        memcpy(&py, buf.data() + pOff + 4, 4);
+                        pr.pts.emplace_back(px, py);
+                    }
+                    if (pr.pts.size() >= 3) data.vegPolys.push_back(std::move(pr));
+                }
+                sub = sstart + ((static_cast<size_t>(ssz) + 1u) & ~1u);
+            }
+        } else if (memcmp(cid, "AGN2", 4) == 0) {
+            size_t sub = cstart;
+            while (sub + 8 <= cend) {
+                const uint8_t* sid = buf.data() + sub;
+                uint32_t ssz = readU32(sub + 4);
+                size_t sstart = sub + 8;
+                size_t send = (sstart + ssz <= cend) ? (sstart + ssz) : cend;
+                if (memcmp(sid, "A2GE", 4) == 0 && sstart + 16 <= send) {
+                    uint8_t clsGuid[16] = {};
+                    memcpy(clsGuid, buf.data() + sstart, 16);
+                    size_t recOff = sstart + 16;
+                    while (recOff + 24 <= send) {
+                        Agn2ObjRec a2 = {};
+                        memcpy(a2.guid, clsGuid, 16);
+                        memcpy(&a2.rec, buf.data() + recOff, 24);
+                        data.agn2Objs.push_back(a2);
+                        recOff += 24;
+                    }
+                }
+                sub = sstart + ((static_cast<size_t>(ssz) + 1u) & ~1u);
+            }
+        }
+        pos = cstart + ((static_cast<size_t>(csz) + 1u) & ~1u);
+    }
+    return data;
+}
+
+static bool is_inside_airport_bg(const std::vector<VertexPosColor>& apBgVerts, float wx, float wz, float minX, float maxX, float minZ, float maxZ) {
+    if (apBgVerts.size() < 3 || wx < minX || wx > maxX || wz < minZ || wz > maxZ) return false;
+    for (size_t i = 0; i + 2 < apBgVerts.size(); i += 3) {
+        const auto& a = apBgVerts[i];
+        const auto& b = apBgVerts[i + 1];
+        const auto& c = apBgVerts[i + 2];
+        float d1 = (wx - b.x) * (a.z - b.z) - (a.x - b.x) * (wz - b.z);
+        float d2 = (wx - c.x) * (b.z - c.z) - (b.x - c.x) * (wz - c.z);
+        float d3 = (wx - a.x) * (c.z - a.z) - (c.x - a.x) * (wz - a.z);
+        bool hasNeg = (d1 < 0.0f) || (d2 < 0.0f) || (d3 < 0.0f);
+        bool hasPos = (d1 > 0.0f) || (d2 > 0.0f) || (d3 > 0.0f);
+        if (!(hasNeg && hasPos)) return true;
+    }
+    return false;
+}
+
+static const AgnCpuSubMesh& get_or_load_agn_cpu_mesh(const uint8_t guid[16]) {
+    static const AgnCpuSubMesh kEmptyMesh;
+    if (!guid || !g_pTerrGetMdl) return kEmptyMesh;
+    std::string key(reinterpret_cast<const char*>(guid), 16);
+    {
+        std::lock_guard<std::mutex> lock(g_agnMeshMtx);
+        auto it = g_agnMeshCache.find(key);
+        if (it != g_agnMeshCache.end()) return it->second;
+    }
+
+    uint32_t mSize = 0;
+    char texDir[MAX_PATH] = {};
+    int q = g_pTerrGetMdl(get_fsx_root(), guid, nullptr, 0, &mSize, texDir, sizeof(texDir));
+    if ((q != 1 && q != 0) || mSize < 24 || mSize > 8u * 1024u * 1024u) {
+        std::lock_guard<std::mutex> lock(g_agnMeshMtx);
+        return g_agnMeshCache[key];
+    }
+    std::vector<uint8_t> buf(mSize);
+    if (g_pTerrGetMdl(get_fsx_root(), guid, buf.data(), mSize, &mSize, texDir, sizeof(texDir)) != 0 ||
+        memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "MDLX", 4) != 0) {
+        std::lock_guard<std::mutex> lock(g_agnMeshMtx);
+        return g_agnMeshCache[key];
+    }
+
+    AgnCpuSubMesh mesh;
+    mesh.minX = mesh.minY = mesh.minZ = 1e9f;
+    mesh.maxX = mesh.maxY = mesh.maxZ = -1e9f;
+
+    std::vector<std::string> texNames;
+    struct RawVert { float x, y, z, nx, ny, nz, u, v; };
+    std::vector<std::vector<RawVert>> verbs;
+    const uint8_t* indePtr = nullptr; uint32_t indeBytes = 0;
+    const uint8_t* tranPtr = nullptr; uint32_t tranCount = 0;
+    const uint8_t* scenPtr = nullptr; uint32_t scenCount = 0;
+    const uint8_t* amapPtr = nullptr; uint32_t amapBytes = 0;
+    const uint8_t* lodtPtr = nullptr; uint32_t lodtBytes = 0;
+    struct MateInfo { int32_t tidx; float r, g, b; };
+    std::vector<MateInfo> mates;
+
+    size_t pos = 12;
+    while (pos + 8 <= buf.size()) {
+        uint32_t csz = fsx_agn::read_u32_le(buf.data() + pos + 4);
+        if (memcmp(buf.data() + pos, "MDLD", 4) == 0) {
+            size_t p2 = pos + 8;
+            size_t mdldEnd = (pos + 8 + csz <= buf.size()) ? (pos + 8 + csz) : buf.size();
+            while (p2 + 8 <= mdldEnd) {
+                const uint8_t* id = buf.data() + p2;
+                uint32_t sz = fsx_agn::read_u32_le(buf.data() + p2 + 4);
+                size_t pay = p2 + 8;
+                if (pay + sz > mdldEnd) break;
+                if (memcmp(id, "TEXT", 4) == 0) {
+                    size_t i = 0;
+                    while (i < sz) {
+                        size_t j = i;
+                        while (j < sz && buf[pay + j] != 0) ++j;
+                        if (j > i) texNames.emplace_back(reinterpret_cast<const char*>(&buf[pay + i]), j - i);
+                        i = j + 1;
+                    }
+                } else if (memcmp(id, "MATE", 4) == 0) {
+                    uint32_t n = sz / 120u;
+                    mates.resize(n);
+                    for (uint32_t mi = 0; mi < n; ++mi) {
+                        const uint8_t* mp = &buf[pay + mi * 120u];
+                        mates[mi].tidx = fsx_agn::read_i32_le(mp + 8);
+                        mates[mi].r = fsx_agn::read_f32_le(mp + 32);
+                        mates[mi].g = fsx_agn::read_f32_le(mp + 36);
+                        mates[mi].b = fsx_agn::read_f32_le(mp + 40);
+                    }
+                } else if (memcmp(id, "VERB", 4) == 0) {
+                    std::vector<RawVert> rv;
+                    size_t vp = pay;
+                    while (vp + 8 <= pay + sz) {
+                        uint32_t vsz = fsx_agn::read_u32_le(&buf[vp + 4]);
+                        if (memcmp(&buf[vp], "VERT", 4) == 0 && vp + 8 + vsz <= pay + sz && vsz >= 32) {
+                            uint32_t nv = vsz / 32u;
+                            rv.resize(nv);
+                            memcpy(rv.data(), &buf[vp + 8], nv * 32u);
+                            break;
+                        }
+                        vp += 8 + vsz;
+                    }
+                    verbs.push_back(std::move(rv));
+                } else if (memcmp(id, "INDE", 4) == 0) {
+                    indePtr = &buf[pay]; indeBytes = sz;
+                } else if (memcmp(id, "TRAN", 4) == 0) {
+                    tranPtr = &buf[pay]; tranCount = sz / 64u;
+                } else if (memcmp(id, "SCEN", 4) == 0) {
+                    scenPtr = &buf[pay]; scenCount = sz / 8u;
+                } else if (memcmp(id, "AMAP", 4) == 0) {
+                    amapPtr = &buf[pay]; amapBytes = sz;
+                } else if (memcmp(id, "LODT", 4) == 0) {
+                    lodtPtr = &buf[pay]; lodtBytes = sz;
+                }
+                p2 += 8 + sz;
+            }
+            break;
+        }
+        pos += 8 + csz;
+    }
+
+    if (lodtPtr && indePtr && !verbs.empty()) {
+        uint32_t maxNodes = (scenCount > tranCount) ? scenCount : tranCount;
+        if (maxNodes == 0) maxNodes = 1;
+        std::vector<XMMATRIX> nodeMats(maxNodes, XMMatrixIdentity());
+        auto loadTran = [&](uint32_t idx) -> XMMATRIX {
+            if (!tranPtr || idx >= tranCount) return XMMatrixIdentity();
+            XMFLOAT4X4 m4;
+            memcpy(&m4, tranPtr + idx * 64u, 64);
+            return XMLoadFloat4x4(&m4);
+        };
+        if (tranPtr && tranCount > 0) {
+            if (scenPtr && scenCount > 0) {
+                struct ScenNode { int16_t child, peer, amap, pad; };
+                std::vector<bool> visited(maxNodes, false);
+                auto walk = [&](auto& self, int32_t idx, XMMATRIX parentMat) -> void {
+                    if (idx < 0 || static_cast<uint32_t>(idx) >= scenCount) return;
+                    ScenNode sn;
+                    memcpy(&sn, scenPtr + idx * 8u, 8);
+                    XMMATRIX curMat = parentMat;
+                    if (static_cast<uint32_t>(idx) < maxNodes && !visited[idx]) {
+                        visited[idx] = true;
+                        uint32_t tranIdx = static_cast<uint32_t>(idx);
+                        if (amapPtr && sn.amap >= 0 && static_cast<uint32_t>(sn.amap) + 8u <= amapBytes) {
+                            int32_t mi = fsx_agn::read_i32_le(amapPtr + sn.amap + 4);
+                            if (mi >= 0) tranIdx = static_cast<uint32_t>(mi);
+                        }
+                        curMat = loadTran(tranIdx) * parentMat;
+                        nodeMats[idx] = curMat;
+                    }
+                    self(self, sn.child, curMat);
+                    self(self, sn.peer, parentMat);
+                };
+                walk(walk, 0, XMMatrixIdentity());
+            } else {
+                for (uint32_t i = 0; i < tranCount; ++i) nodeMats[i] = loadTran(i);
+            }
+        }
+
+        const uint8_t* bestLode = nullptr;
+        uint32_t bestLodeBytes = 0, bestLodVal = 0;
+        for (size_t lp = 0; lp + 8 <= lodtBytes; ) {
+            uint32_t lsz = fsx_agn::read_u32_le(lodtPtr + lp + 4);
+            if (memcmp(lodtPtr + lp, "LODE", 4) == 0 && lp + 8 + lsz <= lodtBytes && lsz >= 4) {
+                uint32_t lodVal = fsx_agn::read_u32_le(lodtPtr + lp + 8);
+                if (lodVal >= bestLodVal) {
+                    bestLodVal = lodVal;
+                    bestLode = lodtPtr + lp + 12;
+                    bestLodeBytes = lsz - 4;
+                }
+            }
+            lp += 8 + lsz;
+        }
+
+        if (bestLode) {
+            uint32_t totalInde = indeBytes / 2u;
+            for (size_t pp = 0; pp + 8 <= bestLodeBytes; ) {
+                uint32_t psz = fsx_agn::read_u32_le(bestLode + pp + 4);
+                if (memcmp(bestLode + pp, "PART", 4) == 0 && psz >= 32 && pp + 8 + psz <= bestLodeBytes) {
+                    uint32_t pv[8] = {};
+                    memcpy(pv, bestLode + pp + 8, 32);
+                    uint32_t type = pv[0], nodeIdx = pv[1], mateIdx = pv[2], verbIdx = pv[3];
+                    uint32_t vertOff = pv[4], vertCnt = pv[5], indeOff = pv[6], indeCnt = pv[7];
+                    if (type == 1 && verbIdx < verbs.size() && indeOff + indeCnt <= totalInde) {
+                        const auto& vb = verbs[verbIdx];
+                        XMMATRIX m = (nodeIdx < nodeMats.size()) ? nodeMats[nodeIdx] : XMMatrixIdentity();
+                        if (mesh.texRelPath.empty() && mateIdx < mates.size()) {
+                            int32_t tidx = mates[mateIdx].tidx;
+                            if (tidx >= 0 && static_cast<size_t>(tidx) < texNames.size()) {
+                                const std::string& tn = texNames[static_cast<size_t>(tidx)];
+                                if (tn.find("FRESNEL") == std::string::npos && tn.find("fresnel") == std::string::npos) {
+                                    if (_strnicmp(tn.c_str(), "VEG_", 4) == 0) {
+                                        mesh.texRelPath = "Scenery\\Global\\Texture\\" + tn;
+                                        mesh.alphaClip = true;
+                                    } else {
+                                        mesh.texRelPath = "Texture\\" + tn;
+                                    }
+                                }
+                            }
+                        }
+                        uint32_t baseV = static_cast<uint32_t>(mesh.verts.size());
+                        for (uint32_t vi = 0; vi < vertCnt && (vertOff + vi) < vb.size(); ++vi) {
+                            const RawVert& rv = vb[vertOff + vi];
+                            XMFLOAT3 pw, nf;
+                            XMStoreFloat3(&pw, XMVector3TransformCoord(XMVectorSet(rv.x, rv.y, rv.z, 1.0f), m));
+                            XMStoreFloat3(&nf, XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(rv.nx, rv.ny, rv.nz, 0.0f), m)));
+                            if (pw.x < mesh.minX) mesh.minX = pw.x;
+                            if (pw.x > mesh.maxX) mesh.maxX = pw.x;
+                            if (pw.y < mesh.minY) mesh.minY = pw.y;
+                            if (pw.y > mesh.maxY) mesh.maxY = pw.y;
+                            if (pw.z < mesh.minZ) mesh.minZ = pw.z;
+                            if (pw.z > mesh.maxZ) mesh.maxZ = pw.z;
+                            float ndotl = nf.x * 0.4f + nf.y * 0.8f + nf.z * 0.4f;
+                            float shade = 0.68f + 0.32f * (ndotl > 0.0f ? ndotl : 0.0f);
+                            mesh.verts.push_back({pw.x, pw.y, pw.z, shade, shade, shade, 1.0f, rv.u, rv.v, 0,0,0,0});
+                        }
+                        for (uint32_t ii = 0; ii + 2 < indeCnt; ii += 3) {
+                            uint16_t i0 = 0, i1 = 0, i2 = 0;
+                            memcpy(&i0, indePtr + (indeOff + ii) * 2u, 2);
+                            memcpy(&i1, indePtr + (indeOff + ii + 1u) * 2u, 2);
+                            memcpy(&i2, indePtr + (indeOff + ii + 2u) * 2u, 2);
+                            if (i0 < vertCnt && i1 < vertCnt && i2 < vertCnt) {
+                                mesh.indices.push_back(baseV + i0);
+                                mesh.indices.push_back(baseV + i1);
+                                mesh.indices.push_back(baseV + i2);
+                            }
+                        }
+                    }
+                }
+                pp += 8 + psz;
+            }
+        }
+    }
+    mesh.valid = (!mesh.verts.empty() && !mesh.indices.empty());
+
+    std::lock_guard<std::mutex> lock(g_agnMeshMtx);
+    return g_agnMeshCache.emplace(key, std::move(mesh)).first->second;
+}
+
+static bool point_in_2d_poly(const std::vector<std::pair<float, float>>& pts, float px, float py) {
+    bool inside = false;
+    size_t n = pts.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        float xi = pts[i].first, yi = pts[i].second;
+        float xj = pts[j].first, yj = pts[j].second;
+        if (((yi > py) != (yj > py)) &&
+            (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-9f) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+static void build_autogen_into(float centerX, float centerZ,
+                               const std::vector<VertexPosColor>& apBgSnap,
+                               std::vector<AgnTexBucketCpu>& outTreeBuckets,
+                               std::vector<AgnTexBucketCpu>& outBldgBuckets) {
+    outTreeBuckets.clear();
+    outBldgBuckets.clear();
+    if (!g_pTerrLcTex) return;
+
+    float apMinX = 1e9f, apMaxX = -1e9f, apMinZ = 1e9f, apMaxZ = -1e9f;
+    for (const auto& v : apBgSnap) {
+        if (v.x < apMinX) apMinX = v.x;
+        if (v.x > apMaxX) apMaxX = v.x;
+        if (v.z < apMinZ) apMinZ = v.z;
+        if (v.z > apMaxZ) apMaxZ = v.z;
+    }
+
+    const float kMaxDistSq = 7200.0f * 7200.0f;
+    const double metersPerDegLon = 111319.49 * cos(g_originLat * 0.017453292519943295);
+    double camLat = g_originLat + static_cast<double>(centerZ) / 111130.55;
+    double camLon = g_originLon + static_cast<double>(centerX) / metersPerDegLon;
+    int32_t camQx = 0, camQy = 0;
+    fsx_qmid15_from_latlon(camLat, camLon, camQx, camQy);
+
+    std::unordered_map<std::string, std::vector<VertexPosColor>> treeMap;
+    std::unordered_map<std::string, std::vector<VertexPosColor>> bldgMap;
+    size_t totalTreeVerts = 0;
+    size_t totalBldgVerts = 0;
+
+    auto emitCpuMesh = [&](std::unordered_map<std::string, std::vector<VertexPosColor>>& dstMap,
+                           size_t& vertCounter, size_t maxVerts,
+                           const std::string& texOverride, const AgnCpuSubMesh& mesh,
+                           float wx, float wy, float wz, float fx, float fz,
+                           float sx, float sy, float sz,
+                           float uOff, float vOff, bool doubleSided = false) {
+        if (!mesh.valid || vertCounter + mesh.indices.size() * (doubleSided ? 2u : 1u) > maxVerts) return;
+        const std::string& tkey = texOverride.empty() ? mesh.texRelPath : texOverride;
+        auto& dst = dstMap[tkey];
+        float rx = -fz, rz = fx;
+        for (size_t ii = 0; ii + 2 < mesh.indices.size(); ii += 3) {
+            VertexPosColor tri[3];
+            for (int k = 0; k < 3; ++k) {
+                const VertexPosColor& sv = mesh.verts[mesh.indices[ii + static_cast<size_t>(k)]];
+                float lx = sv.x * sx, ly = sv.y * sy, lz = sv.z * sz;
+                VertexPosColor v = sv;
+                v.x = wx + rx * lx + fx * lz;
+                v.y = wy + ly;
+                v.z = wz + rz * lx + fz * lz;
+                v.u = sv.u + uOff;
+                v.v = sv.v + vOff;
+                tri[k] = v;
+            }
+            dst.push_back(tri[0]); dst.push_back(tri[1]); dst.push_back(tri[2]);
+            vertCounter += 3;
+            if (doubleSided) {
+                dst.push_back(tri[0]); dst.push_back(tri[2]); dst.push_back(tri[1]);
+                vertCounter += 3;
+            }
+        }
+    };
+
+    auto pushDoubleQuadTree = [&](const std::string& texPath, float wx, float wy, float wz, float w, float h, float rotRad, float tint) {
+        if (totalTreeVerts + 24 > kMaxAgnTreeVerts) return;
+        auto& dst = treeMap[texPath];
+        float c = cosf(rotRad), s = sinf(rotRad);
+        float hw = w * 0.5f;
+        // FSX VEG_*.dds quadrants pack trunk at v=0.0 and canopy at v=0.495 in top-left [0..0.495, 0..0.495]
+        auto addCard = [&](float dx, float dz) {
+            VertexPosColor a0 = {wx - dx, wy,     wz - dz, tint, tint, tint, 1.0f, 0.0f,   0.0f,   0,0,0,0};
+            VertexPosColor a1 = {wx + dx, wy,     wz + dz, tint, tint, tint, 1.0f, 0.495f, 0.0f,   0,0,0,0};
+            VertexPosColor a2 = {wx + dx, wy + h, wz + dz, tint, tint, tint, 1.0f, 0.495f, 0.495f, 0,0,0,0};
+            VertexPosColor a3 = {wx - dx, wy + h, wz - dz, tint, tint, tint, 1.0f, 0.0f,   0.495f, 0,0,0,0};
+            dst.push_back(a0); dst.push_back(a1); dst.push_back(a2);
+            dst.push_back(a0); dst.push_back(a2); dst.push_back(a3);
+            dst.push_back(a0); dst.push_back(a2); dst.push_back(a1);
+            dst.push_back(a0); dst.push_back(a3); dst.push_back(a2);
+        };
+        addCard(c * hw, s * hw);
+        addCard(-s * hw, c * hw);
+        totalTreeVerts += 24;
+    };
+
+    auto pushHouse = [&](const std::string& wallTex, int regId, const uint8_t roofGuid[16],
+                         float wx, float wy, float wz, float dirX, float dirY,
+                         float bw, float bd, float bh, uint32_t bseed) {
+        if (totalBldgVerts + 128 > kMaxAgnBldgVerts) return;
+        float len = sqrtf(dirX * dirX + dirY * dirY);
+        float fx = (len > 1e-4f) ? (dirX / len) : 1.0f;
+        float fz = (len > 1e-4f) ? (dirY / len) : 0.0f;
+        float rx = -fz, rz = fx;
+        float hw = bw * 0.5f, hd = bd * 0.5f;
+        float bx[4] = {wx - rx * hw - fx * hd, wx + rx * hw - fx * hd, wx + rx * hw + fx * hd, wx - rx * hw + fx * hd};
+        float bz[4] = {wz - rz * hw - fz * hd, wz + rz * hw - fz * hd, wz + rz * hw + fz * hd, wz - rz * hw + fz * hd};
+
+        // Choose authentic horizontal facade band (BLD_<Region>_1.dds seamless rows vs legacy BLD<Reg>2.dds sub-cells)
+        float uMin = 0.0f, uMax = 0.25f, vTop = 0.004f, vBot = 0.120f;
+        bool isRegionalBandTex = (wallTex.find("BLD_") != std::string::npos);
+        if (isRegionalBandTex) {
+            if (bh < 8.5f) {
+                static const float kLowTop[3] = {0.005f, 0.253f, 0.503f};
+                static const float kLowBot[3] = {0.118f, 0.308f, 0.726f};
+                int bi = static_cast<int>(bseed % 3u);
+                vTop = kLowTop[bi];
+                vBot = kLowBot[bi];
+            } else {
+                static const float kTallTop[2] = {0.322f, 0.742f};
+                static const float kTallBot[2] = {0.490f, 0.994f};
+                int bi = static_cast<int>(bseed % 2u);
+                vTop = kTallTop[bi];
+                vBot = kTallBot[bi];
+            }
+        } else {
+            if (bh < 8.5f) {
+                int col = static_cast<int>(bseed % 6u);
+                int row = static_cast<int>((bseed >> 3) % 2u);
+                uMin = static_cast<float>(col) * 0.125f + 0.002f;
+                uMax = static_cast<float>(col + 1) * 0.125f - 0.002f;
+                vTop = static_cast<float>(row) * 0.0625f + 0.002f;
+                vBot = static_cast<float>(row + 1) * 0.0625f - 0.002f;
+            } else {
+                int col = static_cast<int>(bseed % 4u);
+                uMin = static_cast<float>(col) * 0.1875f + 0.002f;
+                uMax = static_cast<float>(col + 1) * 0.1875f - 0.002f;
+                vTop = 0.128f;
+                vBot = 0.488f;
+            }
+        }
+        float tone = 0.90f + static_cast<float>((bseed >> 4) % 10u) * 0.01f;
+
+        auto& wDst = bldgMap[wallTex];
+        for (int s = 0; s < 4; ++s) {
+            int n = (s + 1) & 3;
+            float sideW = (s & 1) ? bd : bw;
+            float u0 = uMin;
+            float u1 = isRegionalBandTex ? ((sideW / 24.0f > 0.35f) ? (sideW / 24.0f) : 0.35f) : uMax;
+            float shade = (s & 1) ? 0.86f : 1.0f;
+            VertexPosColor v0 = {bx[s], wy,      bz[s], tone * shade, tone * shade, tone * shade, 1.0f, u0, vBot, 0,0,0,0};
+            VertexPosColor v1 = {bx[n], wy,      bz[n], tone * shade, tone * shade, tone * shade, 1.0f, u1, vBot, 0,0,0,0};
+            VertexPosColor v2 = {bx[n], wy + bh, bz[n], tone * shade, tone * shade, tone * shade, 1.0f, u1, vTop, 0,0,0,0};
+            VertexPosColor v3 = {bx[s], wy + bh, bz[s], tone * shade, tone * shade, tone * shade, 1.0f, u0, vTop, 0,0,0,0};
+            wDst.push_back(v0); wDst.push_back(v1); wDst.push_back(v2);
+            wDst.push_back(v0); wDst.push_back(v2); wDst.push_back(v3);
+            totalBldgVerts += 6;
+        }
+
+        // Resolve real 3D FSX roof mesh from RoofDescriptions.spb + roofs.bgl + Materials.spb
+        uint8_t roofMdlGuid[16] = {};
+        std::string roofTex;
+        float uOff = 0.0f, vOff = 0.0f;
+        if (g_agnDb.resolveRoof(roofGuid, regId, bseed, roofMdlGuid, roofTex, uOff, vOff)) {
+            const AgnCpuSubMesh& rMesh = get_or_load_agn_cpu_mesh(roofMdlGuid);
+            float mW = rMesh.maxX - rMesh.minX;
+            float mH = rMesh.maxY - rMesh.minY;
+            float mD = rMesh.maxZ - rMesh.minZ;
+            if (rMesh.valid && mW > 0.5f && mD > 0.5f) {
+                float sx = bw / mW;
+                float sz = bd / mD;
+                float sy = (mH > 0.1f) ? (((bw < bd ? bw : bd) * 0.25f) / mH) : 1.0f;
+                if (sy < 0.5f) sy = 0.5f; else if (sy > 2.0f) sy = 2.0f;
+                std::string texRel = roofTex.empty() ? std::string("Texture\\roof_Europe_Mediterranean_East.dds") : ("Texture\\" + roofTex);
+                emitCpuMesh(bldgMap, totalBldgVerts, kMaxAgnBldgVerts, texRel, rMesh,
+                            wx, wy + bh - rMesh.minY * sy, wz, fx, fz, sx, sy, sz, uOff, vOff, false);
+                return;
+            }
+        }
+        // Fallback pitched/flat roof cap
+        auto& rDst = bldgMap["Texture\\roof_Europe_Mediterranean_East.dds"];
+        VertexPosColor t0 = {bx[0], wy + bh, bz[0], 0.90f, 0.85f, 0.80f, 1.0f, 0.0f, 0.0f, 0,0,0,0};
+        VertexPosColor t1 = {bx[1], wy + bh, bz[1], 0.90f, 0.85f, 0.80f, 1.0f, 0.25f, 0.0f, 0,0,0,0};
+        VertexPosColor t2 = {bx[2], wy + bh, bz[2], 0.90f, 0.85f, 0.80f, 1.0f, 0.25f, 0.25f, 0,0,0,0};
+        VertexPosColor t3 = {bx[3], wy + bh, bz[3], 0.90f, 0.85f, 0.80f, 1.0f, 0.0f, 0.25f, 0,0,0,0};
+        rDst.push_back(t0); rDst.push_back(t1); rDst.push_back(t2);
+        rDst.push_back(t0); rDst.push_back(t2); rDst.push_back(t3);
+        totalBldgVerts += 6;
+    };
+
+    for (int32_t dqy = -5; dqy <= 5; ++dqy) {
+        for (int32_t dqx = -5; dqx <= 5; ++dqx) {
+            int32_t qx = camQx + dqx;
+            int32_t qy = camQy + dqy;
+            double lat0 = 0, lat1 = 0, lon0 = 0, lon1 = 0;
+            fsx_qmid15_bounds(qx, qy, lat0, lat1, lon0, lon1);
+            double cLat = (lat0 + lat1) * 0.5;
+            double cLon = (lon0 + lon1) * 0.5;
+            float cx = static_cast<float>((cLon - g_originLon) * metersPerDegLon);
+            float cz = static_cast<float>((cLat - g_originLat) * 111130.55);
+            float tileW = static_cast<float>((lon1 - lon0) * metersPerDegLon);
+            float tileH = static_cast<float>((lat1 - lat0) * 111130.55);
+            if ((cx - centerX) * (cx - centerX) + (cz - centerZ) * (cz - centerZ) > (kMaxDistSq + 1800.0f * 1800.0f)) continue;
+
+            char prefix[32] = {};
+            if (g_pTerrLcTex(cLat, cLon, 6, prefix, sizeof(prefix)) != 0 || strlen(prefix) < 7) continue;
+
+            uint8_t regByte = 14, lcByte = 0, seaByte = 3;
+            if (g_pTerrRegClass) g_pTerrRegClass(cLat, cLon, 6, &regByte, &lcByte, &seaByte);
+            int32_t regId = static_cast<int32_t>(regByte);
+            int32_t seaId = static_cast<int32_t>(seaByte);
+
+            char regUp = (prefix[3] >= 'a' && prefix[3] <= 'z') ? static_cast<char>(prefix[3] - 'a' + 'A') : prefix[3];
+            if (regUp < 'A' || regUp > 'Z') regUp = 'B';
+            std::string wallTex;
+            auto pickRegTex = [&]() -> const char* {
+                switch (regId) {
+                    case 1: case 2:   return "Texture\\BLD_North_America_North_1.dds";
+                    case 4:           return "Texture\\BLD_Africa_Central_1.dds";
+                    case 5: case 6:   return "Texture\\BLD_Middle_East_1.dds";
+                    case 8:           return "Texture\\BLD_Eurasia_1.dds";
+                    case 10: case 11: return "Texture\\BLD_Europe_West_1.dds";
+                    case 12: case 20: return "Texture\\BLD_Europe_Central_1.dds";
+                    case 13:          return "Texture\\BLD_Europe_Mediterranean_West_1.dds";
+                    case 14:          return "Texture\\BLD_Europe_Mediterranean_East_1.dds";
+                    case 15: case 16: return "Texture\\BLD_North_America_South_1.dds";
+                    case 19:          return "Texture\\BLD_Africa_South_1.dds";
+                    case 21: case 22: return "Texture\\BLD_Europe_NorthCentral_1.dds";
+                    default:          return nullptr;
+                }
+            };
+            if (const char* rt = pickRegTex()) {
+                char chk[MAX_PATH] = {};
+                _snprintf_s(chk, sizeof(chk), _TRUNCATE, "%s\\%s", get_fsx_root(), rt);
+                if (GetFileAttributesA(chk) != INVALID_FILE_ATTRIBUTES) wallTex = rt;
+            }
+            if (wallTex.empty()) {
+                char wallTexBuf[64] = {};
+                _snprintf_s(wallTexBuf, sizeof(wallTexBuf), _TRUNCATE, "Texture\\BLD%c2.dds", regUp);
+                wallTex = wallTexBuf;
+            }
+
+            uint32_t tileSeed = fsx_qmid15_seed(qx, qy);
+            const AgnTileData& agn = load_agn_tile(prefix, tileSeed);
+
+            auto isExcluded = [&](float wx, float wz, float minAlt) -> float {
+                if (g_pTerrExclAgn) {
+                    double ptLat = g_originLat + static_cast<double>(wz) / 111130.55;
+                    double ptLon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
+                    if (g_pTerrExclAgn(ptLat, ptLon) != 0) return -1.0f;
+                }
+                if (is_inside_airport_bg(apBgSnap, wx, wz, apMinX, apMaxX, apMinZ, apMaxZ)) return -1.0f;
+                float h = terrain_height(wx, wz);
+                if (h <= minAlt) return -1.0f;
+                if (terrain_height(wx - 22.0f, wz) <= 0.6f || terrain_height(wx + 22.0f, wz) <= 0.6f ||
+                    terrain_height(wx, wz - 22.0f) <= 0.6f || terrain_height(wx, wz + 22.0f) <= 0.6f) {
+                    return -1.0f;
+                }
+                return h;
+            };
+
+            auto emitTreeAt = [&](const std::vector<fsx_agn::VegResolvedChoice>& choices,
+                                  float wx, float wz, uint32_t seed) {
+                float dx = wx - centerX, dz = wz - centerZ;
+                if (dx * dx + dz * dz > kMaxDistSq) return;
+                float wy = isExcluded(wx, wz, 1.0f);
+                if (wy < 0.0f) return;
+
+                float ang = static_cast<float>(seed & 255u) * (6.2831853f / 256.0f);
+                if (!choices.empty()) {
+                    const auto& c = choices[seed % choices.size()];
+                    const AgnCpuSubMesh& tMesh = get_or_load_agn_cpu_mesh(c.mdlGuid);
+                    if (tMesh.valid) {
+                        float t = static_cast<float>((seed >> 8) & 255u) / 255.0f;
+                        float s = c.minScale + (c.maxScale - c.minScale) * t;
+                        if (s < 0.4f) s = 0.85f; else if (s > 1.8f) s = 1.25f;
+                        emitCpuMesh(treeMap, totalTreeVerts, kMaxAgnTreeVerts, std::string(), tMesh,
+                                    wx, wy, wz, cosf(ang), sinf(ang), s, s, s, 0.0f, 0.0f, true);
+                        return;
+                    }
+                }
+                float th = 8.0f + static_cast<float>((seed >> 8) % 6u);
+                pushDoubleQuadTree("Scenery\\Global\\Texture\\veg_Broadleaf_MesquiteOlive.dds", wx, wy, wz, th * 0.85f, th, ang, 0.92f);
+            };
+
+            // 1. VGRG / VGRE Vegetation Rectangles (hedgerows, shelterbelts, tree clusters)
+            std::vector<fsx_agn::VegResolvedChoice> vegChoices;
+            for (size_t gi = 0; gi < agn.vegGroups.size(); ++gi) {
+                const auto& vg = agn.vegGroups[gi];
+                vegChoices.clear();
+                g_agnDb.collectVegModelsRec(fsx_agn::guid16_to_key(vg.guid), regId, seaId, 1.0f, 0, vegChoices);
+                size_t stride = (vg.rects.size() > 140) ? (vg.rects.size() / 140) : 1;
+                for (size_t ri = 0; ri < vg.rects.size(); ri += stride) {
+                    const auto& rec = vg.rects[ri];
+                    float rwx = cx + rec.x * tileW;
+                    float rwz = cz + rec.y * tileH;
+                    float rw = fabsf(rec.w) * tileW;
+                    float rd = fabsf(rec.d) * tileH;
+                    int nx = (rw > 18.0f) ? static_cast<int>(rw / 13.0f) : 1;
+                    int nz = (rd > 18.0f) ? static_cast<int>(rd / 13.0f) : 1;
+                    if (nx > 5) nx = 5; if (nz > 5) nz = 5;
+                    for (int ix = 0; ix < nx; ++ix) {
+                        for (int iz = 0; iz < nz; ++iz) {
+                            uint32_t s = tileSeed ^ static_cast<uint32_t>((gi * 131 + ri * 31 + ix * 7 + iz) * 2654435761u);
+                            float ox = (nx > 1) ? ((static_cast<float>(ix) + 0.5f) / nx - 0.5f) * rw : 0.0f;
+                            float oz = (nz > 1) ? ((static_cast<float>(iz) + 0.5f) / nz - 0.5f) * rd : 0.0f;
+                            emitTreeAt(vegChoices, rwx + ox, rwz + oz, s);
+                        }
+                    }
+                }
+            }
+
+            // 2. PREG / PRDE Forest Polygons
+            for (size_t pi = 0; pi < agn.vegPolys.size(); ++pi) {
+                const auto& pr = agn.vegPolys[pi];
+                vegChoices.clear();
+                g_agnDb.collectVegModelsRec(fsx_agn::guid16_to_key(pr.guid), regId, seaId, 1.0f, 0, vegChoices);
+                float minX = 1.0f, maxX = -1.0f, minY = 1.0f, maxY = -1.0f;
+                for (const auto& pt : pr.pts) {
+                    if (pt.first < minX) minX = pt.first; if (pt.first > maxX) maxX = pt.first;
+                    if (pt.second < minY) minY = pt.second; if (pt.second > maxY) maxY = pt.second;
+                }
+                float stepN = 0.013f; // ~16m spacing
+                int count = 0;
+                for (float py = minY + stepN * 0.5f; py <= maxY && count < 60; py += stepN) {
+                    for (float px = minX + stepN * 0.5f; px <= maxX && count < 60; px += stepN) {
+                        if (!point_in_2d_poly(pr.pts, px, py)) continue;
+                        uint32_t s = tileSeed ^ static_cast<uint32_t>((pi * 997 + count) * 2654435761u);
+                        float jx = (static_cast<float>(s & 255u) / 255.0f - 0.5f) * stepN * 0.6f;
+                        float jy = (static_cast<float>((s >> 8) & 255u) / 255.0f - 0.5f) * stepN * 0.6f;
+                        emitTreeAt(vegChoices, cx + (px + jx) * tileW, cz + (py + jy) * tileH, s);
+                        ++count;
+                    }
+                }
+            }
+
+            // 3. VGRO Tree Spots (FSX VGRG/PREG or legacy FS9 VGRD landclass Terrain Autogen Class)
+            if (!agn.vegSpots.empty()) {
+                std::vector<fsx_agn::VegResolvedChoice> spotChoices;
+                if (!agn.vegGroups.empty()) {
+                    g_agnDb.collectVegModelsRec(fsx_agn::guid16_to_key(agn.vegGroups[0].guid), regId, seaId, 1.0f, 0, spotChoices);
+                } else if (!agn.vegPolys.empty()) {
+                    g_agnDb.collectVegModelsRec(fsx_agn::guid16_to_key(agn.vegPolys[0].guid), regId, seaId, 1.0f, 0, spotChoices);
+                } else {
+                    const uint8_t* tacGuid = nullptr;
+                    // AutogenDescriptions.spb Terrain Autogen Class GUIDs (little-endian binary layout)
+                    static const uint8_t kTacFieldsWoodySav[16] = {0x6f,0x5b,0x7d,0x63, 0xcd,0x3a, 0x55,0x4a, 0x8c,0x32, 0x25,0x23,0x95,0x8f,0x98,0x24};
+                    static const uint8_t kTacDryWoodyScrub[16]  = {0x6b,0x97,0x7a,0xba, 0x2a,0xee, 0x25,0x46, 0xb5,0x68, 0x53,0x7d,0x89,0x50,0xf6,0xd1};
+                    static const uint8_t kTacMedScrub[16]       = {0x77,0x02,0xde,0x2f, 0x97,0x16, 0xab,0x4d, 0xb4,0x81, 0xc3,0x98,0x5c,0x80,0x59,0x6f};
+                    static const uint8_t kTacDryCropTown[16]    = {0xd0,0xc9,0xec,0xfa, 0x14,0xa8, 0x94,0x4f, 0x8b,0xc5, 0x5e,0x31,0xe7,0xac,0x3f,0x0a};
+                    static const uint8_t kTacConiferForest[16]  = {0x3d,0xb6,0x53,0x00, 0xc0,0xb2, 0xd9,0x4b, 0x98,0x53, 0xd9,0xd2,0x1c,0x9a,0xd1,0xfa};
+                    static const uint8_t kTacDecidBroad[16]     = {0xee,0x49,0x91,0xdb, 0x9d,0xbb, 0xa6,0x4d, 0x89,0xc8, 0x2c,0x49,0x00,0xee,0xd8,0xfa};
+                    static const uint8_t kTacSavannaWoods[16]   = {0xac,0xb4,0xc5,0x43, 0x66,0x03, 0x0c,0x43, 0xb3,0x03, 0xdc,0x7c,0x61,0xc7,0x11,0xa5};
+                    if (lcByte == 91) tacGuid = kTacFieldsWoodySav;
+                    else if (lcByte == 46) tacGuid = kTacMedScrub;
+                    else if (lcByte == 30 || lcByte == 31) tacGuid = kTacDryCropTown;
+                    else if (lcByte == 41 || lcByte == 42 || lcByte == 43) tacGuid = kTacSavannaWoods;
+                    else if (lcByte == 23 || lcByte == 24) tacGuid = kTacConiferForest;
+                    else if (lcByte == 25 || lcByte == 26) tacGuid = kTacDecidBroad;
+                    else if (regId == 13 || regId == 14) tacGuid = kTacDryWoodyScrub;
+                    else tacGuid = kTacFieldsWoodySav;
+                    g_agnDb.collectVegModelsRec(fsx_agn::guid16_to_key(tacGuid), regId, seaId, 1.0f, 0, spotChoices);
+                }
+                size_t stride = (agn.vegSpots.size() > 160) ? (agn.vegSpots.size() / 160) : 1;
+                for (size_t i = 0; i < agn.vegSpots.size(); i += stride) {
+                    const auto& rec = agn.vegSpots[i];
+                    uint32_t s = tileSeed ^ (static_cast<uint32_t>(i) * 2246822519u);
+                    emitTreeAt(spotChoices, cx + rec.x * tileW, cz + rec.y * tileH, s);
+                }
+            }
+
+            // Story height picker from GBDD heightWeights
+            auto pickWallHeight = [&](uint32_t seed) -> float {
+                int32_t sum = 0;
+                for (int k = 0; k < 4; ++k) if (agn.heightWeights[k] > 0) sum += agn.heightWeights[k];
+                if (sum <= 0) return 4.2f + static_cast<float>(seed % 3u) * 1.4f;
+                int32_t pick = static_cast<int32_t>(seed % static_cast<uint32_t>(sum));
+                int32_t acc = 0, tier = 0;
+                for (int k = 0; k < 4; ++k) {
+                    if (agn.heightWeights[k] > 0) acc += agn.heightWeights[k];
+                    if (pick < acc) { tier = k; break; }
+                }
+                if (tier == 0) return 3.6f + static_cast<float>((seed >> 4) % 3u) * 1.3f;
+                if (tier == 1) return 9.5f + static_cast<float>((seed >> 4) % 3u) * 2.5f;
+                if (tier == 2) return 18.0f + static_cast<float>((seed >> 4) % 3u) * 3.0f;
+                return 28.0f + static_cast<float>((seed >> 4) % 4u) * 3.5f;
+            };
+
+            // 4. GBLD / GBLR Textured Autogen Buildings + Real 3D Roofs
+            for (size_t gi = 0; gi < agn.bldgGroups.size(); ++gi) {
+                const auto& bg = agn.bldgGroups[gi];
+                size_t stride = (bg.recs.size() > 120) ? (bg.recs.size() / 120) : 1;
+                for (size_t i = 0; i < bg.recs.size(); i += stride) {
+                    const auto& rec = bg.recs[i];
+                    float wx = cx + rec.x * tileW;
+                    float wz = cz + rec.y * tileH;
+                    float dx = wx - centerX, dz = wz - centerZ;
+                    if (dx * dx + dz * dz > kMaxDistSq) continue;
+                    float wy = isExcluded(wx, wz, 1.5f);
+                    if (wy < 0.0f) continue;
+
+                    float bw = fabsf(rec.w) * tileW;
+                    float bd = fabsf(rec.d) * tileH;
+                    if (bw < 5.0f) bw = 8.0f; else if (bw > 45.0f) bw = 45.0f;
+                    if (bd < 5.0f) bd = 8.0f; else if (bd > 45.0f) bd = 45.0f;
+                    uint32_t bseed = tileSeed ^ static_cast<uint32_t>((gi * 257 + i) * 2654435761u);
+                    pushHouse(wallTex, regId, bg.guid, wx, wy, wz, rec.dirX, rec.dirY, bw, bd, pickWallHeight(bseed), bseed);
+                }
+            }
+
+            // 5. ROWH Row Houses
+            {
+                static const uint8_t kZeroGuid[16] = {};
+                size_t stride = (agn.rowHouses.size() > 90) ? (agn.rowHouses.size() / 90) : 1;
+                for (size_t i = 0; i < agn.rowHouses.size(); i += stride) {
+                    const auto& rec = agn.rowHouses[i];
+                    float wx = cx + rec.x * tileW;
+                    float wz = cz + rec.y * tileH;
+                    float dx = wx - centerX, dz = wz - centerZ;
+                    if (dx * dx + dz * dz > kMaxDistSq) continue;
+                    float wy = isExcluded(wx, wz, 1.5f);
+                    if (wy < 0.0f) continue;
+                    float bw = fabsf(rec.w) * tileW;
+                    float bd = fabsf(rec.d) * tileH;
+                    if (bw < 4.5f) bw = 7.0f; else if (bw > 38.0f) bw = 38.0f;
+                    if (bd < 4.5f) bd = 7.0f; else if (bd > 38.0f) bd = 38.0f;
+                    uint32_t bseed = tileSeed ^ (static_cast<uint32_t>(i) * 1597334677u);
+                    pushHouse(wallTex, regId, kZeroGuid, wx, wy, wz, rec.dirX, rec.dirY, bw, bd, pickWallHeight(bseed), bseed);
+                }
+            }
+
+            // 6. AGN2 / A2GE Library Objects (default.xml -> autogen.bgl / buildings.bgl)
+            {
+                size_t stride = (agn.agn2Objs.size() > 40) ? (agn.agn2Objs.size() / 40) : 1;
+                for (size_t i = 0; i < agn.agn2Objs.size(); i += stride) {
+                    const auto& a2 = agn.agn2Objs[i];
+                    float wx = cx + a2.rec.x * tileW;
+                    float wz = cz + a2.rec.y * tileH;
+                    float dx = wx - centerX, dz = wz - centerZ;
+                    if (dx * dx + dz * dz > kMaxDistSq) continue;
+                    float wy = isExcluded(wx, wz, 1.5f);
+                    if (wy < 0.0f) continue;
+                    uint32_t s = tileSeed ^ (static_cast<uint32_t>(i) * 747796405u);
+                    uint8_t mdlGuid[16] = {};
+                    if (!g_agnDb.resolveAgn2Object(regUp, a2.guid, s, mdlGuid)) continue;
+                    const AgnCpuSubMesh& oMesh = get_or_load_agn_cpu_mesh(mdlGuid);
+                    if (!oMesh.valid) continue;
+                    float len = sqrtf(a2.rec.dirX * a2.rec.dirX + a2.rec.dirY * a2.rec.dirY);
+                    float fx = (len > 1e-4f) ? (a2.rec.dirX / len) : 1.0f;
+                    float fz = (len > 1e-4f) ? (a2.rec.dirY / len) : 0.0f;
+                    emitCpuMesh(bldgMap, totalBldgVerts, kMaxAgnBldgVerts, std::string(), oMesh,
+                                wx, wy - oMesh.minY, wz, fx, fz, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, false);
+                }
+            }
+        }
+    }
+
+    for (auto& kv : treeMap) {
+        if (!kv.second.empty()) outTreeBuckets.push_back({kv.first, std::move(kv.second)});
+    }
+    for (auto& kv : bldgMap) {
+        if (!kv.second.empty()) outBldgBuckets.push_back({kv.first, std::move(kv.second)});
+    }
+}
+
+static void rebuild_autogen_around_camera() {
+    g_agnLastApBgCount = g_apBgVerts.size();
+    build_autogen_into(g_camX, g_camZ, g_apBgVerts, g_agnTreeBucketsCpu, g_agnBldgBucketsCpu);
+    g_agnDirty = true;
+}
+
+static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
+                           const std::vector<VertexPosColor>& apBgSnap,
+                           bool useTerrainTex, ChunkBuildResult& res) {
+    const float cellSize = 300.0f;
+    const float halfSpan = 0.5f * (kGridN - 1) * cellSize;
+    const float totalSpan = static_cast<float>(kGridN - 1) * cellSize;
+    float baseX = static_cast<float>(cellX) * cellSize - halfSpan;
+    float baseZ = static_cast<float>(cellZ) * cellSize - halfSpan;
+
+    res.cellX = cellX;
+    res.cellZ = cellZ;
+    res.baseX = baseX;
+    res.baseZ = baseZ;
+    res.totalSpan = totalSpan;
+    res.centerX = centerX;
+    res.centerZ = centerZ;
+    res.apBgCount = apBgSnap.size();
+    res.gridPts.resize(static_cast<size_t>(kGridN * kGridN));
+    res.cornerPrefixes.assign(static_cast<size_t>(kGridN * kGridN), std::string());
+    res.cornerSeeds.assign(static_cast<size_t>(kGridN * kGridN), 0u);
+
+    unsigned int hw = std::thread::hardware_concurrency();
+    int nWorkers = (hw >= 4) ? 4 : (hw >= 2 ? 2 : 1);
+    const double metersPerDegLon = 111319.49 * cos(g_originLat * 0.017453292519943295);
+    int32_t origQx = 0, origQy = 0;
+    fsx_qmid15_from_latlon(g_originLat, g_originLon, origQx, origQy);
+    double origLat0 = 0, origLat1 = 0, origLon0 = 0, origLon1 = 0;
+    fsx_qmid15_bounds(origQx, origQy, origLat0, origLat1, origLon0, origLon1);
+
+    auto fillGridRows = [&](int r0, int r1) {
+        for (int gz = r0; gz < r1; ++gz) {
+            float wz = baseZ + gz * cellSize;
+            double lat = g_originLat + static_cast<double>(wz) / 111130.55;
+            for (int gx = 0; gx < kGridN; ++gx) {
+                float wx = baseX + gx * cellSize;
+                float wy = terrain_height(wx, wz);
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                terrain_color(wy, r, g, b);
+                if (useTerrainTex && wy > 0.5f) { r = 1.0f; g = 1.0f; b = 1.0f; }
+                double lon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
+                float u = static_cast<float>((lon - origLon0) / kQ15DLon);
+                float v = static_cast<float>((origLat1 - lat) / kQ15DLat);
+                size_t idx = static_cast<size_t>(gz * kGridN + gx);
+                res.gridPts[idx] = {wx, wy, wz, r, g, b, 1.0f, u, v, 0,0,0,0};
+                if (wy > 0.5f && g_pTerrLcTex) {
+                    char prefix[32] = {};
+                    if (g_pTerrLcTex(lat, lon, 6, prefix, sizeof(prefix)) == 0) {
+                        res.cornerPrefixes[idx] = prefix;
+                        int32_t qx = 0, qy = 0;
+                        fsx_qmid15_from_latlon(lat, lon, qx, qy);
+                        res.cornerSeeds[idx] = fsx_qmid15_seed(qx, qy);
+                    }
+                }
+            }
+        }
+    };
+
+    if (nWorkers > 1) {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nWorkers));
+        for (int w = 0; w < nWorkers; ++w) {
+            int r0 = (w * kGridN) / nWorkers;
+            int r1 = ((w + 1) * kGridN) / nWorkers;
+            workers.emplace_back(fillGridRows, r0, r1);
+        }
+        for (auto& t : workers) t.join();
+    } else {
+        fillGridRows(0, kGridN);
+    }
+
+    res.hasWaterMask = false;
+    if (g_pTerrIsWater) {
+        const int wmN = 512;
+        res.waterMaskBuf.resize(static_cast<size_t>(wmN * wmN));
+        const float texStep = totalSpan / static_cast<float>(wmN);
+        auto fillWmRows = [&](int y0, int y1) {
+            for (int py = y0; py < y1; ++py) {
+                float wz = baseZ + (static_cast<float>(py) + 0.5f) * texStep;
+                double lat = g_originLat + static_cast<double>(wz) / 111130.55;
+                for (int px = 0; px < wmN; ++px) {
+                    float wx = baseX + (static_cast<float>(px) + 0.5f) * texStep;
+                    double lon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
+                    res.waterMaskBuf[static_cast<size_t>(py * wmN + px)] = g_pTerrIsWater(lat, lon) ? 255 : 0;
+                }
+            }
+        };
+        if (nWorkers > 1) {
+            std::vector<std::thread> wmWorkers;
+            wmWorkers.reserve(static_cast<size_t>(nWorkers));
+            for (int w = 0; w < nWorkers; ++w) {
+                int r0 = (w * wmN) / nWorkers;
+                int r1 = ((w + 1) * wmN) / nWorkers;
+                wmWorkers.emplace_back(fillWmRows, r0, r1);
+            }
+            for (auto& t : wmWorkers) t.join();
+        } else {
+            fillWmRows(0, wmN);
+        }
+        // Smooth binary CVX water mask (2-pass separable 5-tap blur) to remove 75m texel stairsteps
+        std::vector<uint8_t> wmTmp(static_cast<size_t>(wmN * wmN));
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int py = 0; py < wmN; ++py) {
+                const uint8_t* srcRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
+                uint8_t* dstRow = &wmTmp[static_cast<size_t>(py * wmN)];
+                for (int px = 0; px < wmN; ++px) {
+                    int sum = 0;
+                    for (int k = -2; k <= 2; ++k) {
+                        int sx = px + k;
+                        if (sx < 0) sx = 0; else if (sx >= wmN) sx = wmN - 1;
+                        sum += srcRow[sx];
+                    }
+                    dstRow[px] = static_cast<uint8_t>(sum / 5);
+                }
+            }
+            for (int py = 0; py < wmN; ++py) {
+                uint8_t* dstRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
+                for (int px = 0; px < wmN; ++px) {
+                    int sum = 0;
+                    for (int k = -2; k <= 2; ++k) {
+                        int sy = py + k;
+                        if (sy < 0) sy = 0; else if (sy >= wmN) sy = wmN - 1;
+                        sum += wmTmp[static_cast<size_t>(sy * wmN + px)];
+                    }
+                    dstRow[px] = static_cast<uint8_t>(sum / 5);
+                }
+            }
+        }
+        res.hasWaterMask = true;
+    }
+
+    build_autogen_into(centerX, centerZ, apBgSnap, res.agnTreeBuckets, res.agnBldgBuckets);
+}
+
+static void apply_chunk_result(ChunkBuildResult& res) {
+    static std::vector<ID3D11ShaderResourceView*> s_cornerSrvs(kGridN * kGridN);
+    for (size_t i = 0; i < static_cast<size_t>(kGridN * kGridN); ++i) {
+        s_cornerSrvs[i] = res.cornerPrefixes[i].empty()
+            ? g_terrainSrv
+            : get_or_load_lc_srv(res.cornerPrefixes[i].c_str(), res.cornerSeeds[i]);
+    }
+
+    struct QuadKey {
+        ID3D11ShaderResourceView* s[4];
+        bool operator==(const QuadKey& o) const {
+            return s[0] == o.s[0] && s[1] == o.s[1] && s[2] == o.s[2] && s[3] == o.s[3];
+        }
+    };
+    struct QuadKeyHash {
+        size_t operator()(const QuadKey& k) const {
+            size_t h = reinterpret_cast<size_t>(k.s[0]);
+            h ^= reinterpret_cast<size_t>(k.s[1]) * 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= reinterpret_cast<size_t>(k.s[2]) * 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= reinterpret_cast<size_t>(k.s[3]) * 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    static std::vector<VertexPosColor> s_quadVerts((kGridN - 1) * (kGridN - 1) * 4);
+    std::unordered_map<QuadKey, std::vector<uint32_t>, QuadKeyHash> buckets;
+
+    for (int gz = 0; gz < kGridN - 1; ++gz) {
+        for (int gx = 0; gx < kGridN - 1; ++gx) {
+            uint32_t c00 = static_cast<uint32_t>(gz * kGridN + gx);
+            uint32_t c10 = c00 + 1;
+            uint32_t c01 = c00 + kGridN;
+            uint32_t c11 = c01 + 1;
+
+            uint32_t baseV = static_cast<uint32_t>((gz * (kGridN - 1) + gx) * 4);
+            VertexPosColor v0 = res.gridPts[c00]; v0.w0 = 1.0f;
+            VertexPosColor v1 = res.gridPts[c10]; v1.w1 = 1.0f;
+            VertexPosColor v2 = res.gridPts[c01]; v2.w2 = 1.0f;
+            VertexPosColor v3 = res.gridPts[c11]; v3.w3 = 1.0f;
+            s_quadVerts[baseV + 0] = v0;
+            s_quadVerts[baseV + 1] = v1;
+            s_quadVerts[baseV + 2] = v2;
+            s_quadVerts[baseV + 3] = v3;
+
+            QuadKey key = {{s_cornerSrvs[c00], s_cornerSrvs[c10], s_cornerSrvs[c01], s_cornerSrvs[c11]}};
+            auto& idx = buckets[key];
+            idx.push_back(baseV + 0); idx.push_back(baseV + 2); idx.push_back(baseV + 1);
+            idx.push_back(baseV + 1); idx.push_back(baseV + 2); idx.push_back(baseV + 3);
+        }
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(g_ctx->Map(g_terrainVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        memcpy(mapped.pData, s_quadVerts.data(), s_quadVerts.size() * sizeof(VertexPosColor));
+        g_ctx->Unmap(g_terrainVb, 0);
+        g_lastCellX = res.cellX;
+        g_lastCellZ = res.cellZ;
+        g_chunkCenterX = res.centerX;
+        g_chunkCenterZ = res.centerZ;
+    }
+
+    g_terrainBaseX = res.baseX;
+    g_terrainBaseZ = res.baseZ;
+    g_terrainInvSpan = 1.0f / res.totalSpan;
+    g_hasWaterMask = false;
+    if (res.hasWaterMask && g_waterMaskTex && res.waterMaskBuf.size() == 512u * 512u) {
+        D3D11_MAPPED_SUBRESOURCE wmMap = {};
+        if (SUCCEEDED(g_ctx->Map(g_waterMaskTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &wmMap))) {
+            auto* dst = static_cast<uint8_t*>(wmMap.pData);
+            for (int py = 0; py < 512; ++py) {
+                memcpy(dst + py * wmMap.RowPitch, &res.waterMaskBuf[static_cast<size_t>(py * 512)], 512);
+            }
+            g_ctx->Unmap(g_waterMaskTex, 0);
+            g_hasWaterMask = true;
+        }
+    }
+
+    static std::vector<uint32_t> s_sortedIndices;
+    s_sortedIndices.clear();
+    s_sortedIndices.reserve(g_terrainIdxCount);
+    g_terrainBatches.clear();
+    for (const auto& kv : buckets) {
+        if (kv.second.empty()) continue;
+        TerrainBatch b = {};
+        b.startIndex = static_cast<UINT>(s_sortedIndices.size());
+        b.indexCount = static_cast<UINT>(kv.second.size());
+        for (int k = 0; k < 4; ++k) b.srv[k] = kv.first.s[k];
+        b.blended = !(b.srv[0] == b.srv[1] && b.srv[0] == b.srv[2] && b.srv[0] == b.srv[3]);
+        g_terrainBatches.push_back(b);
+        s_sortedIndices.insert(s_sortedIndices.end(), kv.second.begin(), kv.second.end());
+    }
+    D3D11_MAPPED_SUBRESOURCE ibMapped = {};
+    if (!s_sortedIndices.empty() && SUCCEEDED(g_ctx->Map(g_terrainIb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ibMapped))) {
+        memcpy(ibMapped.pData, s_sortedIndices.data(), s_sortedIndices.size() * sizeof(uint32_t));
+        g_ctx->Unmap(g_terrainIb, 0);
+    }
+
+    g_agnTreeBucketsCpu.swap(res.agnTreeBuckets);
+    g_agnBldgBucketsCpu.swap(res.agnBldgBuckets);
+    g_agnLastApBgCount = res.apBgCount;
+    g_agnDirty = true;
+}
+
+static void update_terrain_grid_around_camera() {
+    if (g_chunkReady.load()) {
+        if (g_chunkWorker.joinable()) g_chunkWorker.join();
+        g_chunkReady = false;
+        g_chunkBuilding = false;
+        apply_chunk_result(g_pendingChunk);
+    }
+
+    const float cellSize = 300.0f;
+    int cellX = static_cast<int>(floorf(g_camX / cellSize));
+    int cellZ = static_cast<int>(floorf(g_camZ / cellSize));
+
+    if (g_lastCellX == 0x7fffffff) {
+        if (g_chunkWorker.joinable()) g_chunkWorker.join();
+        g_chunkBuilding = false;
+        g_chunkReady = false;
+        ChunkBuildResult initRes;
+        build_chunk_into(cellX, cellZ, g_camX, g_camZ, g_apBgVerts, g_terrainSrv != nullptr, initRes);
+        apply_chunk_result(initRes);
+        return;
+    }
+
+    if (!g_chunkBuilding.load() &&
+        (fabsf(g_camX - g_chunkCenterX) > 3000.0f || fabsf(g_camZ - g_chunkCenterZ) > 3000.0f)) {
+        if (g_chunkWorker.joinable()) g_chunkWorker.join();
+        g_chunkBuilding = true;
+        g_chunkReady = false;
+        float cx = g_camX, cz = g_camZ;
+        bool useTex = (g_terrainSrv != nullptr);
+        std::vector<VertexPosColor> apSnap = g_apBgVerts;
+        g_chunkWorker = std::thread([cellX, cellZ, cx, cz, apSnap = std::move(apSnap), useTex]() mutable {
+            build_chunk_into(cellX, cellZ, cx, cz, apSnap, useTex, g_pendingChunk);
+            g_chunkReady = true;
+            g_chunkBuilding = false;
+        });
+    }
+}
+
+void __cdecl G3D_SetOrigin(double latDeg, double lonDeg) {
+    if (g_chunkWorker.joinable()) g_chunkWorker.join();
+    g_chunkBuilding = false;
+    g_chunkReady = false;
+    g_originLat = latDeg;
+    g_originLon = lonDeg;
+    g_lastCellX = 0x7fffffff;
+    g_lastCellZ = 0x7fffffff;
+    g_chunkCenterX = 1e9f;
+    g_chunkCenterZ = 1e9f;
+}
+
+static void pushLightBeacon(std::vector<VertexPosColor>& dst, float x, float y, float z, float s, float r, float g, float b) {
+    if (dst.size() + 12 > kMaxRunwayVerts) return;
+    VertexPosColor a0 = {x - s, y - s, z, r, g, b, 1.0f};
+    VertexPosColor a1 = {x + s, y - s, z, r, g, b, 1.0f};
+    VertexPosColor a2 = {x + s, y + s, z, r, g, b, 1.0f};
+    VertexPosColor a3 = {x - s, y + s, z, r, g, b, 1.0f};
+    dst.push_back(a0); dst.push_back(a1); dst.push_back(a2);
+    dst.push_back(a0); dst.push_back(a2); dst.push_back(a3);
+    VertexPosColor b0 = {x, y - s, z - s, r, g, b, 1.0f};
+    VertexPosColor b1 = {x, y - s, z + s, r, g, b, 1.0f};
+    VertexPosColor b2 = {x, y + s, z + s, r, g, b, 1.0f};
+    VertexPosColor b3 = {x, y + s, z - s, r, g, b, 1.0f};
+    dst.push_back(b0); dst.push_back(b1); dst.push_back(b2);
+    dst.push_back(b0); dst.push_back(b2); dst.push_back(b3);
+}
+
+void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMeters, float widthMeters) {
+    if (g_runwayVerts.size() + 12 > kMaxRunwayVerts) return;
+    float dx = x1 - x0, dz = z1 - z0;
+    float len = sqrtf(dx * dx + dz * dz);
+    if (len < 0.5f) return;
+    float nx = -dz / len, nz = dx / len;
+    float hw = widthMeters * 0.5f;
+    float y = altMeters + 0.32f;
+
+    auto pushSeg = [&](std::vector<VertexPosColor>& dst, float halfW, float yOff, float r, float g, float b, float u0, float u1, float vScale) {
+        float v1 = (vScale > 0.0f) ? (len / vScale) : 0.0f;
+        VertexPosColor p0 = {x0 - nx * halfW, y + yOff, z0 - nz * halfW, r, g, b, 1.0f, u0, 0.0f};
+        VertexPosColor p1 = {x0 + nx * halfW, y + yOff, z0 + nz * halfW, r, g, b, 1.0f, u1, 0.0f};
+        VertexPosColor p2 = {x1 + nx * halfW, y + yOff, z1 + nz * halfW, r, g, b, 1.0f, u1, v1};
+        VertexPosColor p3 = {x1 - nx * halfW, y + yOff, z1 - nz * halfW, r, g, b, 1.0f, u0, v1};
+        dst.push_back(p0); dst.push_back(p2); dst.push_back(p1);
+        dst.push_back(p0); dst.push_back(p3); dst.push_back(p2);
+    };
+    pushSeg(g_taxiSurfVerts, hw, 0.0f, 0.85f, 0.85f, 0.85f, 0.0f, 1.0f, 16.0f);
+    // Real FSX taxiway_marks.dds yellow centerline with black border (U = 0.025..0.075)
+    pushSeg(g_taxiMarkVerts, 0.65f, 0.05f, 1.0f, 1.0f, 1.0f, 0.025f, 0.075f, 12.0f);
+    // Blue taxiway edge lights every ~50m
+    int nLights = static_cast<int>(len / 50.0f);
+    if (nLights > 24) nLights = 24;
+    for (int li = 1; li <= nLights; ++li) {
+        float t = static_cast<float>(li) / static_cast<float>(nLights + 1);
+        float lx = x0 + dx * t, lz = z0 + dz * t;
+        pushLightBeacon(g_lightVerts, lx - nx * (hw + 0.5f), y + 0.45f, lz - nz * (hw + 0.5f), 0.38f, 0.15f, 0.45f, 1.0f);
+        pushLightBeacon(g_lightVerts, lx + nx * (hw + 0.5f), y + 0.45f, lz + nz * (hw + 0.5f), 0.38f, 0.15f, 0.45f, 1.0f);
+    }
+    g_runwayDirty = true;
+}
+
+void __cdecl G3D_AddApronPolygon(const float* xzPairs, int count, float altMeters) {
+    if (!xzPairs || count < 3) return;
+    if (g_apronSurfVerts.size() + static_cast<size_t>(count - 2) * 3 > kMaxRunwayVerts) return;
+    float y = altMeters + 0.28f;
+    const float uvS = 1.0f / 24.0f;
+    VertexPosColor v0 = {xzPairs[0], y, xzPairs[1], 0.85f, 0.85f, 0.85f, 1.0f, xzPairs[0] * uvS, xzPairs[1] * uvS};
+    for (int i = 1; i + 1 < count; ++i) {
+        float x1 = xzPairs[i * 2], z1 = xzPairs[i * 2 + 1];
+        float x2 = xzPairs[(i + 1) * 2], z2 = xzPairs[(i + 1) * 2 + 1];
+        VertexPosColor v1 = {x1, y, z1, 0.85f, 0.85f, 0.85f, 1.0f, x1 * uvS, z1 * uvS};
+        VertexPosColor v2 = {x2, y, z2, 0.85f, 0.85f, 0.85f, 1.0f, x2 * uvS, z2 * uvS};
+        g_apronSurfVerts.push_back(v0);
+        g_apronSurfVerts.push_back(v1);
+        g_apronSurfVerts.push_back(v2);
+    }
+    g_runwayDirty = true;
+}
+
+void __cdecl G3D_ClearRunways(void) {
+    g_runwayVerts.clear();
+    g_rwySurfVerts.clear();
+    g_taxiSurfVerts.clear();
+    g_apronSurfVerts.clear();
+    g_roadSurfVerts.clear();
+    g_rwyMarkVerts.clear();
+    g_taxiMarkVerts.clear();
+    g_parkVerts.clear();
+    g_bldgSurfVerts.clear();
+    g_bldgRoofVerts.clear();
+    g_lightVerts.clear();
+    g_markingVerts.clear();
+    g_gbBuckets.clear();
+    g_gbDrawList.clear();
+    g_gbDirty = true;
+    g_staticMdlPlacements.clear();
+    g_runwayDirty = true;
+    g_apBgVerts.clear();
+    g_apBgBatches.clear();
+    g_apBgDirty = true;
+    g_vecStrips.clear();
+    g_vecDrawList.clear();
+    g_vecDirty = true;
+}
+
+void __cdecl G3D_AddAirportBackground(const float* xzPairs, int count, float altMeters, double latDeg, double lonDeg) {
+    (void)altMeters;
+    if (!xzPairs || count < 3) return;
+    if (g_apBgVerts.size() + static_cast<size_t>(count) * 3 > kMaxApBgVerts) return;
+    ID3D11ShaderResourceView* srv = g_terrainSrv;
+    if (g_pTerrApTex) {
+        char prefix[32] = {};
+        if (g_pTerrApTex(latDeg, lonDeg, 6, prefix, sizeof(prefix)) == 0) {
+            srv = get_or_load_lc_srv(prefix, 1u);
+        }
+    }
+
+    // Build clean polygon ring (drop duplicate closing vertex if present) and ear-clip triangulate
+    struct P2 { float x, z; };
+    std::vector<P2> poly;
+    poly.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        poly.push_back({xzPairs[i * 2], xzPairs[i * 2 + 1]});
+    }
+    while (poly.size() > 3) {
+        float dx = poly.back().x - poly.front().x, dz = poly.back().z - poly.front().z;
+        if (dx * dx + dz * dz < 1.0f) poly.pop_back();
+        else break;
+    }
+    if (poly.size() < 3) return;
+
+    double signedArea = 0.0;
+    for (size_t i = 0; i < poly.size(); ++i) {
+        const P2& a = poly[i];
+        const P2& b = poly[(i + 1) % poly.size()];
+        signedArea += static_cast<double>(a.x) * b.z - static_cast<double>(b.x) * a.z;
+    }
+    if (signedArea < 0.0) std::reverse(poly.begin(), poly.end());
+
+    const double metersPerDegLon = 111319.49 * cos(g_originLat * 0.017453292519943295);
+    int32_t origQx = 0, origQy = 0;
+    fsx_qmid15_from_latlon(g_originLat, g_originLon, origQx, origQy);
+    double oLat0 = 0, oLat1 = 0, oLon0 = 0, oLon1 = 0;
+    fsx_qmid15_bounds(origQx, origQy, oLat0, oLat1, oLon0, oLon1);
+    auto makeV = [&](const P2& p) -> VertexPosColor {
+        double lat = g_originLat + static_cast<double>(p.z) / 111130.55;
+        double lon = g_originLon + static_cast<double>(p.x) / metersPerDegLon;
+        float u = static_cast<float>((lon - oLon0) / kQ15DLon);
+        float v = static_cast<float>((oLat1 - lat) / kQ15DLat);
+        float y = terrain_height(p.x, p.z) + 0.16f;
+        return {p.x, y, p.z, 1.0f, 1.0f, 1.0f, 1.0f, u, v, 0,0,0,0};
+    };
+
+    std::vector<size_t> rem(poly.size());
+    for (size_t i = 0; i < poly.size(); ++i) rem[i] = i;
+
+    auto crossXZ = [](const P2& a, const P2& b, const P2& c) -> float {
+        return (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+    };
+    auto ptInTri = [](const P2& p, const P2& a, const P2& b, const P2& c) -> bool {
+        float c1 = (b.x - a.x) * (p.z - a.z) - (b.z - a.z) * (p.x - a.x);
+        float c2 = (c.x - b.x) * (p.z - b.z) - (c.z - b.z) * (p.x - b.x);
+        float c3 = (a.x - c.x) * (p.z - c.z) - (a.z - c.z) * (p.x - c.x);
+        return (c1 >= 0.0f && c2 >= 0.0f && c3 >= 0.0f);
+    };
+
+    UINT startV = static_cast<UINT>(g_apBgVerts.size());
+    size_t guard = 0;
+    while (rem.size() > 3 && guard++ < poly.size() * poly.size()) {
+        bool clipped = false;
+        for (size_t ri = 0; ri < rem.size(); ++ri) {
+            size_t iPrev = rem[(ri + rem.size() - 1) % rem.size()];
+            size_t iCurr = rem[ri];
+            size_t iNext = rem[(ri + 1) % rem.size()];
+            const P2& a = poly[iPrev];
+            const P2& b = poly[iCurr];
+            const P2& c = poly[iNext];
+            if (crossXZ(a, b, c) <= 1e-4f) continue;
+            bool insideOther = false;
+            for (size_t rj = 0; rj < rem.size(); ++rj) {
+                size_t k = rem[rj];
+                if (k == iPrev || k == iCurr || k == iNext) continue;
+                if (ptInTri(poly[k], a, b, c)) { insideOther = true; break; }
+            }
+            if (insideOther) continue;
+            g_apBgVerts.push_back(makeV(a));
+            g_apBgVerts.push_back(makeV(b));
+            g_apBgVerts.push_back(makeV(c));
+            rem.erase(rem.begin() + static_cast<ptrdiff_t>(ri));
+            clipped = true;
+            break;
+        }
+        if (!clipped) break;
+    }
+    if (rem.size() == 3) {
+        g_apBgVerts.push_back(makeV(poly[rem[0]]));
+        g_apBgVerts.push_back(makeV(poly[rem[1]]));
+        g_apBgVerts.push_back(makeV(poly[rem[2]]));
+    }
+    if (g_apBgVerts.size() > startV) {
+        ApBgBatch b = {startV, static_cast<UINT>(g_apBgVerts.size()) - startV, srv};
+        g_apBgBatches.push_back(b);
+        g_apBgDirty = true;
+    }
+}
+
+void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMeters, const char* texName, float yBias) {
+    if (!xzPairs || ptCount < 2 || widthMeters <= 0.1f) return;
+    std::string tkey = (texName && *texName) ? ("Scenery\\World\\Texture\\" + std::string(texName)) : "Scenery\\World\\Texture\\hiway_2_lane_asphalt_su.bmp";
+    auto& dst = g_vecStrips[tkey];
+    float halfW = widthMeters * 0.5f;
+    float bias = (yBias > 0.01f) ? yBias : 0.28f;
+    float accDist = 0.0f;
+
+    for (int i = 0; i + 1 < ptCount; ++i) {
+        float x0 = xzPairs[i * 2], z0 = xzPairs[i * 2 + 1];
+        float x1 = xzPairs[(i + 1) * 2], z1 = xzPairs[(i + 1) * 2 + 1];
+        float dx = x1 - x0, dz = z1 - z0;
+        float len = sqrtf(dx * dx + dz * dz);
+        if (len < 0.5f) continue;
+
+        float nx = (-dz / len) * halfW;
+        float nz = ( dx / len) * halfW;
+        int steps = static_cast<int>(ceilf(len / 45.0f));
+        if (steps < 1) steps = 1; else if (steps > 32) steps = 32;
+        float segStep = len / static_cast<float>(steps);
+
+        for (int s = 0; s < steps; ++s) {
+            if (dst.size() + 6 > kMaxVecVerts) break;
+            float t0 = static_cast<float>(s) / static_cast<float>(steps);
+            float t1 = static_cast<float>(s + 1) / static_cast<float>(steps);
+            float ax = x0 + dx * t0, az = z0 + dz * t0;
+            float bx = x0 + dx * t1, bz = z0 + dz * t1;
+            float ya = terrain_height(ax, az) + bias;
+            float yb = terrain_height(bx, bz) + bias;
+            float v0 = (accDist + static_cast<float>(s) * segStep) / widthMeters;
+            float v1 = (accDist + static_cast<float>(s + 1) * segStep) / widthMeters;
+            VertexPosColor p0 = {ax - nx, ya, az - nz, 0.96f, 0.96f, 0.96f, 1.0f, 0.0f, v0, 0,0,0,0};
+            VertexPosColor p1 = {ax + nx, ya, az + nz, 0.96f, 0.96f, 0.96f, 1.0f, 1.0f, v0, 0,0,0,0};
+            VertexPosColor p2 = {bx + nx, yb, bz + nz, 0.96f, 0.96f, 0.96f, 1.0f, 1.0f, v1, 0,0,0,0};
+            VertexPosColor p3 = {bx - nx, yb, bz - nz, 0.96f, 0.96f, 0.96f, 1.0f, 0.0f, v1, 0,0,0,0};
+            dst.push_back(p0); dst.push_back(p2); dst.push_back(p1);
+            dst.push_back(p0); dst.push_back(p3); dst.push_back(p2);
+        }
+        accDist += len;
+    }
+    g_vecDirty = true;
+}
+
+void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
+                           float lengthMeters, float widthMeters, float headingDeg) {
+    if (g_rwySurfVerts.size() + 12 > kMaxRunwayVerts) return;
+    const float rad = headingDeg * (3.14159265f / 180.0f);
+    // North = +Z, East = +X
+    const float fx = sinf(rad), fz = cosf(rad);
+    const float rx = cosf(rad), rz = -sinf(rad);
+    const float hl = lengthMeters * 0.5f;
+    const float hw = widthMeters * 0.5f;
+    const float y = altMeters + 0.40f;
+
+    auto pushRect = [&](std::vector<VertexPosColor>& dst, float offX, float offL, float halfW, float halfL, float yOff, float u0, float u1, float vMax) {
+        float cx = centerX + rx * offX + fx * offL;
+        float cz = centerZ + rz * offX + fz * offL;
+        VertexPosColor p0 = {cx - rx * halfW - fx * halfL, y + yOff, cz - rz * halfW - fz * halfL, 0.92f, 0.92f, 0.92f, 1.0f, u0, 0.0f};
+        VertexPosColor p1 = {cx + rx * halfW - fx * halfL, y + yOff, cz + rz * halfW - fz * halfL, 0.92f, 0.92f, 0.92f, 1.0f, u1, 0.0f};
+        VertexPosColor p2 = {cx + rx * halfW + fx * halfL, y + yOff, cz + rz * halfW + fz * halfL, 0.92f, 0.92f, 0.92f, 1.0f, u1, vMax};
+        VertexPosColor p3 = {cx - rx * halfW + fx * halfL, y + yOff, cz - rz * halfW + fz * halfL, 0.92f, 0.92f, 0.92f, 1.0f, u0, vMax};
+        dst.push_back(p0); dst.push_back(p2); dst.push_back(p1);
+        dst.push_back(p0); dst.push_back(p3); dst.push_back(p2);
+    };
+
+    // Base runway asphalt (taxi_asphalt.dds)
+    pushRect(g_rwySurfVerts, 0.0f, 0.0f, hw, hl, 0.0f, 0.0f, widthMeters / 20.0f, lengthMeters / 20.0f);
+
+    // Authentic FSX white runway markings (left half of runway_marks.dds: U = 0.05..0.42)
+    // 1. Left & right edge stripes
+    pushRect(g_rwyMarkVerts, -(hw - 1.2f), 0.0f, 0.45f, hl - 4.0f, 0.08f, 0.05f, 0.42f, lengthMeters / 20.0f);
+    pushRect(g_rwyMarkVerts,  (hw - 1.2f), 0.0f, 0.45f, hl - 4.0f, 0.08f, 0.05f, 0.42f, lengthMeters / 20.0f);
+
+    // 2. Threshold piano-key bars + Aiming points + Touchdown bars at both ends
+    for (int endSign = -1; endSign <= 1; endSign += 2) {
+        float endL = endSign * (hl - 22.0f);
+        int nBars = (widthMeters >= 35.0f) ? 8 : 6;
+        float span = widthMeters * 0.78f;
+        for (int b = 0; b < nBars; ++b) {
+            float t = (static_cast<float>(b) + 0.5f) / static_cast<float>(nBars) - 0.5f;
+            float bx = t * span;
+            if (fabsf(bx) < 2.0f) continue;
+            pushRect(g_rwyMarkVerts, bx, endL, 0.85f, 14.0f, 0.08f, 0.05f, 0.42f, 2.0f);
+        }
+        // Aiming point blocks (300m from threshold)
+        if (lengthMeters > 800.0f) {
+            float aimL = endSign * (hl - 300.0f);
+            float aimX = hw * 0.42f;
+            pushRect(g_rwyMarkVerts, -aimX, aimL, 2.6f, 22.0f, 0.08f, 0.05f, 0.42f, 2.0f);
+            pushRect(g_rwyMarkVerts,  aimX, aimL, 2.6f, 22.0f, 0.08f, 0.05f, 0.42f, 2.0f);
+        }
+        // Touchdown zone bars (150m & 450m from threshold)
+        if (lengthMeters > 1100.0f) {
+            for (float tdOff : {150.0f, 450.0f}) {
+                float tdL = endSign * (hl - tdOff);
+                float tdX = hw * 0.36f;
+                pushRect(g_rwyMarkVerts, -tdX - 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
+                pushRect(g_rwyMarkVerts, -tdX + 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
+                pushRect(g_rwyMarkVerts,  tdX - 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
+                pushRect(g_rwyMarkVerts,  tdX + 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
+            }
+        }
+    }
+
+    // 3. Dashed runway centerline (36m dash, 24m gap)
+    for (float l = -(hl - 72.0f); l < (hl - 72.0f); l += 60.0f) {
+        pushRect(g_rwyMarkVerts, 0.0f, l, 0.55f, 18.0f, 0.08f, 0.05f, 0.42f, 2.0f);
+    }
+
+    // 4. ICAO / FSX Runway Designator Numbers at both ends (e.g. "16" / "34")
+    int rwyBase = static_cast<int>(lroundf(headingDeg / 10.0f)) % 36;
+    if (rwyBase <= 0) rwyBase += 36;
+    static const uint8_t kSegMask[10] = {
+        0x3F, // 0: A,B,C,D,E,F
+        0x06, // 1: B,C
+        0x5B, // 2: A,B,D,E,G
+        0x4F, // 3: A,B,C,D,G
+        0x66, // 4: B,C,F,G
+        0x6D, // 5: A,C,D,F,G
+        0x7D, // 6: A,C,D,E,F,G
+        0x07, // 7: A,B,C
+        0x7F, // 8: A..G
+        0x6F  // 9: A,B,C,D,F,G
+    };
+    auto drawDigit = [&](int digit, float offX, float offL, float dirSign) {
+        if (digit < 0 || digit > 9) return;
+        uint8_t m = kSegMask[digit];
+        const float dW = 3.2f;  // half-width of digit (6.4m wide)
+        const float dH = 7.5f;  // half-height of digit (15m tall)
+        const float t  = 0.85f; // stroke half-thickness (1.7m)
+        auto seg = [&](float lx, float ly, float hwS, float hlS) {
+            pushRect(g_rwyMarkVerts, offX + dirSign * lx, offL + dirSign * ly, hwS, hlS, 0.08f, 0.05f, 0.42f, 1.0f);
+        };
+        if (m & 0x01) seg(0.0f,  dH - t, dW, t);              // A (top)
+        if (m & 0x02) seg(dW - t,  dH * 0.5f, t, dH * 0.5f);  // B (top-right)
+        if (m & 0x04) seg(dW - t, -dH * 0.5f, t, dH * 0.5f);  // C (bot-right)
+        if (m & 0x08) seg(0.0f, -dH + t, dW, t);              // D (bottom)
+        if (m & 0x10) seg(-dW + t, -dH * 0.5f, t, dH * 0.5f); // E (bot-left)
+        if (m & 0x20) seg(-dW + t,  dH * 0.5f, t, dH * 0.5f); // F (top-left)
+        if (m & 0x40) seg(0.0f,  0.0f, dW, t);                // G (middle)
+    };
+    if (lengthMeters > 300.0f) {
+        for (int endSign = -1; endSign <= 1; endSign += 2) {
+            // endSign = -1 -> landing toward +fx,+fz (rwyBase); endSign = +1 -> landing toward -fx,-fz (reciprocal)
+            int num = (endSign == -1) ? rwyBase : (((rwyBase + 17) % 36) + 1);
+            float dirSign = (endSign == -1) ? 1.0f : -1.0f;
+            float numL = endSign * (hl - 54.0f);
+            drawDigit(num / 10, -dirSign * 4.5f, numL, dirSign);
+            drawDigit(num % 10,  dirSign * 4.5f, numL, dirSign);
+        }
+    }
+
+    // 5. Runway edge lights, threshold green/red lights, and 4-light PAPI bars
+    for (float l = -hl; l <= hl + 1.0f; l += 60.0f) {
+        bool cautionZone = (l > hl - 600.0f) || (l < -hl + 600.0f);
+        float lr = 1.0f, lg = cautionZone ? 0.72f : 0.96f, lb = cautionZone ? 0.18f : 0.85f;
+        pushLightBeacon(g_lightVerts, centerX - rx * (hw + 1.2f) + fx * l, y + 0.55f, centerZ - rz * (hw + 1.2f) + fz * l, 0.55f, lr, lg, lb);
+        pushLightBeacon(g_lightVerts, centerX + rx * (hw + 1.2f) + fx * l, y + 0.55f, centerZ + rz * (hw + 1.2f) + fz * l, 0.55f, lr, lg, lb);
+    }
+    for (float wx = -hw + 2.0f; wx <= hw - 2.0f; wx += 5.0f) {
+        pushLightBeacon(g_lightVerts, centerX + rx * wx - fx * (hl + 1.0f), y + 0.55f, centerZ + rz * wx - fz * (hl + 1.0f), 0.55f, 0.15f, 1.0f, 0.30f);
+        pushLightBeacon(g_lightVerts, centerX + rx * wx + fx * (hl + 1.0f), y + 0.55f, centerZ + rz * wx + fz * (hl + 1.0f), 0.55f, 1.0f, 0.15f, 0.15f);
+    }
+    if (lengthMeters > 800.0f) {
+        for (int p = 0; p < 4; ++p) {
+            float pxOff = -(hw + 8.0f + static_cast<float>(p) * 6.0f);
+            float pl = -(hl - 300.0f);
+            bool isWhite = (p >= 2);
+            pushLightBeacon(g_lightVerts, centerX + rx * pxOff + fx * pl, y + 0.85f, centerZ + rz * pxOff + fz * pl,
+                            0.85f, 1.0f, isWhite ? 0.96f : 0.12f, isWhite ? 0.88f : 0.12f);
+        }
+    }
+    g_runwayDirty = true;
+}
+
+void __cdecl G3D_AddParkingSpot(float cx, float cz, float altMeters, float radiusMeters, float headingDeg) {
+    if (g_parkVerts.size() + 6 > kMaxRunwayVerts) return;
+    const float rad = headingDeg * (3.14159265f / 180.0f);
+    const float fx = sinf(rad), fz = cosf(rad);
+    const float rx = cosf(rad), rz = -sinf(rad);
+    const float hr = (radiusMeters > 4.0f ? radiusMeters : 10.0f) * 0.95f;
+    const float y = altMeters + 0.36f;
+    VertexPosColor p0 = {cx - rx * hr - fx * hr, y, cz - rz * hr - fz * hr, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+    VertexPosColor p1 = {cx + rx * hr - fx * hr, y, cz + rz * hr - fz * hr, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f};
+    VertexPosColor p2 = {cx + rx * hr + fx * hr, y, cz + rz * hr + fz * hr, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    VertexPosColor p3 = {cx - rx * hr + fx * hr, y, cz - rz * hr + fz * hr, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    g_parkVerts.push_back(p0); g_parkVerts.push_back(p2); g_parkVerts.push_back(p1);
+    g_parkVerts.push_back(p0); g_parkVerts.push_back(p3); g_parkVerts.push_back(p2);
+    g_runwayDirty = true;
+}
+
+void __cdecl G3D_AddBuildingBox(float cx, float cz, float altMeters,
+                                float widthM, float depthM, float heightM,
+                                float headingDeg, uint16_t typeId) {
+    if (g_bldgSurfVerts.size() + 24 > kMaxRunwayVerts || g_bldgRoofVerts.size() + 6 > kMaxRunwayVerts) return;
+    const float rad = headingDeg * (3.14159265f / 180.0f);
+    const float fx = sinf(rad), fz = cosf(rad);
+    const float rx = cosf(rad), rz = -sinf(rad);
+    const float hw = widthM * 0.5f, hd = depthM * 0.5f;
+    const float y0 = altMeters;
+    const float y1 = altMeters + heightM;
+
+    // Color tint by object type (hangar/generic building/tower)
+    float br = 0.90f, bg = 0.88f, bb = 0.84f;
+    if (typeId == 0x000b) { br = 0.82f; bg = 0.86f; bb = 0.92f; } // LibraryObject
+    else if (typeId == 0x0010) { br = 0.95f; bg = 0.62f; bb = 0.45f; } // Windsock/beacon
+
+    auto pt = [&](float lx, float y, float lz, float shade, float u, float v) -> VertexPosColor {
+        return {cx + rx * lx + fx * lz, y, cz + rz * lx + fz * lz, br * shade, bg * shade, bb * shade, 1.0f, u, v};
+    };
+    auto quad = [&](std::vector<VertexPosColor>& dst, VertexPosColor a, VertexPosColor b, VertexPosColor c, VertexPosColor d) {
+        dst.push_back(a); dst.push_back(b); dst.push_back(c);
+        dst.push_back(a); dst.push_back(c); dst.push_back(d);
+    };
+    float uW = widthM / 8.0f, uD = depthM / 8.0f, vH = heightM / 6.0f;
+    quad(g_bldgSurfVerts, pt(-hw, y0, -hd, 0.82f, 0, 0), pt( hw, y0, -hd, 0.82f, uW, 0), pt( hw, y1, -hd, 0.92f, uW, vH), pt(-hw, y1, -hd, 0.92f, 0, vH));
+    quad(g_bldgSurfVerts, pt( hw, y0,  hd, 0.72f, 0, 0), pt(-hw, y0,  hd, 0.72f, uW, 0), pt(-hw, y1,  hd, 0.82f, uW, vH), pt( hw, y1,  hd, 0.82f, 0, vH));
+    quad(g_bldgSurfVerts, pt(-hw, y0,  hd, 0.90f, 0, 0), pt(-hw, y0, -hd, 0.90f, uD, 0), pt(-hw, y1, -hd, 1.00f, uD, vH), pt(-hw, y1,  hd, 1.00f, 0, vH));
+    quad(g_bldgSurfVerts, pt( hw, y0, -hd, 0.68f, 0, 0), pt( hw, y0,  hd, 0.68f, uD, 0), pt( hw, y1,  hd, 0.78f, uD, vH), pt( hw, y1, -hd, 0.78f, 0, vH));
+    quad(g_bldgRoofVerts, pt(-hw, y1, -hd, 1.00f, 0, 0), pt( hw, y1, -hd, 1.00f, uW, 0), pt( hw, y1,  hd, 1.00f, uW, uD), pt(-hw, y1,  hd, 1.00f, 0, uD));
+    g_runwayDirty = true;
+}
+
+void __cdecl G3D_AddGenericBuilding(const FSX_GenericBldgDesc* d) {
+    if (!d) return;
+    float sc = (d->scale > 0.05f && d->scale < 50.0f) ? d->scale : 1.0f;
+    float sx = (d->sizeX > 0 ? static_cast<float>(d->sizeX) : 20.0f) * sc;
+    float sz = (d->sizeZ > 0 ? static_cast<float>(d->sizeZ) : 20.0f) * sc;
+    float hBot = static_cast<float>(d->sizeBotY) * sc;
+    float hWin = static_cast<float>(d->sizeWinY) * sc;
+    float hTop = static_cast<float>(d->sizeTopY) * sc;
+    if (hBot + hWin + hTop < 1.0f) hWin = 5.0f * sc;
+
+    const float rad = d->headingDeg * (3.14159265f / 180.0f);
+    const float fx = sinf(rad), fz = cosf(rad);
+    const float rx = cosf(rad), rz = -sinf(rad);
+    const float hw = sx * 0.5f, hd = sz * 0.5f;
+
+    auto pt = [&](float lx, float y, float lz, float shade, float u, float v) -> VertexPosColor {
+        return {d->wx + rx * lx + fx * lz, y, d->wz + rz * lx + fz * lz, shade, shade, shade, 1.0f, u, v};
+    };
+    auto pushQuad = [&](ID3D11ShaderResourceView* srv, VertexPosColor a, VertexPosColor b, VertexPosColor c, VertexPosColor e) {
+        auto& dst = g_gbBuckets[srv];
+        dst.push_back(a); dst.push_back(b); dst.push_back(c);
+        dst.push_back(a); dst.push_back(c); dst.push_back(e);
+    };
+    auto pushWallBand = [&](float y0, float h, uint16_t texId, bool isWinOrEnc, uint16_t rawUx, uint16_t rawUy, uint16_t rawUz) {
+        if (h <= 0.05f) return;
+        float v0 = 0.0f, v1 = 1.0f;
+        ID3D11ShaderResourceView* srv = resolve_gb_tex(texId, false, isWinOrEnc, v0, v1);
+        if (isWinOrEnc && rawUy > 0) {
+            v0 = 0.0f;
+            v1 = static_cast<float>(rawUy) / 256.0f;
+        }
+        float uX = (rawUx > 0) ? (static_cast<float>(rawUx) / 256.0f) : (sx / 8.0f);
+        float uZ = (rawUz > 0) ? (static_cast<float>(rawUz) / 256.0f) : (sz / 8.0f);
+        float y1 = y0 + h;
+        // Note: in top-down DDS/BMP, v=v0 is upper row (roofline), v=v1 is lower row (ground)
+        pushQuad(srv, pt(-hw, y0, -hd, 0.85f, 0, v1), pt( hw, y0, -hd, 0.85f, uX, v1), pt( hw, y1, -hd, 0.96f, uX, v0), pt(-hw, y1, -hd, 0.96f, 0, v0));
+        pushQuad(srv, pt( hw, y0,  hd, 0.78f, 0, v1), pt(-hw, y0,  hd, 0.78f, uX, v1), pt(-hw, y1,  hd, 0.88f, uX, v0), pt( hw, y1,  hd, 0.88f, 0, v0));
+        pushQuad(srv, pt(-hw, y0,  hd, 0.92f, 0, v1), pt(-hw, y0, -hd, 0.92f, uZ, v1), pt(-hw, y1, -hd, 1.00f, uZ, v0), pt(-hw, y1,  hd, 1.00f, 0, v0));
+        pushQuad(srv, pt( hw, y0, -hd, 0.72f, 0, v1), pt( hw, y0,  hd, 0.72f, uZ, v1), pt( hw, y1,  hd, 0.82f, uZ, v0), pt( hw, y1, -hd, 0.82f, 0, v0));
+    };
+
+    float yCur = d->wy;
+    pushWallBand(yCur, hBot, d->botTex, false, d->texBotX, 0, d->texBotZ);
+    yCur += hBot;
+    pushWallBand(yCur, hWin, d->winTex, true, d->texWinX, d->texWinY, d->texWinZ);
+    yCur += hWin;
+    pushWallBand(yCur, hTop, d->topTex, false, d->texTopX, 0, d->texTopZ);
+    yCur += hTop;
+
+    float dummyV0 = 0.0f, dummyV1 = 1.0f;
+    ID3D11ShaderResourceView* roofSrv = resolve_gb_tex(d->roofTex, true, false, dummyV0, dummyV1);
+    float uRx = (d->texRoofX > 0) ? (static_cast<float>(d->texRoofX) / 256.0f) : (sx / 6.0f);
+    float uRz = (d->texRoofZ > 0) ? (static_cast<float>(d->texRoofZ) / 256.0f) : (sz / 6.0f);
+
+    if (d->gbShape == 6 && d->sizeRoofY > 0) {
+        float hR = static_cast<float>(d->sizeRoofY) * sc;
+        float yPeak = yCur + hR;
+        // Sloped roof planes along X ridge
+        pushQuad(roofSrv, pt(-hw, yCur, -hd, 0.88f, 0, 0), pt( hw, yCur, -hd, 0.88f, uRx, 0), pt( hw, yPeak, 0.0f, 0.96f, uRx, uRz * 0.5f), pt(-hw, yPeak, 0.0f, 0.96f, 0, uRz * 0.5f));
+        pushQuad(roofSrv, pt( hw, yCur,  hd, 0.92f, 0, 0), pt(-hw, yCur,  hd, 0.92f, uRx, 0), pt(-hw, yPeak, 0.0f, 1.00f, uRx, uRz * 0.5f), pt( hw, yPeak, 0.0f, 1.00f, 0, uRz * 0.5f));
+        // Triangular gable ends at -X and +X
+        uint16_t gId = d->gableTex ? d->gableTex : (d->topTex ? d->topTex : d->botTex);
+        bool gEnc = (d->gableTex >= 1000);
+        float gv0 = 0.0f, gv1 = 1.0f;
+        ID3D11ShaderResourceView* gSrv = resolve_gb_tex(gId, false, gEnc, gv0, gv1);
+        auto& gDst = g_gbBuckets[gSrv];
+        float uG = (d->texGable > 0) ? (static_cast<float>(d->texGable) / 256.0f) : (sz / 6.0f);
+        gDst.push_back(pt(-hw, yCur, -hd, 0.92f, 0, gv1));
+        gDst.push_back(pt(-hw, yCur,  hd, 0.92f, uG, gv1));
+        gDst.push_back(pt(-hw, yPeak, 0.0f, 0.98f, uG * 0.5f, gv0));
+        gDst.push_back(pt( hw, yCur,  hd, 0.78f, 0, gv1));
+        gDst.push_back(pt( hw, yCur, -hd, 0.78f, uG, gv1));
+        gDst.push_back(pt( hw, yPeak, 0.0f, 0.85f, uG * 0.5f, gv0));
+    } else if (d->gbShape == 7 && d->sizeRoofY > 0) {
+        float hR = static_cast<float>(d->sizeRoofY) * sc;
+        float yPeak = yCur + hR;
+        auto& rDst = g_gbBuckets[roofSrv];
+        VertexPosColor apex = pt(0.0f, yPeak, 0.0f, 1.00f, uRx * 0.5f, uRz * 0.5f);
+        rDst.push_back(pt(-hw, yCur, -hd, 0.88f, 0, 0));   rDst.push_back(pt( hw, yCur, -hd, 0.88f, uRx, 0));   rDst.push_back(apex);
+        rDst.push_back(pt( hw, yCur, -hd, 0.78f, uRx, 0)); rDst.push_back(pt( hw, yCur,  hd, 0.78f, uRx, uRz)); rDst.push_back(apex);
+        rDst.push_back(pt( hw, yCur,  hd, 0.85f, uRx, uRz)); rDst.push_back(pt(-hw, yCur,  hd, 0.85f, 0, uRz)); rDst.push_back(apex);
+        rDst.push_back(pt(-hw, yCur,  hd, 0.95f, 0, uRz)); rDst.push_back(pt(-hw, yCur, -hd, 0.95f, 0, 0));   rDst.push_back(apex);
+    } else {
+        pushQuad(roofSrv, pt(-hw, yCur, -hd, 1.00f, 0, 0), pt( hw, yCur, -hd, 1.00f, uRx, 0), pt( hw, yCur,  hd, 1.00f, uRx, uRz), pt(-hw, yCur,  hd, 1.00f, 0, uRz));
+    }
+    g_gbDirty = true;
+}
+
+void __cdecl G3D_AddWindsock(float wx, float wy, float wz, float poleHeight, float sockLength) {
+    float ph = (poleHeight > 1.0f && poleHeight < 40.0f) ? poleHeight : 5.5f;
+    float sl = (sockLength > 0.5f && sockLength < 20.0f) ? sockLength : 3.5f;
+    if (g_markingVerts.size() + 60 > kMaxRunwayVerts) return;
+    auto pushTri = [&](float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2, float r, float g, float b) {
+        g_markingVerts.push_back({x0, y0, z0, r, g, b, 1.0f});
+        g_markingVerts.push_back({x1, y1, z1, r, g, b, 1.0f});
+        g_markingVerts.push_back({x2, y2, z2, r, g, b, 1.0f});
+    };
+    // White/gray mast
+    float pr = 0.08f;
+    for (int i = 0; i < 4; ++i) {
+        float a0 = i * 1.5707963f, a1 = (i + 1) * 1.5707963f;
+        float c0 = cosf(a0) * pr, s0 = sinf(a0) * pr, c1 = cosf(a1) * pr, s1 = sinf(a1) * pr;
+        pushTri(wx + c0, wy, wz + s0, wx + c1, wy, wz + s1, wx + c1, wy + ph, wz + s1, 0.85f, 0.85f, 0.88f);
+        pushTri(wx + c0, wy, wz + s0, wx + c1, wy + ph, wz + s1, wx + c0, wy + ph, wz + s0, 0.85f, 0.85f, 0.88f);
+    }
+    // Striped orange & white conical windsock extending along +X
+    const int kSegs = 5;
+    float sy = wy + ph - 0.15f;
+    for (int seg = 0; seg < kSegs; ++seg) {
+        float t0 = static_cast<float>(seg) / kSegs, t1 = static_cast<float>(seg + 1) / kSegs;
+        float x0 = wx + 0.15f + t0 * sl, x1 = wx + 0.15f + t1 * sl;
+        float r0 = 0.40f * (1.0f - t0 * 0.65f), r1 = 0.40f * (1.0f - t1 * 0.65f);
+        float y0 = sy - t0 * 0.35f, y1 = sy - t1 * 0.35f;
+        bool orange = ((seg & 1) == 0);
+        float cr = orange ? 0.96f : 0.96f, cg = orange ? 0.36f : 0.94f, cb = orange ? 0.06f : 0.92f;
+        for (int k = 0; k < 6; ++k) {
+            float a0 = k * (6.2831853f / 6.0f), a1 = (k + 1) * (6.2831853f / 6.0f);
+            pushTri(x0, y0 + cosf(a0) * r0, wz + sinf(a0) * r0, x0, y0 + cosf(a1) * r0, wz + sinf(a1) * r0, x1, y1 + cosf(a1) * r1, wz + sinf(a1) * r1, cr, cg, cb);
+            pushTri(x0, y0 + cosf(a0) * r0, wz + sinf(a0) * r0, x1, y1 + cosf(a1) * r1, wz + sinf(a1) * r1, x1, y1 + cosf(a0) * r1, wz + sinf(a0) * r1, cr, cg, cb);
+        }
+    }
+    g_runwayDirty = true;
+}
+
+void __cdecl G3D_AddShorelineSegment(float x0, float z0, float x1, float z1, float altMeters, float widthMeters) {
+    (void)altMeters;
+    float dx = x1 - x0, dz = z1 - z0;
+    float len = sqrtf(dx * dx + dz * dz);
+    if (len < 1.0f) return;
+    if (terrain_height(x0, z0) <= 1.2f && terrain_height(x1, z1) <= 1.2f) return;
+    int steps = static_cast<int>(ceilf(len / 80.0f));
+    if (steps < 1) steps = 1;
+    if (steps > 32) steps = 32;
+    if (g_roadSurfVerts.size() + static_cast<size_t>(steps) * 6 > kMaxRunwayVerts) return;
+
+    float nx = -dz / len * (widthMeters * 0.5f);
+    float nz =  dx / len * (widthMeters * 0.5f);
+    float stepLen = len / static_cast<float>(steps);
+
+    for (int s = 0; s < steps; ++s) {
+        float t0 = static_cast<float>(s) / static_cast<float>(steps);
+        float t1 = static_cast<float>(s + 1) / static_cast<float>(steps);
+        float ax = x0 + dx * t0, az = z0 + dz * t0;
+        float bx = x0 + dx * t1, bz = z0 + dz * t1;
+        float ya = terrain_height(ax, az) + 1.25f;
+        float yb = terrain_height(bx, bz) + 1.25f;
+        float v0 = (static_cast<float>(s) * stepLen) / 16.0f;
+        float v1 = (static_cast<float>(s + 1) * stepLen) / 16.0f;
+
+        VertexPosColor p0 = {ax - nx, ya, az - nz, 0.90f, 0.90f, 0.90f, 1.0f, 0.0f, v0};
+        VertexPosColor p1 = {ax + nx, ya, az + nz, 0.90f, 0.90f, 0.90f, 1.0f, 1.0f, v0};
+        VertexPosColor p2 = {bx + nx, yb, bz + nz, 0.90f, 0.90f, 0.90f, 1.0f, 1.0f, v1};
+        VertexPosColor p3 = {bx - nx, yb, bz - nz, 0.90f, 0.90f, 0.90f, 1.0f, 0.0f, v1};
+        g_roadSurfVerts.push_back(p0); g_roadSurfVerts.push_back(p2); g_roadSurfVerts.push_back(p1);
+        g_roadSurfVerts.push_back(p0); g_roadSurfVerts.push_back(p3); g_roadSurfVerts.push_back(p2);
+    }
+    g_runwayDirty = true;
+}
+
+void __cdecl G3D_SetAircraftPose(float x, float y, float z, float pitchDeg, float bankDeg, float headingDeg) {
+    g_mdlX = x; g_mdlY = y; g_mdlZ = z;
+    g_mdlPitch = pitchDeg; g_mdlBank = bankDeg; g_mdlHeading = headingDeg;
+}
+
+void __cdecl G3D_SetChaseCamera(int enabled) {
+    g_chaseCam = (enabled != 0);
+    g_cockpitMode = g_chaseCam ? 0 : 2;
+}
+
+void __cdecl G3D_SetCockpitMode(int mode) {
+    g_cockpitMode = mode;
+    g_chaseCam = (mode == 0);
+}
+
+void __cdecl G3D_SetCockpitTelemetry(const FSX_VcTelemetry* tel) {
+    if (!tel) return;
+    g_vcTel = *tel;
+    g_hasVcTel = true;
+}
+
+static void ensure_vc_gauge_resources() {
+    if (!g_dev) return;
+    auto makeRt = [&](ID3D11RenderTargetView** outRtv, ID3D11ShaderResourceView** outSrv) {
+        if (*outRtv && *outSrv) return;
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = 512; td.Height = 512; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(g_dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
+            g_dev->CreateRenderTargetView(tex, nullptr, outRtv);
+            g_dev->CreateShaderResourceView(tex, nullptr, outSrv);
+            tex->Release();
+        }
+    };
+    makeRt(&g_vcRtv1, &g_vcSrv1);
+    makeRt(&g_vcRtv2, &g_vcSrv2);
+
+    if (!g_vc2dVs) {
+        const char* hlsl = R"(
+struct VS_IN { float2 pos : POSITION; float4 col : COLOR; };
+struct PS_IN { float4 pos : SV_POSITION; float4 col : COLOR; };
+PS_IN VS_Vc2d(VS_IN i) { PS_IN o; o.pos = float4(i.pos, 0.0f, 1.0f); o.col = i.col; return o; }
+float4 PS_Vc2d(PS_IN i) : SV_TARGET { return i.col; }
+)";
+        ID3DBlob* vsb = nullptr, *psb = nullptr, *err = nullptr;
+        if (SUCCEEDED(D3DCompile(hlsl, strlen(hlsl), "vc2d.hlsl", nullptr, nullptr, "VS_Vc2d", "vs_4_0", 0, 0, &vsb, &err))) {
+            g_dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g_vc2dVs);
+            const D3D11_INPUT_ELEMENT_DESC desc[] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            };
+            g_dev->CreateInputLayout(desc, 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), &g_vc2dLayout);
+            vsb->Release();
+        }
+        if (err) { err->Release(); err = nullptr; }
+        if (SUCCEEDED(D3DCompile(hlsl, strlen(hlsl), "vc2d.hlsl", nullptr, nullptr, "PS_Vc2d", "ps_4_0", 0, 0, &psb, &err))) {
+            g_dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g_vc2dPs);
+            psb->Release();
+        }
+        if (err) err->Release();
+    }
+    if (!g_vc2dVb) {
+        D3D11_BUFFER_DESC vbd = {};
+        vbd.ByteWidth = 16384 * 24;
+        vbd.Usage = D3D11_USAGE_DYNAMIC;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        g_dev->CreateBuffer(&vbd, nullptr, &g_vc2dVb);
+    }
+    if (!g_vcTex2dVs) {
+        const char* hlsl = R"(
+Texture2D g_tex : register(t0);
+SamplerState g_samp : register(s0);
+struct VS_IN { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR; };
+struct PS_IN { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR; };
+PS_IN VS_VcTex2d(VS_IN i) { PS_IN o; o.pos = float4(i.pos, 0.0f, 1.0f); o.uv = i.uv; o.col = i.col; return o; }
+float4 PS_VcTex2d(PS_IN i) : SV_TARGET {
+    float4 c = g_tex.Sample(g_samp, i.uv) * i.col;
+    if (c.a < 0.02f) discard;
+    return c;
+}
+)";
+        ID3DBlob* vsb = nullptr, *psb = nullptr, *err = nullptr;
+        if (SUCCEEDED(D3DCompile(hlsl, strlen(hlsl), "vc_tex2d.hlsl", nullptr, nullptr, "VS_VcTex2d", "vs_4_0", 0, 0, &vsb, &err))) {
+            g_dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g_vcTex2dVs);
+            const D3D11_INPUT_ELEMENT_DESC desc[] = {
+                {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            };
+            g_dev->CreateInputLayout(desc, 3, vsb->GetBufferPointer(), vsb->GetBufferSize(), &g_vcTex2dLayout);
+            vsb->Release();
+        }
+        if (err) { err->Release(); err = nullptr; }
+        if (SUCCEEDED(D3DCompile(hlsl, strlen(hlsl), "vc_tex2d.hlsl", nullptr, nullptr, "PS_VcTex2d", "ps_4_0", 0, 0, &psb, &err))) {
+            g_dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g_vcTex2dPs);
+            psb->Release();
+        }
+        if (err) err->Release();
+    }
+    if (!g_vcTex2dVb) {
+        D3D11_BUFFER_DESC vbd = {};
+        vbd.ByteWidth = 6 * 32;
+        vbd.Usage = D3D11_USAGE_DYNAMIC;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        g_dev->CreateBuffer(&vbd, nullptr, &g_vcTex2dVb);
+    }
+    if (!g_vcTexSamp) {
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        g_dev->CreateSamplerState(&sd, &g_vcTexSamp);
+    }
+    if (!g_vcGauges.loaded) {
+        g_vcGauges.load(g_dev, get_fsx_root());
+    }
+}
+
+static void render_vc_cockpit_textures() {
+    ensure_vc_gauge_resources();
+    if (!g_ctx || !g_vc2dVs || !g_vc2dPs || !g_vc2dLayout || !g_vc2dVb) return;
+
+    struct Vc2dVert { float x, y, r, g, b, a; };
+    struct VcTex2dVert { float x, y, u, v, r, g, b, a; };
+    const float kPi = 3.14159265f;
+    const FSX_VcTelemetry& tel = g_vcTel;
+    float litR = tel.panelLightsOn ? 1.00f : 0.95f;
+    float litG = tel.panelLightsOn ? 0.82f : 0.95f;
+    float litB = tel.panelLightsOn ? 0.58f : 0.95f;
+
+    auto renderSheet = [&](ID3D11RenderTargetView* rtv, int sheetIdx) {
+        if (!rtv) return;
+        const float clearCol[4] = {0.04f, 0.04f, 0.05f, 1.0f};
+        g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        g_ctx->ClearRenderTargetView(rtv, clearCol);
+        D3D11_VIEWPORT vp = {0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f};
+        g_ctx->RSSetViewports(1, &vp);
+        g_ctx->RSSetState(g_rsApBg ? g_rsApBg : g_rsSolid);
+        g_ctx->OMSetDepthStencilState(g_dsHud, 0);
+        if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+
+        std::vector<Vc2dVert> tris, lines;
+        tris.reserve(4096);
+        lines.reserve(4096);
+
+        auto toX = [](float px) -> float { return (px / 512.0f) * 2.0f - 1.0f; };
+        auto toY = [](float py) -> float { return 1.0f - (py / 512.0f) * 2.0f; };
+        auto drawVcRotTex = [&](const FSXGaugeTex& tex, float cx, float cy, float w, float h,
+                                float pivU, float pivV, float rotDeg, float r, float g, float b, float a) {
+            if (!tex.srv || !g_vcTex2dVs || !g_vcTex2dPs || !g_vcTex2dLayout || !g_vcTex2dVb || !g_vcTexSamp) return;
+            float rad = rotDeg * (kPi / 180.0f);
+            float cs = cosf(rad), sn = sinf(rad);
+            float x0 = -pivU * w, x1 = (1.0f - pivU) * w;
+            float y0 = -pivV * h, y1 = (1.0f - pivV) * h;
+            auto rx = [&](float lx, float ly) -> float { return toX(cx + lx * cs - ly * sn); };
+            auto ry = [&](float lx, float ly) -> float { return toY(cy + lx * sn + ly * cs); };
+            VcTex2dVert q[6] = {
+                {rx(x0, y0), ry(x0, y0), 0.0f, 0.0f, r, g, b, a},
+                {rx(x1, y0), ry(x1, y0), 1.0f, 0.0f, r, g, b, a},
+                {rx(x1, y1), ry(x1, y1), 1.0f, 1.0f, r, g, b, a},
+                {rx(x0, y0), ry(x0, y0), 0.0f, 0.0f, r, g, b, a},
+                {rx(x1, y1), ry(x1, y1), 1.0f, 1.0f, r, g, b, a},
+                {rx(x0, y1), ry(x0, y1), 0.0f, 1.0f, r, g, b, a},
+            };
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(g_ctx->Map(g_vcTex2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                memcpy(m.pData, q, sizeof(q));
+                g_ctx->Unmap(g_vcTex2dVb, 0);
+                UINT st = sizeof(VcTex2dVert), off = 0;
+                g_ctx->IASetInputLayout(g_vcTex2dLayout);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vcTex2dVb, &st, &off);
+                g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                g_ctx->VSSetShader(g_vcTex2dVs, nullptr, 0);
+                g_ctx->PSSetShader(g_vcTex2dPs, nullptr, 0);
+                g_ctx->PSSetShaderResources(0, 1, &tex.srv);
+                g_ctx->PSSetSamplers(0, 1, &g_vcTexSamp);
+                g_ctx->Draw(6, 0);
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                g_ctx->PSSetShaderResources(0, 1, &nullSrv);
+            }
+        };
+        auto drawVcTex = [&](const FSXGaugeTex& tex, float x, float y, float w, float h, float r, float g, float b, float a) {
+            drawVcRotTex(tex, x + w * 0.5f, y + h * 0.5f, w, h, 0.5f, 0.5f, 0.0f, r, g, b, a);
+        };
+        auto drawVcNeedle = [&](const FSXGaugeTex& needle, const FSXGaugeTex& dial,
+                                float cx, float cy, float dialW, float deg) {
+            if (!needle.srv || dial.w <= 0) return;
+            float sc = dialW / static_cast<float>(dial.w);
+            drawVcRotTex(needle, cx, cy, static_cast<float>(needle.w) * sc, static_cast<float>(needle.h) * sc,
+                         0.22f, 0.50f, deg - 90.0f, litR, litG, litB, 1.0f);
+        };
+        auto pTri = [&](float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
+            if (tris.size() + 3 > 16384) return;
+            tris.push_back({x0, y0, r, g, b, a});
+            tris.push_back({x1, y1, r, g, b, a});
+            tris.push_back({x2, y2, r, g, b, a});
+        };
+        auto pQuad = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+            pTri(x0, y0, x1, y0, x1, y1, r, g, b, a);
+            pTri(x0, y0, x1, y1, x0, y1, r, g, b, a);
+        };
+        auto pLine = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+            if (lines.size() + 2 > 16384) return;
+            lines.push_back({x0, y0, r, g, b, a});
+            lines.push_back({x1, y1, r, g, b, a});
+        };
+        auto pCircle = [&](float cx, float cy, float rad, float r, float g, float b, float a, int segs = 28) {
+            float xc = toX(cx), yc = toY(cy);
+            for (int i = 0; i < segs; ++i) {
+                float a0 = (static_cast<float>(i) / segs) * 2.0f * kPi;
+                float a1 = (static_cast<float>(i + 1) / segs) * 2.0f * kPi;
+                pTri(xc, yc, toX(cx + cosf(a0) * rad), toY(cy + sinf(a0) * rad),
+                     toX(cx + cosf(a1) * rad), toY(cy + sinf(a1) * rad), r, g, b, a);
+            }
+        };
+        auto pArc = [&](float cx, float cy, float rIn, float rOut, float deg0, float deg1,
+                        float r, float g, float b, float a, int segs = 14) {
+            for (int i = 0; i < segs; ++i) {
+                float d0 = deg0 + (deg1 - deg0) * (static_cast<float>(i) / segs);
+                float d1 = deg0 + (deg1 - deg0) * (static_cast<float>(i + 1) / segs);
+                float a0 = d0 * (kPi / 180.0f), a1 = d1 * (kPi / 180.0f);
+                float s0 = sinf(a0), c0 = -cosf(a0), s1 = sinf(a1), c1 = -cosf(a1);
+                pTri(toX(cx + s0 * rIn), toY(cy + c0 * rIn), toX(cx + s0 * rOut), toY(cy + c0 * rOut),
+                     toX(cx + s1 * rOut), toY(cy + c1 * rOut), r, g, b, a);
+                pTri(toX(cx + s0 * rIn), toY(cy + c0 * rIn), toX(cx + s1 * rOut), toY(cy + c1 * rOut),
+                     toX(cx + s1 * rIn), toY(cy + c1 * rIn), r, g, b, a);
+            }
+        };
+        auto pNeedle = [&](float cx, float cy, float deg, float len, float tailLen, float hw,
+                           float r, float g, float b, float a) {
+            float rad = deg * (kPi / 180.0f);
+            float sx = sinf(rad), sy = -cosf(rad), px = -sy, py = sx;
+            pTri(toX(cx + sx * len), toY(cy + sy * len),
+                 toX(cx - sx * tailLen + px * hw), toY(cy - sy * tailLen + py * hw),
+                 toX(cx - sx * tailLen - px * hw), toY(cy - sy * tailLen - py * hw), r, g, b, a);
+            pCircle(cx, cy, hw * 1.6f, 0.18f, 0.18f, 0.20f, 1.0f, 10);
+        };
+        auto pTick = [&](float cx, float cy, float deg, float r0, float r1, float r, float g, float b, float a) {
+            float rad = deg * (kPi / 180.0f);
+            float sx = sinf(rad), sy = -cosf(rad);
+            pLine(toX(cx + sx * r0), toY(cy + sy * r0), toX(cx + sx * r1), toY(cy + sy * r1), r, g, b, a);
+        };
+        auto pDial = [&](float cx, float cy, float rad) {
+            pCircle(cx, cy, rad, 0.06f, 0.06f, 0.07f, 1.0f, 32);
+        };
+        auto pChar = [&](char ch, float x, float y, float w, float h, float r, float g, float b, float a) {
+            if (ch >= '0' && ch <= '9') {
+                static const uint8_t kSegs[10] = {0x3F,0x06,0x5B,0x4F,0x66,0x6D,0x7D,0x07,0x7F,0x6F};
+                uint8_t m = kSegs[ch - '0'];
+                float x0 = toX(x), x1 = toX(x + w), y1 = toY(y), ym = toY(y + h * 0.5f), y0 = toY(y + h);
+                if (m & 0x01) pLine(x0, y1, x1, y1, r, g, b, a);
+                if (m & 0x02) pLine(x1, ym, x1, y1, r, g, b, a);
+                if (m & 0x04) pLine(x1, y0, x1, ym, r, g, b, a);
+                if (m & 0x08) pLine(x0, y0, x1, y0, r, g, b, a);
+                if (m & 0x10) pLine(x0, y0, x0, ym, r, g, b, a);
+                if (m & 0x20) pLine(x0, ym, x0, y1, r, g, b, a);
+                if (m & 0x40) pLine(x0, ym, x1, ym, r, g, b, a);
+            } else if (ch == '.') {
+                pLine(toX(x + w * 0.4f), toY(y + h), toX(x + w * 0.6f), toY(y + h * 0.9f), r, g, b, a);
+            } else if (ch == 'N') {
+                pLine(toX(x), toY(y + h), toX(x), toY(y), r, g, b, a);
+                pLine(toX(x), toY(y), toX(x + w), toY(y + h), r, g, b, a);
+                pLine(toX(x + w), toY(y + h), toX(x + w), toY(y), r, g, b, a);
+            } else if (ch == 'E') {
+                pLine(toX(x), toY(y + h), toX(x), toY(y), r, g, b, a);
+                pLine(toX(x), toY(y), toX(x + w), toY(y), r, g, b, a);
+                pLine(toX(x), toY(y + h * 0.5f), toX(x + w), toY(y + h * 0.5f), r, g, b, a);
+                pLine(toX(x), toY(y + h), toX(x + w), toY(y + h), r, g, b, a);
+            } else if (ch == 'S') {
+                pLine(toX(x + w), toY(y), toX(x), toY(y), r, g, b, a);
+                pLine(toX(x), toY(y), toX(x), toY(y + h * 0.5f), r, g, b, a);
+                pLine(toX(x), toY(y + h * 0.5f), toX(x + w), toY(y + h * 0.5f), r, g, b, a);
+                pLine(toX(x + w), toY(y + h * 0.5f), toX(x + w), toY(y + h), r, g, b, a);
+                pLine(toX(x + w), toY(y + h), toX(x), toY(y + h), r, g, b, a);
+            } else if (ch == 'W') {
+                pLine(toX(x), toY(y), toX(x + w * 0.25f), toY(y + h), r, g, b, a);
+                pLine(toX(x + w * 0.25f), toY(y + h), toX(x + w * 0.5f), toY(y + h * 0.4f), r, g, b, a);
+                pLine(toX(x + w * 0.5f), toY(y + h * 0.4f), toX(x + w * 0.75f), toY(y + h), r, g, b, a);
+                pLine(toX(x + w * 0.75f), toY(y + h), toX(x + w), toY(y), r, g, b, a);
+            }
+        };
+        auto pStr = [&](const char* s, float x, float y, float w, float h, float r, float g, float b, float a) {
+            for (int i = 0; s[i]; ++i) pChar(s[i], x + i * (w * 1.4f), y, w, h, r, g, b, a);
+        };
+
+        if (sheetIdx == 1) {
+            // [VCockpit01] ($C172s_1): Radio Stack, VOR1, VOR2, ADF, Engine Gauges, Whiskey Compass
+            bool radioOn = (tel.masterBat != 0) && (tel.avionicsOn != 0);
+            float rr = radioOn ? 1.0f : 0.22f, rg = radioOn ? 0.45f : 0.14f, rb = radioOn ? 0.12f : 0.10f;
+            if (g_vcGauges.bkAudio.srv) {
+                drawVcTex(g_vcGauges.bkAudio,   0.0f,   0.0f, 258.0f, 50.0f, litR, litG, litB, 1.0f);
+                drawVcTex(g_vcGauges.bkNavCom1, 0.0f,  51.0f, 258.0f, 95.0f, litR, litG, litB, 1.0f);
+                drawVcTex(g_vcGauges.bkNavCom2, 0.0f, 147.0f, 258.0f, 95.0f, litR, litG, litB, 1.0f);
+                drawVcTex(g_vcGauges.bkAdf,     0.0f, 243.0f, 258.0f, 66.0f, litR, litG, litB, 1.0f);
+                drawVcTex(g_vcGauges.bkDme,     0.0f, 310.0f, 258.0f, 66.0f, litR, litG, litB, 1.0f);
+                drawVcTex(g_vcGauges.bkXpndr,   0.0f, 377.0f, 258.0f, 78.0f, litR, litG, litB, 1.0f);
+            } else {
+                pQuad(toX(2), toY(450), toX(256), toY(2), 0.08f, 0.08f, 0.09f, 1.0f);
+            }
+            char cBuf[16], nBuf[16], aBuf[16], dBuf[24], xBuf[16];
+            snprintf(cBuf, sizeof(cBuf), "%d.%02d", tel.com1Khz / 1000, (tel.com1Khz % 1000) / 10);
+            snprintf(nBuf, sizeof(nBuf), "%d.%02d", tel.nav1Khz / 1000, (tel.nav1Khz % 1000) / 10);
+            snprintf(aBuf, sizeof(aBuf), "%04d", tel.adfKhz);
+            if (tel.nav1HasDme && tel.nav1Ident[0]) {
+                snprintf(dBuf, sizeof(dBuf), "%.1f %s", tel.nav1DmeNm, tel.nav1Ident);
+            } else if (tel.nav1Ident[0]) {
+                snprintf(dBuf, sizeof(dBuf), "%s", tel.nav1Ident);
+            } else {
+                snprintf(dBuf, sizeof(dBuf), "---");
+            }
+            snprintf(xBuf, sizeof(xBuf), "%04d", tel.xpdrCode);
+            pStr(cBuf, 28, 72, 10, 20, rr, rg, rb, 1.0f);
+            pStr(nBuf, 28, 168, 10, 20, rr, rg, rb, 1.0f);
+            pStr(aBuf, 84, 266, 9, 16, rr, rg, rb, 1.0f);
+            pStr(dBuf, 36, 334, 8, 16, rr, rg, rb, 1.0f);
+            pStr(xBuf, 84, 396, 10, 20, rr, rg, rb, 1.0f);
+            // VOR1 (259,1,140,140), VOR2 (259,142,140,140), ADF (259,283,145,145)
+            if (g_vcGauges.vor1Dial.srv) {
+                drawVcTex(g_vcGauges.vor1Dial, 259.0f, 1.0f, 140.0f, 140.0f, litR, litG, litB, 1.0f);
+                if (g_vcGauges.vor1Card.srv) drawVcRotTex(g_vcGauges.vor1Card, 329.0f, 71.0f, 140.0f, 140.0f, 0.5f, 0.5f, -tel.obs1Deg, litR, litG, litB, 1.0f);
+                if (g_vcGauges.vor1Needle.srv) drawVcRotTex(g_vcGauges.vor1Needle, 329.0f + tel.nav1Cdi * 20.0f, 71.0f, 64.0f, 4.0f, 0.5f, 0.5f, 90.0f, litR, litG, litB, 1.0f);
+                if (tel.nav1HasGs && g_vcGauges.vor1Needle.srv) {
+                    drawVcRotTex(g_vcGauges.vor1Needle, 329.0f, 71.0f - tel.nav1Gs * 20.0f, 64.0f, 4.0f, 0.5f, 0.5f, 0.0f, litR, litG, litB, 1.0f);
+                }
+                if (tel.nav1ToFrom == 1 || tel.nav1ToFrom == 2) {
+                    pStr(tel.nav1ToFrom == 1 ? "TO" : "FR", 344.0f, 66.0f, 4.5f, 7.0f, 0.95f, 0.85f, 0.35f, 1.0f);
+                }
+            }
+            if (g_vcGauges.vor2Dial.srv) {
+                drawVcTex(g_vcGauges.vor2Dial, 259.0f, 142.0f, 140.0f, 140.0f, litR, litG, litB, 1.0f);
+                if (g_vcGauges.vor2Card.srv) drawVcRotTex(g_vcGauges.vor2Card, 329.0f, 212.0f, 140.0f, 140.0f, 0.5f, 0.5f, 0.0f, litR, litG, litB, 1.0f);
+                if (g_vcGauges.vor2Needle.srv) drawVcRotTex(g_vcGauges.vor2Needle, 329.0f, 212.0f, 67.0f, 4.0f, 0.5f, 0.5f, 90.0f, litR, litG, litB, 1.0f);
+            }
+            if (g_vcGauges.adfDial.srv) {
+                drawVcTex(g_vcGauges.adfDial, 259.0f, 283.0f, 145.0f, 145.0f, litR, litG, litB, 1.0f);
+                if (g_vcGauges.adfCard.srv) drawVcRotTex(g_vcGauges.adfCard, 331.5f, 355.5f, 145.0f, 145.0f, 0.5f, 0.5f, -tel.headingDeg, litR, litG, litB, 1.0f);
+                float adfRel = tel.adfValid ? (tel.adfBearingDeg - tel.headingDeg) : (tel.headingBugDeg - tel.headingDeg);
+                if (g_vcGauges.adfNeedle.srv) drawVcRotTex(g_vcGauges.adfNeedle, 331.5f, 355.5f, 89.0f, 10.0f, 0.5f, 0.5f, adfRel - 90.0f, litR, litG, litB, 1.0f);
+            }
+            // Fuel (400,1,107,107), EGT (400,109,107,107), Vac/Amp (405,217,107,107), Oil (405,325,107,107)
+            auto drawDualEngine = [&](const FSXGaugeTex& dial, const FSXGaugeTex& needle, float x, float y, float angL, float angR) {
+                if (dial.srv) {
+                    drawVcTex(dial, x, y, 107.0f, 107.0f, litR, litG, litB, 1.0f);
+                    if (needle.srv) {
+                        drawVcRotTex(needle, x + 22.0f, y + 53.5f, 24.0f, 7.0f, 0.2f, 0.5f, angL, litR, litG, litB, 1.0f);
+                        drawVcRotTex(needle, x + 85.0f, y + 53.5f, 24.0f, 7.0f, 0.2f, 0.5f, angR, litR, litG, litB, 1.0f);
+                    }
+                }
+            };
+            drawDualEngine(g_vcGauges.fuelDial, g_vcGauges.egtNeedle, 400.0f,   1.0f, -25.0f, 205.0f);
+            drawDualEngine(g_vcGauges.egtDial,  g_vcGauges.egtNeedle, 400.0f, 109.0f, -10.0f + (tel.rpm / 2700.0f) * 30.0f, 190.0f);
+            drawDualEngine(g_vcGauges.vacDial,  g_vcGauges.vacNeedle, 405.0f, 217.0f, -15.0f, 180.0f);
+            drawDualEngine(g_vcGauges.oilDial,  g_vcGauges.oilNeedle, 405.0f, 325.0f, -20.0f, 195.0f);
+            // OMI Lights (0,456,44,24) & Annunciator (0,481,99,25)
+            if (g_vcGauges.omiLightsBg.srv)   drawVcTex(g_vcGauges.omiLightsBg,   0.0f, 456.0f, 44.0f, 24.0f, litR, litG, litB, 1.0f);
+            if (g_vcGauges.annunciatorBg.srv) drawVcTex(g_vcGauges.annunciatorBg, 0.0f, 481.0f, 99.0f, 25.0f, litR, litG, litB, 1.0f);
+            // Whiskey Compass (100,456, 56,39)
+            if (g_vcGauges.whiskeyTape.srv && g_vcTex2dVs && g_vcTex2dPs && g_vcTex2dLayout && g_vcTex2dVb && g_vcTexSamp) {
+                float hNorm = fmodf(fmodf(tel.headingDeg, 360.0f) + 360.0f, 360.0f) / 360.0f;
+                float uWin = 56.0f / 289.0f;
+                float u0 = hNorm * (1.0f - uWin);
+                float u1 = u0 + uWin;
+                VcTex2dVert wq[6] = {
+                    {toX(100), toY(456), u0, 0.0f, litR, litG, litB, 1.0f},
+                    {toX(156), toY(456), u1, 0.0f, litR, litG, litB, 1.0f},
+                    {toX(156), toY(495), u1, 1.0f, litR, litG, litB, 1.0f},
+                    {toX(100), toY(456), u0, 0.0f, litR, litG, litB, 1.0f},
+                    {toX(156), toY(495), u1, 1.0f, litR, litG, litB, 1.0f},
+                    {toX(100), toY(495), u0, 1.0f, litR, litG, litB, 1.0f},
+                };
+                D3D11_MAPPED_SUBRESOURCE wm = {};
+                if (SUCCEEDED(g_ctx->Map(g_vcTex2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &wm))) {
+                    memcpy(wm.pData, wq, sizeof(wq));
+                    g_ctx->Unmap(g_vcTex2dVb, 0);
+                    UINT st = sizeof(VcTex2dVert), off = 0;
+                    g_ctx->IASetInputLayout(g_vcTex2dLayout);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vcTex2dVb, &st, &off);
+                    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    g_ctx->VSSetShader(g_vcTex2dVs, nullptr, 0);
+                    g_ctx->PSSetShader(g_vcTex2dPs, nullptr, 0);
+                    g_ctx->PSSetShaderResources(0, 1, &g_vcGauges.whiskeyTape.srv);
+                    g_ctx->PSSetSamplers(0, 1, &g_vcTexSamp);
+                    g_ctx->Draw(6, 0);
+                    ID3D11ShaderResourceView* nullSrv = nullptr;
+                    g_ctx->PSSetShaderResources(0, 1, &nullSrv);
+                }
+                pLine(toX(128), toY(458), toX(128), toY(493), 0.95f, 0.95f, 0.95f, 0.95f);
+            } else {
+                pQuad(toX(100), toY(495), toX(156), toY(456), 0.09f, 0.10f, 0.12f, 1.0f);
+                char hBuf[8];
+                snprintf(hBuf, sizeof(hBuf), "%03d", (static_cast<int>(tel.headingDeg + 0.5f) % 360 + 360) % 360);
+                pStr(hBuf, 108, 466, 7, 16, 0.98f, 0.92f, 0.70f, 1.0f);
+            }
+        } else {
+            // [VCockpit02] ($C172s_2): Six-Pack + AP + Tachometer + Flaps
+            // (1) Heading Indicator (0,0,163,162) -> center (81.5, 81)
+            {
+                float cx = 81.5f, cy = 81.0f, rad = 74.0f;
+                const FSXGaugeTex& hdgFace = (tel.panelLightsOn && g_vcGauges.hdgBezelNight.srv)
+                                                 ? g_vcGauges.hdgBezelNight : g_vcGauges.hdgBezel;
+                if (hdgFace.srv && g_vcGauges.hdgCompass.srv) {
+                    drawVcTex(hdgFace, 0.0f, 0.0f, 163.0f, 162.0f, litR, litG, litB, 1.0f);
+                    float sc = 163.0f / static_cast<float>(hdgFace.w);
+                    drawVcRotTex(g_vcGauges.hdgCompass, cx, cy,
+                                 static_cast<float>(g_vcGauges.hdgCompass.w) * sc,
+                                 static_cast<float>(g_vcGauges.hdgCompass.h) * sc,
+                                 0.5f, 0.5f, -tel.headingDeg, litR, litG, litB, 1.0f);
+                    if (g_vcGauges.hdgBug.srv) {
+                        drawVcRotTex(g_vcGauges.hdgBug, cx, cy,
+                                     static_cast<float>(g_vcGauges.hdgBug.w) * sc,
+                                     static_cast<float>(g_vcGauges.hdgBug.h) * sc,
+                                     0.5f, 0.5f, 0.0f, litR, litG, litB, 1.0f);
+                    }
+                    float bugR = (tel.headingBugDeg - tel.headingDeg) * (kPi / 180.0f);
+                    float bx = sinf(bugR), by = -cosf(bugR), bpx = -by, bpy = bx;
+                    pTri(toX(cx + bx * (rad - 18)), toY(cy + by * (rad - 18)),
+                         toX(cx + bx * (rad - 6) + bpx * 6), toY(cy + by * (rad - 6) + bpy * 6),
+                         toX(cx + bx * (rad - 6) - bpx * 6), toY(cy + by * (rad - 6) - bpy * 6), 1.0f, 0.55f, 0.10f, 1.0f);
+                } else {
+                    pDial(cx, cy, rad);
+                    for (int deg = 0; deg < 360; deg += 10) {
+                        float rel = static_cast<float>(deg) - tel.headingDeg;
+                        pTick(cx, cy, rel, rad - ((deg % 30 == 0) ? 16 : 9), rad - 4, litR, litG, litB, 0.95f);
+                        if (deg % 90 == 0) {
+                            const char* c = (deg == 0) ? "N" : (deg == 90 ? "E" : (deg == 180 ? "S" : "W"));
+                            float rr = rel * (kPi / 180.0f);
+                            pStr(c, cx + sinf(rr) * (rad - 26) - 5, cy - cosf(rr) * (rad - 26) - 6, 9, 13,
+                                 (deg == 0) ? 1.0f : litR, (deg == 0) ? 0.35f : litG, (deg == 0) ? 0.25f : litB, 1.0f);
+                        }
+                    }
+                    float bugR = (tel.headingBugDeg - tel.headingDeg) * (kPi / 180.0f);
+                    float bx = sinf(bugR), by = -cosf(bugR), bpx = -by, bpy = bx;
+                    pTri(toX(cx + bx * (rad - 14)), toY(cy + by * (rad - 14)),
+                         toX(cx + bx * (rad - 2) + bpx * 7), toY(cy + by * (rad - 2) + bpy * 7),
+                         toX(cx + bx * (rad - 2) - bpx * 7), toY(cy + by * (rad - 2) - bpy * 7), 1.0f, 0.55f, 0.10f, 1.0f);
+                    pLine(toX(cx - 18), toY(cy), toX(cx + 18), toY(cy), 1.0f, 0.80f, 0.20f, 1.0f);
+                    pLine(toX(cx), toY(cy - 18), toX(cx), toY(cy + 18), 1.0f, 0.80f, 0.20f, 1.0f);
+                }
+            }
+            // (2) Turn Coordinator (164,0,158,158) -> center (243, 79)
+            {
+                float cx = 243.0f, cy = 79.0f, rad = 72.0f;
+                float tilt = tel.bankDeg * 0.7f;
+                if (tilt > 25.0f) tilt = 25.0f; if (tilt < -25.0f) tilt = -25.0f;
+                const FSXGaugeTex& tcFace = (tel.panelLightsOn && g_vcGauges.turnDialNight.srv)
+                                                ? g_vcGauges.turnDialNight : g_vcGauges.turnDial;
+                if (tcFace.srv && g_vcGauges.turnPlane.srv) {
+                    drawVcTex(tcFace, 164.0f, 0.0f, 158.0f, 158.0f, litR, litG, litB, 1.0f);
+                    float sc = 158.0f / static_cast<float>(tcFace.w);
+                    drawVcRotTex(g_vcGauges.turnPlane, cx, cy - 6.0f,
+                                 static_cast<float>(g_vcGauges.turnPlane.w) * sc,
+                                 static_cast<float>(g_vcGauges.turnPlane.h) * sc,
+                                 0.5f, 0.5f, tilt, litR, litG, litB, 1.0f);
+                    float ballX = cx + tel.rudder * 18.0f - tel.aileron * 8.0f;
+                    if (ballX < cx - 22.0f) ballX = cx - 22.0f; if (ballX > cx + 22.0f) ballX = cx + 22.0f;
+                    pCircle(ballX, cy + 33.0f, 5.0f, 0.08f, 0.08f, 0.10f, 1.0f, 12);
+                } else {
+                    pDial(cx, cy, rad);
+                    pTick(cx, cy, -90, rad - 15, rad - 4, litR, litG, litB, 0.95f);
+                    pTick(cx, cy, -70, rad - 15, rad - 4, litR, litG, litB, 0.95f);
+                    pTick(cx, cy,  90, rad - 15, rad - 4, litR, litG, litB, 0.95f);
+                    pTick(cx, cy,  70, rad - 15, rad - 4, litR, litG, litB, 0.95f);
+                    float tr = tilt * (kPi / 180.0f), ct = cosf(tr), st_ = sinf(tr);
+                    pLine(toX(cx - 36 * ct), toY(cy - 6 - 36 * st_), toX(cx + 36 * ct), toY(cy - 6 + 36 * st_), 1, 1, 1, 1);
+                    pQuad(toX(cx - 28), toY(cy + 40), toX(cx + 28), toY(cy + 26), 0.78f, 0.82f, 0.85f, 1.0f);
+                    float ballX = cx + tel.rudder * 18.0f - tel.aileron * 8.0f;
+                    if (ballX < cx - 22.0f) ballX = cx - 22.0f; if (ballX > cx + 22.0f) ballX = cx + 22.0f;
+                    pCircle(ballX, cy + 33.0f, 5.5f, 0.08f, 0.08f, 0.10f, 1.0f, 12);
+                }
+            }
+            // (3) Attitude Indicator (323,0,158,158) -> center (402, 79)
+            {
+                float cx = 402.0f, cy = 79.0f, rad = 72.0f;
+                float bankRad = -tel.bankDeg * (kPi / 180.0f);
+                float cosB = cosf(bankRad), sinB = sinf(bankRad);
+                float pitchPx = tel.pitchDeg * 1.6f;
+                if (pitchPx > 34.0f) pitchPx = 34.0f; if (pitchPx < -34.0f) pitchPx = -34.0f;
+                const FSXGaugeTex& attBezel = g_vcGauges.bellAttBezel.srv ? g_vcGauges.bellAttBezel : g_vcGauges.attitudeBezel;
+                const FSXGaugeTex& attCard  = g_vcGauges.bellAttCard.srv  ? g_vcGauges.bellAttCard  : g_vcGauges.attitudeCard;
+                if (attBezel.srv && attCard.srv && g_vcTex2dVs && g_vcTex2dPs && g_vcTex2dLayout && g_vcTexSamp) {
+                    // Draw circularly-cropped sky/ground horizon card inside bezel window
+                    const float rWin = 68.0f;
+                    const float cardSpan = 160.0f;
+                    float bankRot = tel.bankDeg * (kPi / 180.0f);
+                    float csB = cosf(bankRot), snB = sinf(bankRot);
+                    std::vector<VcTex2dVert> fan;
+                    fan.reserve(32 * 3);
+                    auto uvAt = [&](float dx, float dy, float& outU, float& outV) {
+                        float lx =  dx * csB + dy * snB;
+                        float ly = -dx * snB + dy * csB - pitchPx * 0.75f;
+                        outU = 0.5f + lx / cardSpan;
+                        outV = 0.5f + ly / cardSpan;
+                    };
+                    float uc, vc;
+                    uvAt(0.0f, 0.0f, uc, vc);
+                    for (int i = 0; i < 32; ++i) {
+                        float a0 = (static_cast<float>(i) / 32.0f) * 2.0f * kPi;
+                        float a1 = (static_cast<float>(i + 1) / 32.0f) * 2.0f * kPi;
+                        float dx0 = cosf(a0) * rWin, dy0 = sinf(a0) * rWin;
+                        float dx1 = cosf(a1) * rWin, dy1 = sinf(a1) * rWin;
+                        float u0, v0, u1, v1;
+                        uvAt(dx0, dy0, u0, v0);
+                        uvAt(dx1, dy1, u1, v1);
+                        fan.push_back({toX(cx), toY(cy), uc, vc, litR, litG, litB, 1.0f});
+                        fan.push_back({toX(cx + dx0), toY(cy + dy0), u0, v0, litR, litG, litB, 1.0f});
+                        fan.push_back({toX(cx + dx1), toY(cy + dy1), u1, v1, litR, litG, litB, 1.0f});
+                    }
+                    D3D11_BUFFER_DESC fbd = {};
+                    fbd.ByteWidth = static_cast<UINT>(fan.size() * sizeof(VcTex2dVert));
+                    fbd.Usage = D3D11_USAGE_IMMUTABLE;
+                    fbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                    D3D11_SUBRESOURCE_DATA fsd = { fan.data(), 0, 0 };
+                    ID3D11Buffer* fanVb = nullptr;
+                    if (SUCCEEDED(g_dev->CreateBuffer(&fbd, &fsd, &fanVb)) && fanVb) {
+                        UINT st = sizeof(VcTex2dVert), off = 0;
+                        g_ctx->IASetInputLayout(g_vcTex2dLayout);
+                        g_ctx->IASetVertexBuffers(0, 1, &fanVb, &st, &off);
+                        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        g_ctx->VSSetShader(g_vcTex2dVs, nullptr, 0);
+                        g_ctx->PSSetShader(g_vcTex2dPs, nullptr, 0);
+                        g_ctx->PSSetShaderResources(0, 1, &attCard.srv);
+                        g_ctx->PSSetSamplers(0, 1, &g_vcTexSamp);
+                        g_ctx->Draw(static_cast<UINT>(fan.size()), 0);
+                        ID3D11ShaderResourceView* nullSrv = nullptr;
+                        g_ctx->PSSetShaderResources(0, 1, &nullSrv);
+                        fanVb->Release();
+                    }
+                    drawVcTex(attBezel, 323.0f, 0.0f, 158.0f, 158.0f, litR, litG, litB, 1.0f);
+                    if (g_vcGauges.bellAttOverlay.srv) {
+                        drawVcRotTex(g_vcGauges.bellAttOverlay, cx, cy, 158.0f, 158.0f, 0.5f, 0.5f, -tel.bankDeg, litR, litG, litB, 1.0f);
+                    }
+                    if (g_vcGauges.attitudePlane.srv) {
+                        drawVcTex(g_vcGauges.attitudePlane, cx - 36.5f, cy - 12.0f, 73.0f, 43.0f, litR, litG, litB, 1.0f);
+                    } else {
+                        pLine(toX(cx - 28), toY(cy), toX(cx - 8), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                        pLine(toX(cx - 8), toY(cy), toX(cx), toY(cy + 7), 1.0f, 0.65f, 0.10f, 1.0f);
+                        pLine(toX(cx), toY(cy + 7), toX(cx + 8), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                        pLine(toX(cx + 8), toY(cy), toX(cx + 28), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                    }
+                } else {
+                    pDial(cx, cy, rad);
+                    float rIn = rad - 5.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        float a0 = (static_cast<float>(i) / 32) * 2.0f * kPi;
+                        float a1 = (static_cast<float>(i + 1) / 32) * 2.0f * kPi;
+                        float amid = 0.5f * (a0 + a1);
+                        float dy = (cosf(amid) * rIn * 0.6f) * sinB + (sinf(amid) * rIn * 0.6f) * cosB;
+                        bool gnd = (dy > pitchPx);
+                        pTri(toX(cx), toY(cy), toX(cx + cosf(a0) * rIn), toY(cy + sinf(a0) * rIn),
+                             toX(cx + cosf(a1) * rIn), toY(cy + sinf(a1) * rIn),
+                             gnd ? 0.44f : 0.16f, gnd ? 0.27f : 0.46f, gnd ? 0.14f : 0.78f, 1.0f);
+                    }
+                    float hLen = sqrtf((rIn * rIn > pitchPx * pitchPx) ? (rIn * rIn - pitchPx * pitchPx) : 0.0f);
+                    if (hLen > 3.0f) {
+                        pLine(toX(cx - hLen * cosB - pitchPx * sinB), toY(cy - hLen * sinB + pitchPx * cosB),
+                              toX(cx + hLen * cosB - pitchPx * sinB), toY(cy + hLen * sinB + pitchPx * cosB), 1, 1, 1, 1);
+                    }
+                    pLine(toX(cx - 28), toY(cy), toX(cx - 8), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                    pLine(toX(cx - 8), toY(cy), toX(cx), toY(cy + 7), 1.0f, 0.65f, 0.10f, 1.0f);
+                    pLine(toX(cx), toY(cy + 7), toX(cx + 8), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                    pLine(toX(cx + 8), toY(cy), toX(cx + 28), toY(cy), 1.0f, 0.65f, 0.10f, 1.0f);
+                }
+            }
+            // (4) Altimeter (0,163,158,156) -> center (79, 241)
+            {
+                float cx = 79.0f, cy = 241.0f, rad = 72.0f;
+                float altFt = tel.altMeters * 3.28084f + (tel.kollsmanHpa - 1013.25f) * 28.0f;
+                if (altFt < 0.0f) altFt = 0.0f;
+                float deg10k = fmodf(altFt, 100000.0f) / 100000.0f * 360.0f;
+                float deg1k  = fmodf(altFt, 10000.0f)  / 10000.0f  * 360.0f;
+                float deg100 = fmodf(altFt, 1000.0f)   / 1000.0f   * 360.0f;
+                const FSXGaugeTex& altFace = (tel.panelLightsOn && g_vcGauges.altimeterDialNight.srv)
+                                                 ? g_vcGauges.altimeterDialNight : g_vcGauges.altimeterDial;
+                if (altFace.srv && g_vcGauges.altNeedle100.srv) {
+                    drawVcTex(altFace, 0.0f, 163.0f, 158.0f, 156.0f, litR, litG, litB, 1.0f);
+                    if (g_vcGauges.altNeedle10k.srv) {
+                        float sc = 158.0f / static_cast<float>(altFace.w);
+                        drawVcRotTex(g_vcGauges.altNeedle10k, cx, cy,
+                                     static_cast<float>(g_vcGauges.altNeedle10k.w) * sc,
+                                     static_cast<float>(g_vcGauges.altNeedle10k.h) * sc,
+                                     0.5f, 0.5f, deg10k, litR, litG, litB, 1.0f);
+                    }
+                    if (g_vcGauges.altNeedle1k.srv) drawVcNeedle(g_vcGauges.altNeedle1k, altFace, cx, cy, 158.0f, deg1k);
+                    drawVcNeedle(g_vcGauges.altNeedle100, altFace, cx, cy, 158.0f, deg100);
+                } else {
+                    pDial(cx, cy, rad);
+                    for (int i = 0; i < 50; ++i) pTick(cx, cy, i * 7.2f, rad - ((i % 5 == 0) ? 16 : 9), rad - 4, litR, litG, litB, 0.95f);
+                    pNeedle(cx, cy, deg10k, rad - 6, 10, 2.0f, 0.85f, 0.85f, 0.90f, 1.0f);
+                    pNeedle(cx, cy, deg1k,  rad - 28, 10, 5.0f, 0.96f, 0.96f, 0.96f, 1.0f);
+                    pNeedle(cx, cy, deg100, rad - 10, 14, 3.0f, 1.00f, 1.00f, 1.00f, 1.0f);
+                }
+            }
+            // (5) Airspeed (164,159,155,155) -> center (241.5, 236.5)
+            {
+                float cx = 241.5f, cy = 236.5f, rad = 71.0f;
+                auto iasToDeg = [](float kts) -> float {
+                    if (kts <= 0.0f) return 0.0f;
+                    if (kts < 40.0f) return kts * 0.75f;
+                    float d = 30.0f + (kts - 40.0f) * (290.0f / 160.0f);
+                    return (d > 335.0f) ? 335.0f : d;
+                };
+                if (g_vcGauges.airspeedDial.srv && g_vcGauges.airspeedNeedle.srv) {
+                    drawVcTex(g_vcGauges.airspeedDial, 164.0f, 159.0f, 155.0f, 155.0f, litR, litG, litB, 1.0f);
+                    drawVcNeedle(g_vcGauges.airspeedNeedle, g_vcGauges.airspeedDial, cx, cy, 155.0f, iasToDeg(tel.airspeedKts));
+                } else {
+                    pDial(cx, cy, rad);
+                    pArc(cx, cy, rad - 13, rad - 8, iasToDeg(40), iasToDeg(85), 0.92f, 0.94f, 0.96f, 0.95f, 10);
+                    pArc(cx, cy, rad - 9, rad - 4, iasToDeg(45), iasToDeg(128), 0.18f, 0.78f, 0.28f, 0.95f, 16);
+                    pArc(cx, cy, rad - 9, rad - 4, iasToDeg(128), iasToDeg(163), 0.95f, 0.82f, 0.15f, 0.95f, 10);
+                    pArc(cx, cy, rad - 12, rad - 4, iasToDeg(163), iasToDeg(166), 0.95f, 0.18f, 0.15f, 1.0f, 4);
+                    for (int k = 40; k <= 200; k += 10) pTick(cx, cy, iasToDeg(static_cast<float>(k)), rad - ((k % 20 == 0) ? 18 : 11), rad - 4, litR, litG, litB, 0.95f);
+                    pNeedle(cx, cy, iasToDeg(tel.airspeedKts), rad - 10, 14, 3.2f, 1, 1, 1, 1);
+                }
+            }
+            // (6) Vertical Speed (323,159,156,157) -> center (401, 237.5)
+            {
+                float cx = 401.0f, cy = 237.5f, rad = 71.0f;
+                auto vsiToDeg = [](float fpm) -> float {
+                    float c = fpm; if (c > 2000.0f) c = 2000.0f; if (c < -2000.0f) c = -2000.0f;
+                    return -90.0f + (c / 2000.0f) * 165.0f;
+                };
+                const FSXGaugeTex& vsiFace = (tel.panelLightsOn && g_vcGauges.vsiDialNight.srv)
+                                                 ? g_vcGauges.vsiDialNight : g_vcGauges.vsiDial;
+                if (vsiFace.srv && g_vcGauges.vsiNeedle.srv) {
+                    drawVcTex(vsiFace, 323.0f, 159.0f, 156.0f, 157.0f, litR, litG, litB, 1.0f);
+                    drawVcNeedle(g_vcGauges.vsiNeedle, vsiFace, cx, cy, 156.0f, vsiToDeg(tel.verticalSpeedFpm));
+                } else {
+                    pDial(cx, cy, rad);
+                    for (int f = -2000; f <= 2000; f += 250) pTick(cx, cy, vsiToDeg(static_cast<float>(f)), rad - ((f % 500 == 0) ? 16 : 9), rad - 4, litR, litG, litB, 0.95f);
+                    pNeedle(cx, cy, vsiToDeg(tel.verticalSpeedFpm), rad - 10, 14, 3.0f, 1, 1, 1, 1);
+                }
+            }
+            // (7) Tachometer (260,318,143,143) -> center (331.5, 389.5)
+            {
+                float cx = 331.5f, cy = 389.5f, rad = 66.0f;
+                auto rpmToDeg = [](float rpm) -> float {
+                    float c = rpm; if (c < 0.0f) c = 0.0f; if (c > 3500.0f) c = 3500.0f;
+                    return -135.0f + (c / 3500.0f) * 270.0f;
+                };
+                if (g_vcGauges.tachDial.srv && g_vcGauges.tachNeedle.srv) {
+                    drawVcTex(g_vcGauges.tachDial, 260.0f, 318.0f, 143.0f, 143.0f, litR, litG, litB, 1.0f);
+                    drawVcNeedle(g_vcGauges.tachNeedle, g_vcGauges.tachDial, cx, cy, 143.0f, rpmToDeg(tel.rpm));
+                } else {
+                    pDial(cx, cy, rad);
+                    pArc(cx, cy, rad - 10, rad - 4, rpmToDeg(2100), rpmToDeg(2700), 0.18f, 0.78f, 0.28f, 0.95f, 10);
+                    pArc(cx, cy, rad - 12, rad - 4, rpmToDeg(2700), rpmToDeg(2760), 0.95f, 0.18f, 0.15f, 1.0f, 4);
+                    for (int r = 0; r <= 3500; r += 500) pTick(cx, cy, rpmToDeg(static_cast<float>(r)), rad - 16, rad - 4, litR, litG, litB, 0.95f);
+                    pNeedle(cx, cy, rpmToDeg(tel.rpm), rad - 10, 12, 3.0f, 1, 1, 1, 1);
+                }
+            }
+            // (8) Bendix-King AP (0,321,258,77)
+            {
+                bool radioOn = (tel.masterBat != 0) && (tel.avionicsOn != 0);
+                if (g_vcGauges.bkAp.srv) {
+                    drawVcTex(g_vcGauges.bkAp, 0.0f, 321.0f, 258.0f, 77.0f, litR, litG, litB, 1.0f);
+                } else {
+                    pQuad(toX(2), toY(396), toX(256), toY(323), 0.08f, 0.08f, 0.09f, 1.0f);
+                }
+                char aBuf[8];
+                snprintf(aBuf, sizeof(aBuf), "%03d", (static_cast<int>(tel.headingBugDeg + 0.5f) % 360 + 360) % 360);
+                pStr(aBuf, 110, 344, 10, 20, radioOn ? 1.0f : 0.22f, radioOn ? 0.45f : 0.14f, radioOn ? 0.12f : 0.10f, 1.0f);
+            }
+            // (9) Flaps (88,400,78,105) & (10) Clock (0,400,86,86)
+            if (g_vcGauges.clockDial.srv) {
+                drawVcTex(g_vcGauges.clockDial, 0.0f, 400.0f, 86.0f, 86.0f, litR, litG, litB, 1.0f);
+                pStr("15:00", 19, 438, 6, 11, 0.96f, 0.20f, 0.14f, 1.0f);
+            }
+            {
+                if (g_vcGauges.flapsBg.srv) {
+                    drawVcTex(g_vcGauges.flapsBg, 88.0f, 400.0f, 78.0f, 105.0f, litR, litG, litB, 1.0f);
+                } else {
+                    pQuad(toX(92), toY(500), toX(160), toY(405), 0.10f, 0.10f, 0.12f, 1.0f);
+                    pQuad(toX(104), toY(492), toX(120), toY(414), 0.22f, 0.22f, 0.25f, 1.0f);
+                }
+                float barY = 416.0f + tel.flaps * 60.0f;
+                pQuad(toX(102), toY(barY + 14), toX(122), toY(barY), 0.95f, 0.95f, 0.95f, 1.0f);
+            }
+        }
+
+        g_ctx->IASetInputLayout(g_vc2dLayout);
+        g_ctx->VSSetShader(g_vc2dVs, nullptr, 0);
+        g_ctx->PSSetShader(g_vc2dPs, nullptr, 0);
+        UINT stride2d = sizeof(Vc2dVert), off2d = 0;
+
+        if (!tris.empty()) {
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                memcpy(m.pData, tris.data(), tris.size() * sizeof(Vc2dVert));
+                g_ctx->Unmap(g_vc2dVb, 0);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &stride2d, &off2d);
+                g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                g_ctx->Draw(static_cast<UINT>(tris.size()), 0);
+            }
+        }
+        if (!lines.empty()) {
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                memcpy(m.pData, lines.data(), lines.size() * sizeof(Vc2dVert));
+                g_ctx->Unmap(g_vc2dVb, 0);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &stride2d, &off2d);
+                g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                g_ctx->Draw(static_cast<UINT>(lines.size()), 0);
+            }
+        }
+    };
+
+    renderSheet(g_vcRtv1, 1);
+    renderSheet(g_vcRtv2, 2);
+    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    g_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+}
+
+void __cdecl G3D_SetCameraLookOffset(float yawDeg, float pitchDeg) {
+    g_camYawOffsetDeg   = yawDeg;
+    g_camPitchOffsetDeg = pitchDeg;
+}
+
+void __cdecl G3D_SetAircraftAnimState(double propRpm, double elevatorNorm, double aileronNorm,
+                                      double rudderNorm, double flapsNorm, double speedKts, int onGround) {
+    g_animPropRpm  = propRpm;
+    g_animElev     = elevatorNorm;
+    g_animAil      = aileronNorm;
+    g_animRud      = rudderNorm;
+    g_animFlaps    = flapsNorm;
+    g_animSpeedKts = speedKts;
+    g_animOnGround = (onGround != 0);
+}
+
+// Parse FSX RIFF/MDLX model from memory (MDLD -> TEXT + MATE + VERB/VERT + INDE + TRAN + SCEN + LODT/LODE/PART)
+static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const char* primaryTexDir,
+                                bool isStaticScenery,
+                                ID3D11Buffer** outVb, ID3D11Buffer** outIb, UINT* outIdxCount, float* outMinY,
+                                std::vector<ID3D11ShaderResourceView*>& outSrvs,
+                                std::vector<MdlPartBatch>& outBatches,
+                                std::vector<MdlScenNode>& outScen,
+                                std::vector<XMFLOAT4X4>& outBaseTrans,
+                                std::vector<MdlAnimStream>& outStreams,
+                                std::vector<XMMATRIX>& outNodeMats) {
+    if (!g_g3dReady || !g_dev || !rawPtr || rawBytes < 24) return -1;
+    if (memcmp(rawPtr, "RIFF", 4) != 0 || memcmp(rawPtr + 8, "MDLX", 4) != 0) return -1;
+
+    std::vector<VertexPosColor> mdlVerts;
+    std::vector<uint32_t> mdlIndices;
+    std::vector<MdlPartBatch> newBatches;
+    float mdlMinY = 1e9f;
+    if (!isStaticScenery) {
+        for (auto* srv : outSrvs) if (srv) srv->Release();
+    }
+    outSrvs.clear();
+    outBatches.clear();
+
+    std::string texDir = primaryTexDir ? primaryTexDir : "";
+    std::vector<std::string> texNames;
+
+    size_t pos = 12;
+    while (pos + 8 <= rawBytes) {
+        uint32_t csz = 0;
+        memcpy(&csz, rawPtr + pos + 4, 4);
+        if (memcmp(rawPtr + pos, "MDLD", 4) == 0) {
+            size_t p2 = pos + 8;
+            size_t mdldEnd = (pos + 8 + csz <= rawBytes) ? (pos + 8 + csz) : rawBytes;
+            const uint8_t* data = rawPtr;
+            const uint8_t* indePtr = nullptr;
+            uint32_t indeBytes = 0;
+            const uint8_t* tranPtr = nullptr;
+            uint32_t tranCount = 0;
+            const uint8_t* scenPtr = nullptr;
+            uint32_t scenCount = 0;
+            const uint8_t* amapPtr = nullptr;
+            uint32_t amapBytes = 0;
+            const uint8_t* sgalPtr = nullptr;
+            uint32_t sgalBytes = 0;
+            const uint8_t* sgvlPtr = nullptr;
+            uint32_t sgvlBytes = 0;
+            const uint8_t* vislPtr = nullptr;
+            uint32_t vislBytes = 0;
+            const uint8_t* anibPtr = nullptr;
+            uint32_t anibBytes = 0;
+            const uint8_t* lodtPtr = nullptr;
+            uint32_t lodtBytes = 0;
+            struct MateInfo { int32_t tidx; float r, g, b, a; };
+            std::vector<MateInfo> mates;
+
+            struct RawVert { float x, y, z, nx, ny, nz, u, v; };
+            std::vector<std::vector<RawVert>> verbBuffers;
+
+            while (p2 + 8 <= mdldEnd) {
+                uint32_t scsz = 0;
+                memcpy(&scsz, &data[p2 + 4], 4);
+                size_t nextP2 = p2 + 8 + scsz;
+                if (memcmp(&data[p2], "TEXT", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    size_t tp = p2 + 8, tEnd = p2 + 8 + scsz;
+                    while (tp < tEnd) {
+                        const char* nm = reinterpret_cast<const char*>(&data[tp]);
+                        size_t len = strnlen(nm, tEnd - tp);
+                        if (len > 0) {
+                            texNames.emplace_back(nm);
+                            if (nm[0] == '$') {
+                                ensure_vc_gauge_resources();
+                                if (_stricmp(nm, "$C172s_1") == 0) outSrvs.push_back(g_vcSrv1);
+                                else if (_stricmp(nm, "$C172s_2") == 0) outSrvs.push_back(g_vcSrv2);
+                                else outSrvs.push_back(g_vcSrv2 ? g_vcSrv2 : g_vcSrv1);
+                            } else if (isStaticScenery) {
+                                outSrvs.push_back(load_scenery_tex_cached(nm, texDir.c_str()));
+                            } else if (!texDir.empty()) {
+                                std::string full = texDir + nm;
+                                outSrvs.push_back(load_fsx_texture_srv(full.c_str()));
+                            } else {
+                                outSrvs.push_back(nullptr);
+                            }
+                        }
+                        tp += len + 1;
+                    }
+                } else if (memcmp(&data[p2], "MATE", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    uint32_t mc = scsz / 120;
+                    mates.resize(mc, {-1, 1.0f, 1.0f, 1.0f, 1.0f});
+                    for (uint32_t mi = 0; mi < mc; ++mi) {
+                        const uint8_t* mb = &data[p2 + 8 + mi * 120];
+                        memcpy(&mates[mi].tidx, mb + 8, 4);
+                        memcpy(&mates[mi].r, mb + 36, 16);
+                    }
+                } else if (memcmp(&data[p2], "INDE", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    indePtr = &data[p2 + 8];
+                    indeBytes = scsz;
+                } else if (memcmp(&data[p2], "TRAN", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    tranPtr = &data[p2 + 8];
+                    tranCount = scsz / 64;
+                } else if (memcmp(&data[p2], "SCEN", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    scenPtr = &data[p2 + 8];
+                    scenCount = scsz / 8;
+                } else if (memcmp(&data[p2], "AMAP", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    amapPtr = &data[p2 + 8];
+                    amapBytes = scsz;
+                } else if (memcmp(&data[p2], "SGAL", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    sgalPtr = &data[p2 + 8];
+                    sgalBytes = scsz;
+                } else if (memcmp(&data[p2], "SGVL", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    sgvlPtr = &data[p2 + 8];
+                    sgvlBytes = scsz;
+                } else if (memcmp(&data[p2], "VISL", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    vislPtr = &data[p2 + 8];
+                    vislBytes = scsz;
+                } else if (memcmp(&data[p2], "ANIB", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    anibPtr = &data[p2 + 8];
+                    anibBytes = scsz;
+                } else if (memcmp(&data[p2], "LODT", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    lodtPtr = &data[p2 + 8];
+                    lodtBytes = scsz;
+                } else if (memcmp(&data[p2], "VERB", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
+                    size_t p3 = p2 + 8;
+                    size_t vEnd = p2 + 8 + scsz;
+                    while (p3 + 8 <= vEnd) {
+                        uint32_t vsz = 0;
+                        memcpy(&vsz, &data[p3 + 4], 4);
+                        if (memcmp(&data[p3], "VERT", 4) == 0 && p3 + 8 + vsz <= vEnd) {
+                            uint32_t vc = vsz / 32;
+                            std::vector<RawVert> buf(vc);
+                            memcpy(buf.data(), &data[p3 + 8], vc * 32);
+                            verbBuffers.push_back(std::move(buf));
+                        }
+                        p3 += 8 + vsz;
+                    }
+                }
+                p2 = nextP2;
+            }
+
+            // Parse VISL visibility conditions
+            std::vector<VisCond> visConds;
+            if (vislPtr && vislBytes >= 8) {
+                size_t vp = 0;
+                while (vp + 8 <= vislBytes) {
+                    uint32_t vsz = 0;
+                    memcpy(&vsz, vislPtr + vp + 4, 4);
+                    if (vp + 8 + vsz > vislBytes) break;
+                    std::string vtxt(reinterpret_cast<const char*>(vislPtr + vp + 8), vsz);
+                    VisCond vc = VIS_ALWAYS;
+                    if (vtxt.find("LIGHT LANDING") != std::string::npos) {
+                        vc = VIS_HIDDEN;
+                    } else if (vtxt.find("PROP MAX RPM") != std::string::npos) {
+                        if (vtxt.find("6.25 >") != std::string::npos && vtxt.find("12.5 <") != std::string::npos) vc = VIS_PROP_SLOW;
+                        else if (vtxt.find("12.5 >") != std::string::npos) vc = VIS_PROP_BLUR;
+                        else if (vtxt.find("6.25 <") != std::string::npos) vc = VIS_PROP_STILL;
+                    } else if (vtxt.find("WHEEL RPM") != std::string::npos) {
+                        if (vtxt.find("if{ 1 }") != std::string::npos) vc = VIS_WHEEL_BLUR;
+                        else if (vtxt.find("if{ 0 }") != std::string::npos) vc = VIS_WHEEL_STILL;
+                    }
+                    visConds.push_back(vc);
+                    vp += 8 + vsz;
+                }
+            }
+
+            // Parse ANIB (RIFF -> XANL -> XANI -> XAPS + XANS -> XANK)
+            outStreams.clear();
+            if (anibPtr && anibBytes > 12 && memcmp(anibPtr, "RIFF", 4) == 0) {
+                uint32_t rsz = 0;
+                memcpy(&rsz, anibPtr + 4, 4);
+                size_t ap = 8;
+                size_t aEnd = (8 + rsz <= anibBytes) ? (8 + rsz) : anibBytes;
+                while (ap + 8 <= aEnd) {
+                    uint32_t lsz = 0;
+                    memcpy(&lsz, anibPtr + ap + 4, 4);
+                    if (memcmp(anibPtr + ap, "XANL", 4) == 0 && ap + 8 + lsz <= aEnd) {
+                        size_t ip = ap + 8;
+                        size_t iEnd = ap + 8 + lsz;
+                        while (ip + 8 <= iEnd) {
+                            uint32_t isz = 0;
+                            memcpy(&isz, anibPtr + ip + 4, 4);
+                            if (memcmp(anibPtr + ip, "XANI", 4) == 0 && ip + 8 + isz <= iEnd && isz > 20) {
+                                const uint8_t* xb = anibPtr + ip + 8;
+                                float animLen = 100.0f;
+                                memcpy(&animLen, xb + 16, 4);
+                                AnimChannel ch = ANIM_NONE;
+                                std::string xstr(reinterpret_cast<const char*>(xb), isz);
+                                if (xstr.find("PROP ROTATION ANGLE") != std::string::npos) ch = ANIM_PROP;
+                                else if (xstr.find("ELEVATOR DEFLECTION PCT") != std::string::npos) ch = ANIM_ELEVATOR;
+                                else if (xstr.find("AILERON LEFT DEFLECTION PCT") != std::string::npos) ch = ANIM_AILERON_L;
+                                else if (xstr.find("AILERON RIGHT DEFLECTION PCT") != std::string::npos) ch = ANIM_AILERON_R;
+                                else if (xstr.find("RUDDER DEFLECTION PCT") != std::string::npos) ch = ANIM_RUDDER;
+                                else if (xstr.find("TRAILING EDGE FLAPS") != std::string::npos) ch = ANIM_FLAPS;
+                                else if (xstr.find("WHEEL ROTATION ANGLE") != std::string::npos) ch = ANIM_WHEEL;
+                                else if (xstr.find("GEAR CENTER STEER ANGLE") != std::string::npos) ch = ANIM_STEER;
+                                else if (xstr.find("YOKE X POSITION") != std::string::npos) ch = ANIM_YOKE_X;
+                                else if (xstr.find("YOKE Y POSITION") != std::string::npos) ch = ANIM_YOKE_Y;
+                                else if (xstr.find("RUDDER PEDAL POSITION") != std::string::npos) ch = ANIM_RUDDER_PEDAL;
+                                else if (xstr.find("THROTTLE LEVER POSITION") != std::string::npos) ch = ANIM_THROTTLE;
+                                else if (xstr.find("FLAPS HANDLE PERCENT") != std::string::npos) ch = ANIM_FLAPS_HANDLE;
+
+                                size_t sp = 20;
+                                while (sp + 8 <= isz) {
+                                    if (memcmp(xb + sp, "XANS", 4) == 0) {
+                                        uint32_t ssz = 0;
+                                        memcpy(&ssz, xb + sp + 4, 4);
+                                        if (sp + 8 + ssz <= isz && ssz >= 12) {
+                                            uint32_t stype = 0, sid = 0;
+                                            float slen = animLen;
+                                            memcpy(&stype, xb + sp + 8, 4);
+                                            memcpy(&sid, xb + sp + 12, 4);
+                                            memcpy(&slen, xb + sp + 16, 4);
+                                            if (sid < 2048) {
+                                                if (sid >= outStreams.size()) outStreams.resize(sid + 1);
+                                                auto& st = outStreams[sid];
+                                                st.channel = ch;
+                                                st.length = (slen > 0.0f) ? slen : 100.0f;
+                                                size_t kp = sp + 20;
+                                                size_t kEnd = sp + 8 + ssz;
+                                                while (kp + 8 <= kEnd) {
+                                                    uint32_t ksz = 0;
+                                                    memcpy(&ksz, xb + kp + 4, 4);
+                                                    if (memcmp(xb + kp, "XANK", 4) == 0 && kp + 8 + ksz <= kEnd && ksz >= 5) {
+                                                        uint8_t kt = xb[kp + 8];
+                                                        float ktTime = 0.0f;
+                                                        memcpy(&ktTime, xb + kp + 9, 4);
+                                                        if (kt == 4 && ksz >= 21) {
+                                                            MdlRotKey rk = {ktTime, 0, 0, 0, 1};
+                                                            memcpy(&rk.qx, xb + kp + 13, 16);
+                                                            st.rotKeys.push_back(rk);
+                                                        } else if (kt == 3 && ksz >= 17) {
+                                                            MdlTransKey tk = {ktTime, 0, 0, 0};
+                                                            memcpy(&tk.x, xb + kp + 13, 12);
+                                                            st.transKeys.push_back(tk);
+                                                        }
+                                                    }
+                                                    kp += 8 + ksz;
+                                                }
+                                            }
+                                            sp += 8 + ssz;
+                                            continue;
+                                        }
+                                    }
+                                    ++sp;
+                                }
+                            }
+                            ip += 8 + isz;
+                        }
+                    }
+                    ap += 8 + lsz;
+                }
+            }
+
+            // Compute accumulated scenegraph node transforms and store hierarchy
+            uint32_t maxNodes = (scenCount > tranCount) ? scenCount : tranCount;
+            if (maxNodes == 0) maxNodes = 1;
+            std::vector<XMMATRIX> nodeMats(maxNodes, XMMatrixIdentity());
+            outBaseTrans.resize(tranCount);
+            for (uint32_t i = 0; i < tranCount; ++i) {
+                memcpy(&outBaseTrans[i], tranPtr + i * 64, 64);
+            }
+            outScen.assign(maxNodes, MdlScenNode{});
+            outNodeMats.assign(maxNodes, XMMatrixIdentity());
+            if (tranPtr && tranCount > 0) {
+                auto loadTran = [&](uint32_t idx) -> XMMATRIX {
+                    if (idx >= tranCount) return XMMatrixIdentity();
+                    return XMLoadFloat4x4(&outBaseTrans[idx]);
+                };
+                if (scenPtr && scenCount > 0) {
+                    struct ScenNode { int16_t child, peer, amap, pad; };
+                    std::vector<bool> visited(maxNodes, false);
+                    auto walk = [&](auto& self, int32_t idx, XMMATRIX parentMat) -> void {
+                        if (idx < 0 || static_cast<uint32_t>(idx) >= scenCount) return;
+                        ScenNode sn;
+                        memcpy(&sn, scenPtr + idx * 8, 8);
+                        XMMATRIX curMat = parentMat;
+                        if (static_cast<uint32_t>(idx) < maxNodes && !visited[idx]) {
+                            visited[idx] = true;
+                            uint32_t tranIdx = static_cast<uint32_t>(idx);
+                            if (amapPtr && sn.amap >= 0 && static_cast<uint32_t>(sn.amap) + 8 <= amapBytes) {
+                                int32_t mappedIdx = 0;
+                                memcpy(&mappedIdx, amapPtr + sn.amap + 4, 4);
+                                if (mappedIdx >= 0) tranIdx = static_cast<uint32_t>(mappedIdx);
+                            }
+                            outScen[idx].child = sn.child;
+                            outScen[idx].peer  = sn.peer;
+                            outScen[idx].tranIdx = tranIdx;
+                            if (sgalPtr && static_cast<uint32_t>(idx) * 2 + 2 <= sgalBytes) {
+                                memcpy(&outScen[idx].streamId, sgalPtr + idx * 2, 2);
+                            }
+                            if (sgvlPtr && static_cast<uint32_t>(idx) * 2 + 2 <= sgvlBytes) {
+                                int16_t vidx = -1;
+                                memcpy(&vidx, sgvlPtr + idx * 2, 2);
+                                if (vidx >= 0 && static_cast<size_t>(vidx) < visConds.size()) {
+                                    outScen[idx].vis = visConds[static_cast<size_t>(vidx)];
+                                }
+                            }
+                            curMat = loadTran(tranIdx) * parentMat;
+                            nodeMats[idx] = curMat;
+                            outNodeMats[idx] = curMat;
+                        }
+                        self(self, sn.child, curMat);
+                        self(self, sn.peer, parentMat);
+                    };
+                    walk(walk, 0, XMMatrixIdentity());
+                } else {
+                    for (uint32_t i = 0; i < tranCount; ++i) {
+                        nodeMats[i] = loadTran(i);
+                        outNodeMats[i] = nodeMats[i];
+                    }
+                }
+            }
+
+            // Find highest-detail LODE in LODT and assemble all its PARTs
+            if (lodtPtr && indePtr && !verbBuffers.empty()) {
+                const uint8_t* bestLode = nullptr;
+                uint32_t bestLodeBytes = 0;
+                uint32_t bestLodVal = 0;
+                size_t lp = 0;
+                while (lp + 8 <= lodtBytes) {
+                    uint32_t lsz = 0;
+                    memcpy(&lsz, lodtPtr + lp + 4, 4);
+                    if (memcmp(lodtPtr + lp, "LODE", 4) == 0 && lp + 8 + lsz <= lodtBytes && lsz >= 4) {
+                        uint32_t lodVal = 0;
+                        memcpy(&lodVal, lodtPtr + lp + 8, 4);
+                        if (lodVal >= bestLodVal) {
+                            bestLodVal = lodVal;
+                            bestLode = lodtPtr + lp + 12;
+                            bestLodeBytes = lsz - 4;
+                        }
+                    }
+                    lp += 8 + lsz;
+                }
+
+                if (bestLode) {
+                    uint32_t totalInde = indeBytes / 2;
+                    size_t pp = 0;
+                    while (pp + 8 <= bestLodeBytes) {
+                        uint32_t psz = 0;
+                        memcpy(&psz, bestLode + pp + 4, 4);
+                        if (memcmp(bestLode + pp, "PART", 4) == 0 && psz >= 32 && pp + 8 + psz <= bestLodeBytes) {
+                            uint32_t pv[8] = {};
+                            memcpy(pv, bestLode + pp + 8, 32);
+                            uint32_t type = pv[0], nodeIdx = pv[1], mateIdx = pv[2], verbIdx = pv[3];
+                            uint32_t vertOff = pv[4], vertCnt = pv[5], indeOff = pv[6], indeCnt = pv[7];
+                            if (type == 1 && verbIdx < verbBuffers.size() && indeOff + indeCnt <= totalInde) {
+                                const auto& vb = verbBuffers[verbIdx];
+                                XMMATRIX m = (nodeIdx < nodeMats.size()) ? nodeMats[nodeIdx] : XMMatrixIdentity();
+                                uint32_t baseVertex = static_cast<uint32_t>(mdlVerts.size());
+                                ID3D11ShaderResourceView* partSrv = nullptr;
+                                float cr = 0.96f, cg = 0.96f, cb = 0.96f, ca = 1.0f;
+                                bool partAlpha = false;
+                                bool partClip  = false;
+                                if (mateIdx < mates.size()) {
+                                    const auto& mi = mates[mateIdx];
+                                    if (mi.tidx >= 0 && static_cast<size_t>(mi.tidx) < outSrvs.size()) {
+                                        partSrv = outSrvs[static_cast<size_t>(mi.tidx)];
+                                    }
+                                    if (mi.a > 0.01f && mi.a < 0.99f) {
+                                        // Tinted translucent glass (e.g. C172 windshield & windows)
+                                        cr = (mi.r * 1.8f > 0.25f) ? mi.r * 1.8f : 0.25f;
+                                        cg = (mi.g * 1.8f > 0.40f) ? mi.g * 1.8f : 0.40f;
+                                        cb = (mi.b * 1.8f > 0.45f) ? mi.b * 1.8f : 0.45f;
+                                        ca = mi.a;
+                                        partAlpha = true;
+                                    } else if (!isStaticScenery && (mi.tidx == 5 || mi.tidx == 8)) {
+                                        partAlpha = true;
+                                    }
+                                    if (isStaticScenery && mi.tidx >= 0 && static_cast<size_t>(mi.tidx) < texNames.size()) {
+                                        std::string upperNm = texNames[static_cast<size_t>(mi.tidx)];
+                                        for (char& ch : upperNm) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
+                                        if (upperNm.find("_ALPHA") != std::string::npos || upperNm.find("FENCE") != std::string::npos) {
+                                            partClip = true;
+                                        }
+                                    }
+                                }
+
+                                // Use neutral white shading when textured so real C172_T.dds livery shows cleanly
+                                if (!partSrv && !partAlpha && !isStaticScenery) {
+                                    if (mateIdx == 2 || mateIdx == 5) { cr = 0.16f; cg = 0.22f; cb = 0.30f; }
+                                    else if (mateIdx == 4 || mateIdx == 6) { cr = 0.20f; cg = 0.20f; cb = 0.22f; }
+                                    else if (mateIdx == 3 || mateIdx == 7) { cr = 0.14f; cg = 0.24f; cb = 0.45f; }
+                                } else if (isStaticScenery && !partSrv && mateIdx < mates.size()) {
+                                    cr = mates[mateIdx].r; cg = mates[mateIdx].g; cb = mates[mateIdx].b;
+                                }
+
+                                for (uint32_t vi = 0; vi < vertCnt && (vertOff + vi) < vb.size(); ++vi) {
+                                    const RawVert& rv = vb[vertOff + vi];
+                                    XMVECTOR pWorld = XMVector3TransformCoord(XMVectorSet(rv.x, rv.y, rv.z, 1.0f), m);
+                                    XMFLOAT3 pfWorld;
+                                    XMStoreFloat3(&pfWorld, pWorld);
+                                    if (pfWorld.y < mdlMinY) mdlMinY = pfWorld.y;
+                                    float vx = rv.x, vy = rv.y, vz = rv.z;
+                                    float nx = rv.nx, ny = rv.ny, nz = rv.nz;
+                                    if (isStaticScenery) {
+                                        vx = pfWorld.x; vy = pfWorld.y; vz = pfWorld.z;
+                                        XMVECTOR nWorld = XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(rv.nx, rv.ny, rv.nz, 0.0f), m));
+                                        XMFLOAT3 nf; XMStoreFloat3(&nf, nWorld);
+                                        nx = nf.x; ny = nf.y; nz = nf.z;
+                                    }
+                                    float ndotl = nx * 0.4f + ny * 0.8f + nz * 0.4f;
+                                    float shade = 0.62f + 0.38f * (ndotl > 0.0f ? ndotl : 0.0f);
+                                    mdlVerts.push_back({vx, vy, vz, cr * shade, cg * shade, cb * shade, ca, rv.u, rv.v});
+                                }
+                                UINT startIdx = static_cast<UINT>(mdlIndices.size());
+                                for (uint32_t ii = 0; ii + 2 < indeCnt; ii += 3) {
+                                    uint16_t i0 = 0, i1 = 0, i2 = 0;
+                                    memcpy(&i0, indePtr + (indeOff + ii) * 2, 2);
+                                    memcpy(&i1, indePtr + (indeOff + ii + 1) * 2, 2);
+                                    memcpy(&i2, indePtr + (indeOff + ii + 2) * 2, 2);
+                                    if (i0 < vertCnt && i1 < vertCnt && i2 < vertCnt) {
+                                        mdlIndices.push_back(baseVertex + i0);
+                                        mdlIndices.push_back(baseVertex + i1);
+                                        mdlIndices.push_back(baseVertex + i2);
+                                    }
+                                }
+                                UINT addedIdx = static_cast<UINT>(mdlIndices.size()) - startIdx;
+                                if (addedIdx > 0) {
+                                    VisCond vcond = (!isStaticScenery && nodeIdx < outScen.size()) ? outScen[nodeIdx].vis : VIS_ALWAYS;
+                                    if (vcond == VIS_PROP_BLUR || vcond == VIS_PROP_SLOW) partAlpha = true;
+                                    newBatches.push_back({startIdx, addedIdx, partSrv, isStaticScenery ? 0u : nodeIdx, vcond, partAlpha, partClip});
+                                }
+                            }
+                        }
+                        pp += 8 + psz;
+                    }
+                }
+            }
+            break;
+        }
+        pos += 8 + csz;
+    }
+
+    if (mdlVerts.empty() || mdlIndices.empty()) return -1;
+
+    if (*outVb) { (*outVb)->Release(); *outVb = nullptr; }
+    if (*outIb) { (*outIb)->Release(); *outIb = nullptr; }
+
+    D3D11_BUFFER_DESC vbd = {};
+    vbd.ByteWidth = static_cast<UINT>(mdlVerts.size() * sizeof(VertexPosColor));
+    vbd.Usage = D3D11_USAGE_IMMUTABLE;
+    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA vInit = {mdlVerts.data(), 0, 0};
+    if (FAILED(g_dev->CreateBuffer(&vbd, &vInit, outVb))) return -1;
+
+    D3D11_BUFFER_DESC ibd = {};
+    ibd.ByteWidth = static_cast<UINT>(mdlIndices.size() * sizeof(uint32_t));
+    ibd.Usage = D3D11_USAGE_IMMUTABLE;
+    ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA iInit = {mdlIndices.data(), 0, 0};
+    if (FAILED(g_dev->CreateBuffer(&ibd, &iInit, outIb))) return -1;
+
+    outBatches = std::move(newBatches);
+    *outIdxCount = static_cast<UINT>(mdlIndices.size());
+    if (outMinY && mdlMinY < 1e8f) *outMinY = mdlMinY;
+    return static_cast<int>(*outIdxCount / 3);
+}
+
+int __cdecl G3D_LoadAircraftMDL(const char* mdlPath) {
+    if (!mdlPath) return -1;
+    FILE* f = fopen(mdlPath, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); long fsize = ftell(f); fseek(f, 0, SEEK_SET);
+    if (fsize < 24) { fclose(f); return -1; }
+    std::vector<uint8_t> data(static_cast<size_t>(fsize));
+    fread(data.data(), 1, data.size(), f);
+    fclose(f);
+    std::string mp(mdlPath), texDir;
+    size_t s1 = mp.find_last_of("\\/");
+    if (s1 != std::string::npos) { size_t s2 = mp.find_last_of("\\/", s1 - 1); if (s2 != std::string::npos) texDir = mp.substr(0, s2 + 1) + "texture\\"; }
+    return load_mdl_from_buffer(data.data(), data.size(), texDir.c_str(), false,
+                                &g_mdlVb, &g_mdlIb, &g_mdlIdxCount, &g_mdlMinY,
+                                g_mdlSrvs, g_mdlBatches, g_mdlScen, g_mdlBaseTrans, g_mdlStreams, g_mdlNodeMats);
+}
+
+int __cdecl G3D_LoadCockpitMDL(const char* mdlPath) {
+    if (!mdlPath) return -1;
+    FILE* f = fopen(mdlPath, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); long fsize = ftell(f); fseek(f, 0, SEEK_SET);
+    if (fsize < 24) { fclose(f); return -1; }
+    std::vector<uint8_t> data(static_cast<size_t>(fsize));
+    fread(data.data(), 1, data.size(), f);
+    fclose(f);
+    std::string mp(mdlPath), texDir;
+    size_t s1 = mp.find_last_of("\\/");
+    if (s1 != std::string::npos) { size_t s2 = mp.find_last_of("\\/", s1 - 1); if (s2 != std::string::npos) texDir = mp.substr(0, s2 + 1) + "texture\\"; }
+    return load_mdl_from_buffer(data.data(), data.size(), texDir.c_str(), false,
+                                &g_vcVb, &g_vcIb, &g_vcIdxCount, nullptr,
+                                g_vcSrvs, g_vcBatches, g_vcScen, g_vcBaseTrans, g_vcStreams, g_vcNodeMats);
+}
+
+int __cdecl G3D_RegisterStaticMDL(const uint8_t guid[16], const void* mdlBytes, uint32_t size, const char* primaryTexDir) {
+    if (!guid || !mdlBytes || size < 24 || !g_g3dReady || !g_dev) return -1;
+    std::string gkey(reinterpret_cast<const char*>(guid), 16);
+    if (g_staticMdlAssets.count(gkey)) return 0;
+
+    StaticMdlAsset asset = {};
+    std::vector<MdlScenNode>   tmpScen;
+    std::vector<XMFLOAT4X4>    tmpBase;
+    std::vector<MdlAnimStream> tmpStreams;
+    std::vector<XMMATRIX>      tmpNodeMats;
+    int tris = load_mdl_from_buffer(static_cast<const uint8_t*>(mdlBytes), size, primaryTexDir, true,
+                                    &asset.vb, &asset.ib, &asset.idxCount, nullptr,
+                                    asset.srvs, asset.batches, tmpScen, tmpBase, tmpStreams, tmpNodeMats);
+    if (tris < 0) return -1;
+    g_staticMdlAssets[gkey] = std::move(asset);
+    return 0;
+}
+
+void __cdecl G3D_AddStaticMDLPlacement(const uint8_t guid[16], float wx, float wy, float wz,
+                                       float pitchDeg, float bankDeg, float headingDeg, float scale) {
+    if (!guid) return;
+    std::string gkey(reinterpret_cast<const char*>(guid), 16);
+    if (!g_staticMdlAssets.count(gkey)) return;
+    g_staticMdlPlacements.push_back({gkey, wx, wy, wz, pitchDeg, bankDeg, headingDeg, (scale > 0.01f ? scale : 1.0f)});
+}
+
+int __cdecl G3D_RenderFrame(void) {
+    if (!g_g3dReady || !g_ctx || !g_terrainVb || !g_terrainIb || !g_cb) return -1;
+    update_terrain_grid_around_camera();
+
+    float groundH = terrain_height(g_mdlX, g_mdlZ);
+    float minDrawY = groundH + 0.68f - g_mdlMinY;
+    float mdlDrawY = (g_mdlY < minDrawY) ? minDrawY : g_mdlY;
+
+    const float kDegToRad = 3.14159265f / 180.0f;
+    const float pitchRad = (-g_pitchDeg + g_camPitchOffsetDeg) * kDegToRad;
+    const float yawRad   = (g_headingDeg + g_camYawOffsetDeg) * kDegToRad;
+    const float rollRad  = -g_bankDeg * kDegToRad;
+
+    XMMATRIX rot = XMMatrixRotationRollPitchYaw(pitchRad, yawRad, rollRad);
+    XMVECTOR fwd = XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), rot);
+    XMVECTOR up  = XMVector3TransformNormal(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), rot);
+    XMVECTOR eye = XMVectorSet(g_camX, g_camAlt, g_camZ, 1.0f);
+    XMMATRIX mdlWorld = XMMatrixRotationRollPitchYaw(-g_mdlPitch * kDegToRad, g_mdlHeading * kDegToRad, -g_mdlBank * kDegToRad)
+                      * XMMatrixTranslation(g_mdlX, mdlDrawY, g_mdlZ);
+    if (g_cockpitMode == 0 && g_chaseCam && g_mdlVb && g_mdlIb && g_mdlIdxCount > 0) {
+        // 3rd-person chase / orbit camera around the user's Cessna 172
+        XMMATRIX chaseRot = XMMatrixRotationRollPitchYaw((-g_mdlPitch + g_camPitchOffsetDeg) * kDegToRad,
+                                                       (g_mdlHeading + g_camYawOffsetDeg) * kDegToRad, 0.0f);
+        XMVECTOR chaseFwd = XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), chaseRot);
+        XMVECTOR planePos = XMVectorSet(g_mdlX, mdlDrawY, g_mdlZ, 1.0f);
+        eye = planePos - chaseFwd * 15.0f + XMVectorSet(0.0f, 4.0f, 0.0f, 0.0f);
+        if (fabsf(g_camYawOffsetDeg) > 0.1f || fabsf(g_camPitchOffsetDeg) > 0.1f) {
+            fwd = XMVector3Normalize(planePos + XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f) - eye);
+        } else {
+            fwd = XMVector3Normalize(planePos + chaseFwd * 20.0f - eye);
+        }
+        up  = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    } else if (g_cockpitMode == 1) {
+        // 3D Virtual Cockpit pilot eyepoint inside Cessna172SP_interior.mdl
+        eye = XMVector3TransformCoord(XMVectorSet(-0.26f, 0.55f, 0.10f, 1.0f), mdlWorld);
+        XMMATRIX headLook = XMMatrixRotationRollPitchYaw(g_camPitchOffsetDeg * kDegToRad, g_camYawOffsetDeg * kDegToRad, 0.0f) * mdlWorld;
+        fwd = XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), headLook));
+        up  = XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), headLook));
+    }
+
+    XMMATRIX view = XMMatrixLookToLH(eye, fwd, up);
+    XMMATRIX proj = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, 16.0f / 9.0f, 2.0f, 32000.0f);
+
+    FSX_SkyState skyState = {-0.55, 0.65, -0.52, 22000.0, 0.35, 220.0, 8.0, 15.0};
+    if (g_pGetSky) g_pGetSky(&skyState);
+
+    // Advance world clock for animated water & cloud drift
+    static LARGE_INTEGER s_prevClock = {};
+    static double        s_clockFreq = 0.0;
+    LARGE_INTEGER curClock = {};
+    QueryPerformanceCounter(&curClock);
+    if (s_clockFreq <= 0.0) {
+        LARGE_INTEGER fq = {};
+        QueryPerformanceFrequency(&fq);
+        s_clockFreq = static_cast<double>(fq.QuadPart);
+        s_prevClock = curClock;
+    }
+    double frameDt = static_cast<double>(curClock.QuadPart - s_prevClock.QuadPart) / s_clockFreq;
+    s_prevClock = curClock;
+    if (frameDt < 0.0 || frameDt > 0.1) frameDt = 1.0 / 60.0;
+    g_worldTimeSec += frameDt;
+
+    float visM = static_cast<float>(skyState.visibilityMeters);
+    if (visM < 4000.0f) visM = 4000.0f;
+    float fogStart = visM * 0.45f;
+    float fogRange = visM * 0.85f;
+
+    float sunY = static_cast<float>(skyState.sunDirY);
+    float dayT = (sunY + 0.12f) / 0.37f;
+    if (dayT < 0.0f) dayT = 0.0f; else if (dayT > 1.0f) dayT = 1.0f;
+    float duskT = 1.0f - fabsf(sunY - 0.02f) * 6.0f;
+    if (duskT < 0.0f) duskT = 0.0f;
+    float fogR = 0.025f + (0.55f - 0.025f) * dayT + 0.38f * duskT;
+    float fogG = 0.040f + (0.71f - 0.040f) * dayT + 0.10f * duskT;
+    float fogB = 0.080f + (0.88f - 0.080f) * dayT - 0.12f * duskT;
+    if (fogR > 1.0f) fogR = 1.0f;
+    if (fogG > 1.0f) fogG = 1.0f;
+    if (fogB < 0.02f) fogB = 0.02f;
+
+    FrameConstants fc = {};
+    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+    XMStoreFloat4(&fc.camPos, eye);
+    fc.camPos.w   = static_cast<float>(g_worldTimeSec);
+    fc.texFlags   = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+    fc.sunDir     = XMFLOAT4(static_cast<float>(skyState.sunDirX), sunY, static_cast<float>(skyState.sunDirZ), fogRange);
+    fc.fogColor   = XMFLOAT4(fogR, fogG, fogB, fogStart);
+    fc.windParams = XMFLOAT4(static_cast<float>(skyState.windDirDeg * kDegToRad), static_cast<float>(skyState.windSpeedKts), 0.0f, 0.0f);
+    fc.terrainRect = XMFLOAT4(g_terrainBaseX, g_terrainBaseZ, g_terrainInvSpan, g_hasWaterMask ? 1.0f : 0.0f);
+    XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+
+    UINT stride = sizeof(VertexPosColor);
+    UINT offset = 0;
+    g_ctx->IASetInputLayout(g_layout);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->VSSetShader(g_vs, nullptr, 0);
+    g_ctx->VSSetConstantBuffers(0, 1, &g_cb);
+    g_ctx->PSSetShader(g_ps, nullptr, 0);
+    g_ctx->PSSetConstantBuffers(0, 1, &g_cb);
+    if (g_texSamp) g_ctx->PSSetSamplers(0, 1, &g_texSamp);
+    if (g_clampSamp) g_ctx->PSSetSamplers(1, 1, &g_clampSamp);
+    ID3D11ShaderResourceView* waterSrvs[7] = {g_waterTexSrv, g_waterTex2Srv, g_waterTex3Srv, g_waterDetSrv, g_waterCapSrv, g_waterMaskSrv, g_detTexSrv};
+    g_ctx->PSSetShaderResources(4, 7, waterSrvs);
+
+    // Bucket 0a: Sky Dome (sun disc, Rayleigh horizon gradient, FSX sky texture)
+    if (g_skyVb && g_skyVertCount > 0) {
+        XMFLOAT3 eyePos = {};
+        XMStoreFloat3(&eyePos, eye);
+        XMMATRIX skyWorld = XMMatrixTranslation(eyePos.x, eyePos.y - 400.0f, eyePos.z);
+        XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(skyWorld * view * proj));
+        fc.texFlags = XMFLOAT4(g_skyTexSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f);
+        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+        g_ctx->OMSetDepthStencilState(g_dsHud, 0);
+        if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
+        if (g_skyTexSrv) g_ctx->PSSetShaderResources(0, 1, &g_skyTexSrv);
+        g_ctx->IASetVertexBuffers(0, 1, &g_skyVb, &stride, &offset);
+        g_ctx->Draw(g_skyVertCount, 0);
+
+        XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+        fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+    }
+
+    g_ctx->RSSetState(g_rsSolid);
+    g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+
+    // Bucket 0: 3D Perspective Terrain Mesh (1-to-1 FSX landclass World BMP textures with smooth 4-corner blending)
+    g_ctx->IASetVertexBuffers(0, 1, &g_terrainVb, &stride, &offset);
+    g_ctx->IASetIndexBuffer(g_terrainIb, DXGI_FORMAT_R32_UINT, 0);
+    if (!g_terrainBatches.empty()) {
+        bool lastBlended = false;
+        for (const auto& b : g_terrainBatches) {
+            if (b.blended != lastBlended) {
+                fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, b.blended ? 1.0f : 0.0f, 0.0f, 0.0f);
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                lastBlended = b.blended;
+            }
+            if (b.blended) {
+                g_ctx->PSSetShaderResources(0, 4, b.srv);
+            } else if (b.srv[0]) {
+                g_ctx->PSSetShaderResources(0, 1, &b.srv[0]);
+            }
+            g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
+            ++g_bucketDraws[BUCKET_TERRAIN];
+        }
+        if (lastBlended || fc.terrainRect.w > 0.5f) {
+            fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+            fc.terrainRect.w = 0.0f;
+            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+        }
+    } else {
+        if (g_terrainSrv) g_ctx->PSSetShaderResources(0, 1, &g_terrainSrv);
+        g_ctx->DrawIndexed(g_terrainIdxCount, 0, 0);
+        ++g_bucketDraws[BUCKET_TERRAIN];
+        if (fc.terrainRect.w > 0.5f) {
+            fc.terrainRect.w = 0.0f;
+            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+        }
+    }
+
+    // Bucket 0b: FSX Airport Background Polygons (lclookup Airport-remapped texture)
+    if (!g_apBgVerts.empty() && g_apBgVb) {
+        if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
+        if (g_apBgDirty) {
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            if (SUCCEEDED(g_ctx->Map(g_apBgVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                memcpy(mapped.pData, g_apBgVerts.data(), g_apBgVerts.size() * sizeof(VertexPosColor));
+                g_ctx->Unmap(g_apBgVb, 0);
+                g_apBgDirty = false;
+            }
+        }
+        g_ctx->IASetVertexBuffers(0, 1, &g_apBgVb, &stride, &offset);
+        for (const auto& b : g_apBgBatches) {
+            if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+            g_ctx->Draw(b.vertexCount, b.startVertex);
+            ++g_bucketDraws[BUCKET_TERRAIN];
+        }
+    }
+
+    // Bucket 0c: FSX CVX Vector Roads, Highways, Railroads & Streams
+    if (!g_vecStrips.empty() && g_vecVb) {
+        if (g_vecDirty) {
+            g_vecDrawList.clear();
+            std::vector<VertexPosColor> flatVec;
+            for (const auto& kv : g_vecStrips) {
+                if (kv.second.empty()) continue;
+                UINT startV = static_cast<UINT>(flatVec.size());
+                UINT avail = (startV < kMaxVecVerts) ? (kMaxVecVerts - startV) : 0;
+                UINT take = static_cast<UINT>(kv.second.size());
+                if (take > avail) take = avail;
+                if (take == 0) break;
+                flatVec.insert(flatVec.end(), kv.second.begin(), kv.second.begin() + take);
+                ID3D11ShaderResourceView* srv = load_scenery_tex_cached(kv.first.c_str(), nullptr);
+                if (!srv) srv = g_roadTexSrv;
+                g_vecDrawList.push_back({srv, startV, take});
+            }
+            if (!flatVec.empty()) {
+                D3D11_MAPPED_SUBRESOURCE mapped = {};
+                if (SUCCEEDED(g_ctx->Map(g_vecVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                    memcpy(mapped.pData, flatVec.data(), flatVec.size() * sizeof(VertexPosColor));
+                    g_ctx->Unmap(g_vecVb, 0);
+                }
+            }
+            g_vecDirty = false;
+        }
+        if (!g_vecDrawList.empty()) {
+            if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
+            g_ctx->IASetVertexBuffers(0, 1, &g_vecVb, &stride, &offset);
+            for (const auto& b : g_vecDrawList) {
+                fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                g_ctx->Draw(b.vertexCount, b.startVertex);
+                ++g_bucketDraws[BUCKET_TERRAIN];
+            }
+        }
+    }
+
+    // Bucket 1: Real BGL Runways, Taxiways, Aprons, Roads, Buildings & Markings
+    if ((!g_roadSurfVerts.empty() || !g_rwySurfVerts.empty() || !g_taxiSurfVerts.empty() ||
+         !g_apronSurfVerts.empty() || !g_runwayVerts.empty() || !g_bldgSurfVerts.empty() ||
+         !g_bldgRoofVerts.empty() || !g_rwyMarkVerts.empty() || !g_taxiMarkVerts.empty() ||
+         !g_parkVerts.empty() || !g_lightVerts.empty() || !g_markingVerts.empty()) && g_runwayVb) {
+        if (g_runwayDirty) {
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            if (SUCCEEDED(g_ctx->Map(g_runwayVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                auto* dst = static_cast<VertexPosColor*>(mapped.pData);
+                UINT posV = 0;
+                auto appendV = [&](const std::vector<VertexPosColor>& v) {
+                    UINT n = static_cast<UINT>(v.size());
+                    if (posV + n > kMaxRunwayVerts) n = (posV < kMaxRunwayVerts) ? (kMaxRunwayVerts - posV) : 0;
+                    if (n > 0) memcpy(dst + posV, v.data(), n * sizeof(VertexPosColor));
+                    posV += n;
+                };
+                appendV(g_roadSurfVerts);
+                appendV(g_rwySurfVerts);
+                appendV(g_taxiSurfVerts);
+                appendV(g_apronSurfVerts);
+                appendV(g_runwayVerts);
+                appendV(g_bldgSurfVerts);
+                appendV(g_bldgRoofVerts);
+                appendV(g_rwyMarkVerts);
+                appendV(g_taxiMarkVerts);
+                appendV(g_parkVerts);
+                appendV(g_lightVerts);
+                appendV(g_markingVerts);
+                g_ctx->Unmap(g_runwayVb, 0);
+                g_runwayDirty = false;
+            }
+        }
+        g_ctx->IASetVertexBuffers(0, 1, &g_runwayVb, &stride, &offset);
+        UINT curOff = 0;
+        auto drawSurf = [&](const std::vector<VertexPosColor>& v, ID3D11ShaderResourceView* srv, ID3D11RasterizerState* rs, float modeW = 0.0f, float bldgWin = 0.0f) {
+            UINT n = static_cast<UINT>(v.size());
+            if (n == 0) return;
+            if (rs) g_ctx->RSSetState(rs);
+            fc.texFlags = XMFLOAT4(srv ? 1.0f : 0.0f, 0.0f, 0.0f, modeW);
+            fc.windParams.z = bldgWin;
+            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+            if (srv) g_ctx->PSSetShaderResources(0, 1, &srv);
+            g_ctx->Draw(n, curOff);
+            curOff += n;
+        };
+        drawSurf(g_roadSurfVerts,  g_roadTexSrv,  g_rsRunway);
+        drawSurf(g_rwySurfVerts,   g_rwyTexSrv,   g_rsRunway);
+        drawSurf(g_taxiSurfVerts,  g_taxiTexSrv,  g_rsRunway);
+        drawSurf(g_apronSurfVerts, g_apronTexSrv, g_rsRunway);
+        drawSurf(g_runwayVerts,    nullptr,       g_rsRunway);
+        drawSurf(g_bldgSurfVerts,  g_bldgTexSrv,  g_rsSolid, 0.0f, 1.0f);
+        drawSurf(g_bldgRoofVerts,  g_roofTexSrv,  g_rsSolid);
+        fc.windParams.z = 0.0f;
+        if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+        drawSurf(g_rwyMarkVerts,   g_rwyMarkTexSrv,  g_rsMarkings);
+        drawSurf(g_taxiMarkVerts,  g_taxiMarkTexSrv, g_rsMarkings);
+        drawSurf(g_parkVerts,      g_parkTexSrv,     g_rsMarkings);
+        if (sunY < 0.22f) {
+            drawSurf(g_lightVerts, nullptr, g_rsApBg, 4.0f);
+        } else {
+            curOff += static_cast<UINT>(g_lightVerts.size());
+        }
+        drawSurf(g_markingVerts,   nullptr,          g_rsMarkings);
+        g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        ++g_bucketDraws[BUCKET_OPAQUE];
+    }
+
+    // Bucket 1b-pre: Real FSX OBX GenericBuildings (textured by exact g3d.dll wall/roof tables)
+    if (!g_gbBuckets.empty()) {
+        if (g_gbDirty) {
+            g_gbDrawList.clear();
+            std::vector<VertexPosColor> flatVerts;
+            for (auto& kv : g_gbBuckets) {
+                if (kv.second.empty()) continue;
+                g_gbDrawList.push_back({kv.first, kv.second});
+                flatVerts.insert(flatVerts.end(), kv.second.begin(), kv.second.end());
+            }
+            UINT needVerts = static_cast<UINT>(flatVerts.size());
+            if (needVerts > 0) {
+                if (!g_gbVb || needVerts > g_gbVbCap) {
+                    if (g_gbVb) { g_gbVb->Release(); g_gbVb = nullptr; }
+                    g_gbVbCap = needVerts + 16384u;
+                    D3D11_BUFFER_DESC vbd = {};
+                    vbd.ByteWidth = g_gbVbCap * sizeof(VertexPosColor);
+                    vbd.Usage = D3D11_USAGE_DYNAMIC;
+                    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                    vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                    g_dev->CreateBuffer(&vbd, nullptr, &g_gbVb);
+                }
+                if (g_gbVb) {
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+                    if (SUCCEEDED(g_ctx->Map(g_gbVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                        memcpy(mapped.pData, flatVerts.data(), needVerts * sizeof(VertexPosColor));
+                        g_ctx->Unmap(g_gbVb, 0);
+                    }
+                }
+            }
+            g_gbDirty = false;
+        }
+        if (g_gbVb && !g_gbDrawList.empty()) {
+            g_ctx->RSSetState(g_rsSolid);
+            g_ctx->IASetVertexBuffers(0, 1, &g_gbVb, &stride, &offset);
+            UINT vOff = 0;
+            for (const auto& b : g_gbDrawList) {
+                UINT n = static_cast<UINT>(b.verts.size());
+                fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                g_ctx->Draw(n, vOff);
+                vOff += n;
+            }
+            ++g_bucketDraws[BUCKET_OPAQUE];
+        }
+    }
+
+    // Bucket 1b-mdl: Real FSX OBX LibraryObject MDLX Scenery Models (control towers, hangars, fuel stations, beacons)
+    if (!g_staticMdlPlacements.empty()) {
+        g_ctx->RSSetState(g_rsSolid);
+        for (int pass = 0; pass < 2; ++pass) {
+            bool wantAlpha = (pass == 1);
+            if (wantAlpha && g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+            for (const auto& pl : g_staticMdlPlacements) {
+                float dx = pl.wx - g_camX, dz = pl.wz - g_camZ;
+                if (dx * dx + dz * dz > 28000.0f * 28000.0f) continue;
+                auto itA = g_staticMdlAssets.find(pl.guidKey);
+                if (itA == g_staticMdlAssets.end()) continue;
+                const StaticMdlAsset& a = itA->second;
+                if (!a.vb || !a.ib || a.batches.empty()) continue;
+
+                XMMATRIX w = XMMatrixScaling(pl.scale, pl.scale, pl.scale)
+                           * XMMatrixRotationRollPitchYaw(pl.pitchDeg * kDegToRad, pl.headingDeg * kDegToRad, pl.bankDeg * kDegToRad)
+                           * XMMatrixTranslation(pl.wx, pl.wy, pl.wz);
+                XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(w * view * proj));
+                XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(w));
+                g_ctx->IASetVertexBuffers(0, 1, &a.vb, &stride, &offset);
+                g_ctx->IASetIndexBuffer(a.ib, DXGI_FORMAT_R32_UINT, 0);
+                for (const auto& b : a.batches) {
+                    if (b.isAlpha != wantAlpha) continue;
+                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, b.alphaClip ? 1.0f : 0.0f, 0.0f);
+                    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                    if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                    g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
+                }
+            }
+            if (wantAlpha) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        }
+        XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+        XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+        ++g_bucketDraws[BUCKET_OPAQUE];
+    }
+
+    // Bucket 1b: Real FSX Textured .agn Autogen Buildings, Roofs, Library Objects & Vegetation Trees
+    if (g_apBgVerts.size() != g_agnLastApBgCount) {
+        rebuild_autogen_around_camera();
+    }
+    if (!g_agnBldgBucketsCpu.empty() || !g_agnTreeBucketsCpu.empty()) {
+        g_ctx->RSSetState(g_rsSolid);
+        if (g_agnDirty) {
+            auto rebuildGpuBuckets = [&](const std::vector<AgnTexBucketCpu>& src, ID3D11Buffer* vb,
+                                         UINT maxVerts, std::vector<AgnTexBucketGpu>& outGpu,
+                                         ID3D11ShaderResourceView* fallbackSrv) {
+                outGpu.clear();
+                if (!vb || src.empty()) return;
+                std::vector<VertexPosColor> flat;
+                for (const auto& b : src) {
+                    if (b.verts.empty()) continue;
+                    UINT startV = static_cast<UINT>(flat.size());
+                    UINT avail = (startV < maxVerts) ? (maxVerts - startV) : 0;
+                    UINT take = static_cast<UINT>(b.verts.size());
+                    if (take > avail) take = avail;
+                    if (take == 0) break;
+                    flat.insert(flat.end(), b.verts.begin(), b.verts.begin() + take);
+                    ID3D11ShaderResourceView* srv = load_scenery_tex_cached(b.texRelPath.c_str(), nullptr);
+                    if (!srv) srv = fallbackSrv;
+                    outGpu.push_back({srv, startV, take});
+                }
+                if (!flat.empty()) {
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+                    if (SUCCEEDED(g_ctx->Map(vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                        memcpy(mapped.pData, flat.data(), flat.size() * sizeof(VertexPosColor));
+                        g_ctx->Unmap(vb, 0);
+                    }
+                }
+            };
+            rebuildGpuBuckets(g_agnBldgBucketsCpu, g_agnBldgVb, kMaxAgnBldgVerts, g_agnBldgDrawList, g_bldgTexSrv);
+            rebuildGpuBuckets(g_agnTreeBucketsCpu, g_agnTreeVb, kMaxAgnTreeVerts, g_agnTreeDrawList, g_treeTexSrv);
+            g_agnDirty = false;
+        }
+        auto drawGpuBuckets = [&](ID3D11Buffer* vb, const std::vector<AgnTexBucketGpu>& list, float alphaClip, float bldgWin) {
+            if (!vb || list.empty()) return;
+            g_ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            for (const auto& b : list) {
+                fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, alphaClip, 0.0f);
+                fc.windParams.z = bldgWin;
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                g_ctx->Draw(b.vertexCount, b.startVertex);
+                ++g_bucketDraws[BUCKET_OPAQUE];
+            }
+        };
+        drawGpuBuckets(g_agnBldgVb, g_agnBldgDrawList, 0.0f, 1.0f);
+        drawGpuBuckets(g_agnTreeVb, g_agnTreeDrawList, 1.0f, 0.0f);
+        fc.windParams.z = 0.0f;
+    }
+
+    // Advance propeller/wheel/flaps animation timers in all camera modes
+    {
+        LARGE_INTEGER nowQ = {};
+        QueryPerformanceCounter(&nowQ);
+        if (g_animQpcFreq <= 0.0) {
+            LARGE_INTEGER fq = {};
+            QueryPerformanceFrequency(&fq);
+            g_animQpcFreq = static_cast<double>(fq.QuadPart);
+            g_animPrevQpc = nowQ;
+        }
+        double animDt = static_cast<double>(nowQ.QuadPart - g_animPrevQpc.QuadPart) / g_animQpcFreq;
+        g_animPrevQpc = nowQ;
+        if (animDt < 0.0 || animDt > 0.1) animDt = 1.0 / 60.0;
+
+        g_propPhase01 = fmod(g_propPhase01 + (g_animPropRpm / 60.0) * animDt, 1.0);
+        if (g_animOnGround && g_animSpeedKts > 0.2) {
+            double mps = g_animSpeedKts * 0.514444;
+            g_wheelPhase01 = fmod(g_wheelPhase01 + (mps / 1.25) * animDt, 1.0);
+        }
+        double flapStep = 0.25 * animDt;
+        if (g_animFlapsCur < g_animFlaps) {
+            g_animFlapsCur = (g_animFlapsCur + flapStep > g_animFlaps) ? g_animFlaps : (g_animFlapsCur + flapStep);
+        } else if (g_animFlapsCur > g_animFlaps) {
+            g_animFlapsCur = (g_animFlapsCur - flapStep < g_animFlaps) ? g_animFlaps : (g_animFlapsCur - flapStep);
+        }
+    }
+    double propPct = (g_animPropRpm / 2700.0) * 100.0;
+    double wheelRpm = g_animOnGround ? (g_animSpeedKts * 25.0) : 0.0;
+
+    // Bucket 1 (cont): Real FSX .mdl User Aircraft Mesh (exterior in Chase mode only)
+    if (g_cockpitMode == 0 && g_mdlVb && g_mdlIb && g_mdlIdxCount > 0) {
+        g_ctx->RSSetState(g_rsSolid);
+
+        auto sampleStream = [&](const MdlAnimStream& st, float tVal, XMMATRIX baseMat) -> XMMATRIX {
+            XMMATRIX rotM = XMMatrixIdentity();
+            if (!st.rotKeys.empty()) {
+                XMVECTOR q = XMVectorSet(st.rotKeys[0].qx, st.rotKeys[0].qy, st.rotKeys[0].qz, st.rotKeys[0].qw);
+                for (size_t k = 1; k < st.rotKeys.size(); ++k) {
+                    if (tVal <= st.rotKeys[k].t) {
+                        float span = st.rotKeys[k].t - st.rotKeys[k - 1].t;
+                        float frac = (span > 1e-5f) ? ((tVal - st.rotKeys[k - 1].t) / span) : 0.0f;
+                        XMVECTOR q0 = XMVectorSet(st.rotKeys[k - 1].qx, st.rotKeys[k - 1].qy, st.rotKeys[k - 1].qz, st.rotKeys[k - 1].qw);
+                        XMVECTOR q1 = XMVectorSet(st.rotKeys[k].qx, st.rotKeys[k].qy, st.rotKeys[k].qz, st.rotKeys[k].qw);
+                        q = XMQuaternionSlerp(q0, q1, frac);
+                        break;
+                    }
+                    q = XMVectorSet(st.rotKeys[k].qx, st.rotKeys[k].qy, st.rotKeys[k].qz, st.rotKeys[k].qw);
+                }
+                rotM = XMMatrixRotationQuaternion(q);
+            }
+            XMMATRIX trnM = XMMatrixIdentity();
+            if (!st.transKeys.empty()) {
+                float tx = st.transKeys[0].x, ty = st.transKeys[0].y, tz = st.transKeys[0].z;
+                for (size_t k = 1; k < st.transKeys.size(); ++k) {
+                    if (tVal <= st.transKeys[k].t) {
+                        float span = st.transKeys[k].t - st.transKeys[k - 1].t;
+                        float frac = (span > 1e-5f) ? ((tVal - st.transKeys[k - 1].t) / span) : 0.0f;
+                        tx = st.transKeys[k - 1].x + (st.transKeys[k].x - st.transKeys[k - 1].x) * frac;
+                        ty = st.transKeys[k - 1].y + (st.transKeys[k].y - st.transKeys[k - 1].y) * frac;
+                        tz = st.transKeys[k - 1].z + (st.transKeys[k].z - st.transKeys[k - 1].z) * frac;
+                        break;
+                    }
+                    tx = st.transKeys[k].x; ty = st.transKeys[k].y; tz = st.transKeys[k].z;
+                }
+                trnM = XMMatrixTranslation(tx, ty, tz);
+            }
+            return rotM * trnM * baseMat;
+        };
+
+        if (!g_mdlScen.empty() && !g_mdlBaseTrans.empty()) {
+            std::vector<bool> vis(g_mdlScen.size(), false);
+            auto evalNode = [&](auto& self, int32_t idx, XMMATRIX parentMat) -> void {
+                if (idx < 0 || static_cast<size_t>(idx) >= g_mdlScen.size()) return;
+                const auto& sn = g_mdlScen[static_cast<size_t>(idx)];
+                XMMATRIX cur = parentMat;
+                if (!vis[static_cast<size_t>(idx)]) {
+                    vis[static_cast<size_t>(idx)] = true;
+                    XMMATRIX base = (sn.tranIdx < g_mdlBaseTrans.size()) ? XMLoadFloat4x4(&g_mdlBaseTrans[sn.tranIdx]) : XMMatrixIdentity();
+                    if (sn.streamId >= 0 && static_cast<size_t>(sn.streamId) < g_mdlStreams.size()) {
+                        const auto& st = g_mdlStreams[static_cast<size_t>(sn.streamId)];
+                        if (st.channel != ANIM_NONE) {
+                            double norm = 0.5;
+                            switch (st.channel) {
+                            case ANIM_PROP:      norm = g_propPhase01; break;
+                            case ANIM_WHEEL:     norm = g_wheelPhase01; break;
+                            case ANIM_ELEVATOR:  norm = 0.5 + g_animElev * 0.5; break;
+                            case ANIM_AILERON_L: norm = 0.5 - g_animAil  * 0.5; break;
+                            case ANIM_AILERON_R: norm = 0.5 + g_animAil  * 0.5; break;
+                            case ANIM_RUDDER:    norm = 0.5 + g_animRud  * 0.5; break;
+                            case ANIM_STEER:     norm = 0.5 + (g_animOnGround ? g_animRud * 0.5 : 0.0); break;
+                            case ANIM_FLAPS:     norm = g_animFlapsCur; break;
+                            default: break;
+                            }
+                            if (norm < 0.0) norm = 0.0; else if (norm > 1.0) norm = 1.0;
+                            base = sampleStream(st, static_cast<float>(norm * st.length), base);
+                        }
+                    }
+                    cur = base * parentMat;
+                    g_mdlNodeMats[static_cast<size_t>(idx)] = cur;
+                }
+                self(self, sn.child, cur);
+                self(self, sn.peer, parentMat);
+            };
+            evalNode(evalNode, 0, XMMatrixIdentity());
+        }
+
+        XMMATRIX mdlDrawWorld = mdlWorld;
+        g_ctx->IASetVertexBuffers(0, 1, &g_mdlVb, &stride, &offset);
+        g_ctx->IASetIndexBuffer(g_mdlIb, DXGI_FORMAT_R32_UINT, 0);
+        if (!g_mdlBatches.empty()) {
+            for (int pass = 0; pass < 2; ++pass) {
+                bool wantAlphaPass = (pass == 1);
+                if (wantAlphaPass) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                for (const auto& b : g_mdlBatches) {
+                    if (b.isAlpha != wantAlphaPass) continue;
+                    bool show = true;
+                    switch (b.vis) {
+                    case VIS_HIDDEN:      show = false; break;
+                    case VIS_PROP_STILL:  show = (propPct < 6.25); break;
+                    case VIS_PROP_SLOW:   show = (propPct >= 6.25 && propPct < 12.5); break;
+                    case VIS_PROP_BLUR:   show = (propPct >= 12.5); break;
+                    case VIS_WHEEL_STILL: show = (wheelRpm <= 400.0); break;
+                    case VIS_WHEEL_BLUR:  show = (wheelRpm > 400.0); break;
+                    default: break;
+                    }
+                    if (!show) continue;
+                    XMMATRIX nm = (b.nodeIdx < g_mdlNodeMats.size()) ? g_mdlNodeMats[b.nodeIdx] : XMMatrixIdentity();
+                    XMMATRIX mw = nm * mdlDrawWorld;
+                    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mw * view * proj));
+                    XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(mw));
+                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                    if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                    g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
+                }
+                if (wantAlphaPass) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+            }
+            XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+        } else {
+            XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlWorld * view * proj));
+            XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(mdlWorld));
+            fc.texFlags = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+            g_ctx->DrawIndexed(g_mdlIdxCount, 0, 0);
+            XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+        }
+        ++g_bucketDraws[BUCKET_OPAQUE];
+
+        // Aircraft Nav (Red/Green wingtip) & Tail Beacon/Strobe lights at dusk/night
+        if (sunY < 0.25f && g_navLightVb) {
+            std::vector<VertexPosColor> navV;
+            navV.reserve(48);
+            pushLightBeacon(navV, -5.4f, 0.72f, 0.25f, 0.22f, 1.0f, 0.12f, 0.12f); // Left Red
+            pushLightBeacon(navV,  5.4f, 0.72f, 0.25f, 0.22f, 0.12f, 1.0f, 0.25f); // Right Green
+            float strobe = (fmod(g_worldTimeSec, 1.4) < 0.14) ? 1.0f : 0.35f;
+            pushLightBeacon(navV,  0.0f, 1.85f, -5.1f, 0.24f * strobe + 0.10f, 1.0f, 0.35f * (1.0f - strobe) + strobe, 0.2f + 0.8f * strobe);
+            D3D11_MAPPED_SUBRESOURCE nMap = {};
+            if (SUCCEEDED(g_ctx->Map(g_navLightVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &nMap))) {
+                memcpy(nMap.pData, navV.data(), navV.size() * sizeof(VertexPosColor));
+                g_ctx->Unmap(g_navLightVb, 0);
+                XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlWorld * view * proj));
+                fc.texFlags = XMFLOAT4(0.0f, 0.0f, 0.0f, 4.0f);
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
+                g_ctx->IASetVertexBuffers(0, 1, &g_navLightVb, &stride, &offset);
+                g_ctx->Draw(static_cast<UINT>(navV.size()), 0);
+            }
+        }
+    }
+
+    // Bucket 2: Full 3D Raymarched Volumetric Clouds
+    if (g_cloudVb && g_cloudVertCount > 0 && skyState.cloudCoverage > 0.05) {
+        XMFLOAT3 eyePos = {};
+        XMStoreFloat3(&eyePos, eye);
+        XMMATRIX cloudWorld = XMMatrixTranslation(eyePos.x, 0.0f, eyePos.z);
+        XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(cloudWorld * view * proj));
+        float cov = static_cast<float>(skyState.cloudCoverage);
+        if (cov > 1.0f) cov = 1.0f;
+        fc.texFlags = XMFLOAT4(cov, 0.0f, 0.0f, 2.0f);
+        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+        if (g_rsCloud) g_ctx->RSSetState(g_rsCloud);
+        if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+        if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+        g_ctx->IASetVertexBuffers(0, 1, &g_cloudVb, &stride, &offset);
+        g_ctx->Draw(g_cloudVertCount, 0);
+        g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+        ++g_bucketDraws[BUCKET_ALPHA];
+    }
+
+    // Bucket 3: 3D Virtual Cockpit (Cessna172SP_interior.mdl) rendered with nearZ=0.05m
+    if (g_cockpitMode == 1 && g_vcVb && g_vcIb && g_vcIdxCount > 0) {
+        ID3D11RenderTargetView* curRtv = nullptr;
+        ID3D11DepthStencilView* curDsv = nullptr;
+        D3D11_VIEWPORT curVp = {};
+        UINT numVps = 1;
+        g_ctx->OMGetRenderTargets(1, &curRtv, &curDsv);
+        g_ctx->RSGetViewports(&numVps, &curVp);
+
+        // Render live gauges into $C172s_1 and $C172s_2 dynamic VC textures
+        render_vc_cockpit_textures();
+
+        // Restore main render target, depth buffer, viewport, and 3D shader state
+        g_ctx->OMSetRenderTargets(1, &curRtv, curDsv);
+        if (numVps > 0) g_ctx->RSSetViewports(1, &curVp);
+        if (curDsv) {
+            g_ctx->ClearDepthStencilView(curDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+            curDsv->Release();
+        }
+        if (curRtv) curRtv->Release();
+
+        // Evaluate 3D VC scenegraph animations (yoke pitch/roll, rudder pedals, throttle, flaps)
+        if (!g_vcScen.empty() && !g_vcBaseTrans.empty()) {
+            auto sampleVcStream = [&](const MdlAnimStream& st, float tVal, XMMATRIX baseMat) -> XMMATRIX {
+                XMMATRIX rotM = XMMatrixIdentity();
+                if (!st.rotKeys.empty()) {
+                    XMVECTOR q = XMVectorSet(st.rotKeys[0].qx, st.rotKeys[0].qy, st.rotKeys[0].qz, st.rotKeys[0].qw);
+                    for (size_t k = 1; k < st.rotKeys.size(); ++k) {
+                        if (tVal <= st.rotKeys[k].t) {
+                            float span = st.rotKeys[k].t - st.rotKeys[k - 1].t;
+                            float frac = (span > 1e-5f) ? ((tVal - st.rotKeys[k - 1].t) / span) : 0.0f;
+                            XMVECTOR q0 = XMVectorSet(st.rotKeys[k - 1].qx, st.rotKeys[k - 1].qy, st.rotKeys[k - 1].qz, st.rotKeys[k - 1].qw);
+                            XMVECTOR q1 = XMVectorSet(st.rotKeys[k].qx, st.rotKeys[k].qy, st.rotKeys[k].qz, st.rotKeys[k].qw);
+                            q = XMQuaternionSlerp(q0, q1, frac);
+                            break;
+                        }
+                        q = XMVectorSet(st.rotKeys[k].qx, st.rotKeys[k].qy, st.rotKeys[k].qz, st.rotKeys[k].qw);
+                    }
+                    rotM = XMMatrixRotationQuaternion(q);
+                }
+                XMMATRIX trnM = XMMatrixIdentity();
+                if (!st.transKeys.empty()) {
+                    float tx = st.transKeys[0].x, ty = st.transKeys[0].y, tz = st.transKeys[0].z;
+                    for (size_t k = 1; k < st.transKeys.size(); ++k) {
+                        if (tVal <= st.transKeys[k].t) {
+                            float span = st.transKeys[k].t - st.transKeys[k - 1].t;
+                            float frac = (span > 1e-5f) ? ((tVal - st.transKeys[k - 1].t) / span) : 0.0f;
+                            tx = st.transKeys[k - 1].x + (st.transKeys[k].x - st.transKeys[k - 1].x) * frac;
+                            ty = st.transKeys[k - 1].y + (st.transKeys[k].y - st.transKeys[k - 1].y) * frac;
+                            tz = st.transKeys[k - 1].z + (st.transKeys[k].z - st.transKeys[k - 1].z) * frac;
+                            break;
+                        }
+                        tx = st.transKeys[k].x; ty = st.transKeys[k].y; tz = st.transKeys[k].z;
+                    }
+                    trnM = XMMatrixTranslation(tx, ty, tz);
+                }
+                return rotM * trnM * baseMat;
+            };
+            std::vector<bool> vis(g_vcScen.size(), false);
+            auto evalVcNode = [&](auto& self, int32_t idx, XMMATRIX parentMat) -> void {
+                if (idx < 0 || static_cast<size_t>(idx) >= g_vcScen.size()) return;
+                const auto& sn = g_vcScen[static_cast<size_t>(idx)];
+                XMMATRIX cur = parentMat;
+                if (!vis[static_cast<size_t>(idx)]) {
+                    vis[static_cast<size_t>(idx)] = true;
+                    XMMATRIX base = (sn.tranIdx < g_vcBaseTrans.size()) ? XMLoadFloat4x4(&g_vcBaseTrans[sn.tranIdx]) : XMMatrixIdentity();
+                    if (sn.streamId >= 0 && static_cast<size_t>(sn.streamId) < g_vcStreams.size()) {
+                        const auto& st = g_vcStreams[static_cast<size_t>(sn.streamId)];
+                        if (st.channel != ANIM_NONE) {
+                            double norm = 0.5;
+                            switch (st.channel) {
+                            case ANIM_PROP:         norm = g_propPhase01; break;
+                            case ANIM_ELEVATOR:
+                            case ANIM_YOKE_Y:       norm = 0.5 + g_animElev * 0.5; break;
+                            case ANIM_AILERON_L:    norm = 0.5 - g_animAil  * 0.5; break;
+                            case ANIM_AILERON_R:
+                            case ANIM_YOKE_X:       norm = 0.5 + g_animAil  * 0.5; break;
+                            case ANIM_RUDDER:
+                            case ANIM_RUDDER_PEDAL: norm = 0.5 + g_animRud  * 0.5; break;
+                            case ANIM_THROTTLE:     norm = g_vcTel.throttle; break;
+                            case ANIM_FLAPS:
+                            case ANIM_FLAPS_HANDLE: norm = g_vcTel.flaps; break;
+                            default: break;
+                            }
+                            if (norm < 0.0) norm = 0.0; else if (norm > 1.0) norm = 1.0;
+                            base = sampleVcStream(st, static_cast<float>(norm * st.length), base);
+                        }
+                    }
+                    cur = base * parentMat;
+                    g_vcNodeMats[static_cast<size_t>(idx)] = cur;
+                }
+                self(self, sn.child, cur);
+                self(self, sn.peer, parentMat);
+            };
+            evalVcNode(evalVcNode, 0, XMMatrixIdentity());
+        }
+
+        XMMATRIX projVc = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, 16.0f / 9.0f, 0.05f, 25.0f);
+        g_ctx->IASetInputLayout(g_layout);
+        g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_ctx->VSSetShader(g_vs, nullptr, 0);
+        g_ctx->VSSetConstantBuffers(0, 1, &g_cb);
+        g_ctx->PSSetShader(g_ps, nullptr, 0);
+        g_ctx->PSSetConstantBuffers(0, 1, &g_cb);
+        if (g_texSamp) g_ctx->PSSetSamplers(0, 1, &g_texSamp);
+        g_ctx->RSSetState(g_rsSolid);
+        g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+        g_ctx->IASetVertexBuffers(0, 1, &g_vcVb, &stride, &offset);
+        g_ctx->IASetIndexBuffer(g_vcIb, DXGI_FORMAT_R32_UINT, 0);
+        if (!g_vcBatches.empty()) {
+            for (int pass = 0; pass < 2; ++pass) {
+                bool wantAlphaPass = (pass == 1);
+                if (wantAlphaPass) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                for (const auto& b : g_vcBatches) {
+                    if (b.isAlpha != wantAlphaPass) continue;
+                    bool show = true;
+                    switch (b.vis) {
+                    case VIS_HIDDEN:      show = false; break;
+                    case VIS_PROP_STILL:  show = (propPct < 6.25); break;
+                    case VIS_PROP_SLOW:   show = (propPct >= 6.25 && propPct < 12.5); break;
+                    case VIS_PROP_BLUR:   show = (propPct >= 12.5); break;
+                    default: break;
+                    }
+                    if (!show) continue;
+                    XMMATRIX nm = (b.nodeIdx < g_vcNodeMats.size()) ? g_vcNodeMats[b.nodeIdx] : XMMatrixIdentity();
+                    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(nm * mdlWorld * view * projVc));
+                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                    if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                    g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
+                }
+                if (wantAlphaPass) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+            }
+        }
+        ++g_bucketDraws[BUCKET_OPAQUE];
+    }
+
+    // Bucket 4: Fixed Screen-Space Aircraft Reticle (HUD-only view)
+    if (g_cockpitMode == 0 && !(g_chaseCam && g_mdlVb && g_mdlIb && g_mdlIdxCount > 0)) {
+        XMStoreFloat4x4(&fc.transform, XMMatrixIdentity());
+        fc.camPos = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f); // HUD stays fog-free
+        fc.texFlags = XMFLOAT4(0.0f, 0.0f, 0.0f, 3.0f);
+        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+        g_ctx->OMSetDepthStencilState(g_dsHud, 0);
+        g_ctx->IASetVertexBuffers(0, 1, &g_hudVb, &stride, &offset);
+        g_ctx->Draw(6, 0);
+        ++g_bucketDraws[BUCKET_UI];
+    }
+
+    return 0;
+}
+
+uint32_t __cdecl G3D_GetRenderQueueCount(void) {
+    return BUCKET_COUNT;
+}
+
+} // extern "C"

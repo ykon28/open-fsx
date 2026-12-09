@@ -1,0 +1,16 @@
+; Named + ordinal-compatible module definition for clean-room simprop.dll
+LIBRARY simprop
+EXPORTS
+    SimPropertySet_WriteFile            @8
+    SimProp_ModuleInit                  @15
+    SimPropertySet_CreateInstance       @32
+    SimPropertySet_GetBool              @33
+    SimPropertySet_GetLong              @47
+    SimPropertySet_GetText              @50
+    SimPropertySet_ReadFile             @52
+    SimPropertySet_ReadStream           @53
+    SimPropertySet_ReadXMLFile          @54
+    SimPropertySet_ReadXMLStream        @55
+    SimPropertySet_SetBool              @57
+    SimPropertySet_SetLong              @69
+    SimPropertySet_SetText              @71
