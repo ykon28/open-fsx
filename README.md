@@ -65,3 +65,4 @@ Target analyzed: `Microsoft Flight Simulator X: Steam Edition` (`10.0.62615.0`, 
 
 ### Stage 4: End-to-End 64-Bit Vertical Slice
 - Boot `fsx_host_stub.exe` (`x64`) → `API.dll` → `simscheduler.dll` + `g2d.dll` (D3D11 swapchain) + `g3d.dll` + `terrain.dll` + `sim1.dll` + `panels.dll`, rendering a flyable 64-bit D3D11 terrain + aircraft + gauge frame.
+"# open-fsx" 
