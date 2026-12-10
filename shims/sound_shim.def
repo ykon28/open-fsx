@@ -8,3 +8,6 @@ EXPORTS
     Sound_IsMuted                       @6   NONAME
     Sound_SetEngineState                @7   NONAME
     Sound_SetFlightWarnings             @8   NONAME
+    Sound_LoadAircraftSoundSet          @9   NONAME
+    Sound_UpdateSpatialSources          @10  NONAME
+    Sound_SetEnvState                   @11  NONAME

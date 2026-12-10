@@ -32,6 +32,8 @@ static void test_g2d_d3d11() {
     auto pGetDev   = resolve_ord<GetDevFn>(hG2d, 4);
     auto pDraw2D   = resolve_ord<Draw2DFn>(hG2d, 8);
     auto pInit2D   = resolve_ord<Init2DFn>(hG2d, 12);
+    auto pDrawGps  = resolve_ord<int(__cdecl*)(const void*)>(hG2d, 24);
+    assert(pDrawGps != nullptr);
 
     pInit();
     assert(pIsD3D10() == 1);
@@ -46,6 +48,12 @@ static void test_g2d_d3d11() {
 
     pInit2D();
     assert(pDraw2D(0, 0, 100, 100) == 0);
+
+    using HitGpsFn = int(__cdecl*)(int, int, int, int*, int*);
+    auto pHitGps = resolve_ord<HitGpsFn>(hG2d, 25);
+    assert(resolve_ord<void*>(hG2d, 24) != nullptr);
+    int gAct = -1, gIdx = -1;
+    assert(pHitGps(0, 0, 0, &gAct, &gIdx) == 0);
 
     pDeinit();
     assert(pGetDev() == nullptr);

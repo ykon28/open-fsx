@@ -8,3 +8,4 @@ EXPORTS
     Weather_GetAtmosphereAtAlt          @39  NONAME
     Weather_SetTimeOfDay                @40  NONAME
     Weather_GetSkyState                 @41  NONAME
+    Weather_SetPreset                   @42  NONAME

@@ -176,7 +176,7 @@ if(EXISTS "${P3D_SIMCONNECT_INC}/SimConnect.h")
         add_executable(simconnect_client_test
             tests/simconnect_client_test.cpp
         )
-        target_link_libraries(simconnect_client_test PRIVATE simconnect)
+        target_link_libraries(simconnect_client_test PRIVATE simconnect ws2_32)
         add_test(NAME simconnect_client_test COMMAND simconnect_client_test)
     endif()
 endif()

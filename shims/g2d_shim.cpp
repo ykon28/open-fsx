@@ -52,6 +52,60 @@ struct FSX_CockpitGaugeState {
     int   adfKhz, adfValid;
     char  nav1Ident[8];
     char  adfIdent[8];
+    int   com1StbyKhz, nav1StbyKhz;
+    int   apMaster, apHdgHold, apNavHold, apAprHold, apAltHold, navGpsMode;
+    float apAltTargetFt;
+};
+
+struct FSX_GpsMapSymbol {
+    float   xNm, zNm;
+    uint8_t kind;
+    char    ident[8];
+};
+
+struct FSX_GpsNearestAirport {
+    char  ident[8];
+    float distNm;
+    float brgDeg;
+};
+
+struct FSX_GpsMapState {
+    double acLatDeg, acLonDeg;
+    float  headingDeg, airspeedKts, rangeNm;
+    int    navGpsMode;
+    int    apMaster, apHdgHold, apNavHold, apAprHold, apAltHold;
+    float  apAltTargetFt;
+    char   activeWptIdent[8];
+    float  activeWptDistNm, activeWptBrgDeg, activeWptDtkDeg, activeWptXteNm;
+    int    routeCount, activeLegIdx, symbolCount;
+    float  routeXNm[16], routeZNm[16];
+    char   routeIdent[16][8];
+    FSX_GpsMapSymbol symbols[64];
+    int    pageMode;
+    int    trackUp;
+    int    nearestCount;
+    FSX_GpsNearestAirport nearest[6];
+};
+
+struct FSX_AtcDisplayState {
+    char stationTitle[48];
+    char lastAtcMsg[128];
+    char lastPilotMsg[128];
+    char options[4][64];
+    int  optionCount;
+    int  aiTrafficCount;
+    char taxiInfo[64];
+};
+
+struct FSX_LauncherState {
+    char aircraftTitle[64];
+    char aircraftFolder[32];
+    char airportIcao[16];
+    char weatherName[32];
+    char todLabel[24];
+    int  shadowsOn;
+    int  approachLightsOn;
+    int  hudOn;
 };
 
 const char* kHudHlsl = R"(
@@ -631,6 +685,305 @@ public:
         if (outX640) *outX640 = px;
         if (outY480) *outY480 = py;
         return (px >= 0.0f && px <= 640.0f && py >= 0.0f && py <= 480.0f) ? 1 : 0;
+    }
+
+    static void push_glyph(std::vector<HudVertex>& v, char ch, float x, float y, float w, float h, float r, float g, float b, float a) {
+        auto seg = [&](float x0, float y0, float x1, float y1) {
+            push_line(v, x + x0 * w, y + y0 * h, x + x1 * w, y + y1 * h, r, g, b, a);
+        };
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+        switch (ch) {
+            case '0': seg(0,0,0,1); seg(0,1,1,1); seg(1,1,1,0); seg(1,0,0,0); break;
+            case '1': seg(0.6f,0,0.6f,1); seg(0.3f,0.8f,0.6f,1); break;
+            case '2': seg(0,1,1,1); seg(1,1,1,0.5f); seg(1,0.5f,0,0.5f); seg(0,0.5f,0,0); seg(0,0,1,0); break;
+            case '3': seg(0,1,1,1); seg(1,1,1,0); seg(0,0.5f,1,0.5f); seg(0,0,1,0); break;
+            case '4': seg(0,1,0,0.5f); seg(0,0.5f,1,0.5f); seg(1,1,1,0); break;
+            case '5': seg(1,1,0,1); seg(0,1,0,0.5f); seg(0,0.5f,1,0.5f); seg(1,0.5f,1,0); seg(1,0,0,0); break;
+            case '6': seg(1,1,0,1); seg(0,1,0,0); seg(0,0,1,0); seg(1,0,1,0.5f); seg(1,0.5f,0,0.5f); break;
+            case '7': seg(0,1,1,1); seg(1,1,1,0); break;
+            case '8': seg(0,0,0,1); seg(0,1,1,1); seg(1,1,1,0); seg(1,0,0,0); seg(0,0.5f,1,0.5f); break;
+            case '9': seg(1,0,1,1); seg(1,1,0,1); seg(0,1,0,0.5f); seg(0,0.5f,1,0.5f); seg(0,0,1,0); break;
+            case 'A': seg(0,0,0.5f,1); seg(0.5f,1,1,0); seg(0.2f,0.4f,0.8f,0.4f); break;
+            case 'B': seg(0,0,0,1); seg(0,1,0.8f,1); seg(0.8f,1,0.8f,0.5f); seg(0,0.5f,0.8f,0.5f); seg(0.8f,0.5f,0.8f,0); seg(0,0,0.8f,0); break;
+            case 'C': seg(1,1,0,1); seg(0,1,0,0); seg(0,0,1,0); break;
+            case 'D': seg(0,0,0,1); seg(0,1,0.75f,0.85f); seg(0.75f,0.85f,0.75f,0.15f); seg(0.75f,0.15f,0,0); break;
+            case 'E': seg(1,1,0,1); seg(0,1,0,0); seg(0,0,1,0); seg(0,0.5f,0.75f,0.5f); break;
+            case 'F': seg(1,1,0,1); seg(0,1,0,0); seg(0,0.5f,0.75f,0.5f); break;
+            case 'G': seg(1,1,0,1); seg(0,1,0,0); seg(0,0,1,0); seg(1,0,1,0.45f); seg(0.5f,0.45f,1,0.45f); break;
+            case 'H': seg(0,0,0,1); seg(1,0,1,1); seg(0,0.5f,1,0.5f); break;
+            case 'I': seg(0.5f,0,0.5f,1); seg(0.2f,1,0.8f,1); seg(0.2f,0,0.8f,0); break;
+            case 'J': seg(1,1,1,0); seg(1,0,0.2f,0); seg(0.2f,0,0,0.3f); break;
+            case 'K': seg(0,0,0,1); seg(1,1,0,0.5f); seg(0,0.5f,1,0); break;
+            case 'L': seg(0,1,0,0); seg(0,0,1,0); break;
+            case 'M': seg(0,0,0,1); seg(0,1,0.5f,0.4f); seg(0.5f,0.4f,1,1); seg(1,1,1,0); break;
+            case 'N': seg(0,0,0,1); seg(0,1,1,0); seg(1,0,1,1); break;
+            case 'O': seg(0,0,0,1); seg(0,1,1,1); seg(1,1,1,0); seg(1,0,0,0); break;
+            case 'P': seg(0,0,0,1); seg(0,1,0.9f,1); seg(0.9f,1,0.9f,0.5f); seg(0.9f,0.5f,0,0.5f); break;
+            case 'Q': seg(0,0,0,1); seg(0,1,1,1); seg(1,1,1,0); seg(1,0,0,0); seg(0.6f,0.3f,1,0); break;
+            case 'R': seg(0,0,0,1); seg(0,1,0.9f,1); seg(0.9f,1,0.9f,0.5f); seg(0.9f,0.5f,0,0.5f); seg(0.4f,0.5f,1,0); break;
+            case 'S': seg(1,1,0,1); seg(0,1,0,0.5f); seg(0,0.5f,1,0.5f); seg(1,0.5f,1,0); seg(1,0,0,0); break;
+            case 'T': seg(0,1,1,1); seg(0.5f,1,0.5f,0); break;
+            case 'U': seg(0,1,0,0); seg(0,0,1,0); seg(1,0,1,1); break;
+            case 'V': seg(0,1,0.5f,0); seg(0.5f,0,1,1); break;
+            case 'W': seg(0,1,0.25f,0); seg(0.25f,0,0.5f,0.6f); seg(0.5f,0.6f,0.75f,0); seg(0.75f,0,1,1); break;
+            case 'X': seg(0,0,1,1); seg(0,1,1,0); break;
+            case 'Y': seg(0,1,0.5f,0.5f); seg(1,1,0.5f,0.5f); seg(0.5f,0.5f,0.5f,0); break;
+            case 'Z': seg(0,1,1,1); seg(1,1,0,0); seg(0,0,1,0); break;
+            case '-': seg(0.1f,0.5f,0.9f,0.5f); break;
+            case '+': seg(0.1f,0.5f,0.9f,0.5f); seg(0.5f,0.2f,0.5f,0.8f); break;
+            case '.': seg(0.4f,0.05f,0.6f,0.05f); break;
+            case ':': seg(0.45f,0.7f,0.55f,0.7f); seg(0.45f,0.25f,0.55f,0.25f); break;
+            case '/': seg(0,0,1,1); break;
+            case '>': seg(0.2f,0.8f,0.8f,0.5f); seg(0.8f,0.5f,0.2f,0.2f); break;
+            case '<': seg(0.8f,0.8f,0.2f,0.5f); seg(0.2f,0.5f,0.8f,0.2f); break;
+            case '(': seg(0.7f,1,0.3f,0.7f); seg(0.3f,0.7f,0.3f,0.3f); seg(0.3f,0.3f,0.7f,0); break;
+            case ')': seg(0.3f,1,0.7f,0.7f); seg(0.7f,0.7f,0.7f,0.3f); seg(0.7f,0.3f,0.3f,0); break;
+            case '!': seg(0.5f,1,0.5f,0.3f); seg(0.5f,0.1f,0.5f,0); break;
+            default: break;
+        }
+    }
+
+    static void push_text(std::vector<HudVertex>& v, const char* txt, float x, float y, float cw, float ch, float r, float g, float b, float a) {
+        if (!txt) return;
+        float cx = x;
+        for (const char* p = txt; *p; ++p) {
+            if (*p != ' ') push_glyph(v, *p, cx, y, cw, ch, r, g, b, a);
+            cx += cw * 1.45f;
+        }
+    }
+
+    int DrawGpsMap(const FSX_GpsMapState* gps) {
+        if (!m_initialized || !m_context || !gps) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+        if (!m_panelReady && initPanelResources() != 0) return -1;
+        if (!m_panelTriVb || !m_hudVb) return -1;
+
+        const float xL = 0.30f, xR = 0.96f, yB = -0.94f, yT = -0.10f;
+        std::vector<HudVertex> t, v;
+        t.reserve(64);
+        v.reserve(1024);
+        auto push_quad = [&](float l, float b, float r, float top, float cr, float cg, float cb, float ca) {
+            t.push_back({l, b, cr, cg, cb, ca}); t.push_back({r, b, cr, cg, cb, ca}); t.push_back({r, top, cr, cg, cb, ca});
+            t.push_back({l, b, cr, cg, cb, ca}); t.push_back({r, top, cr, cg, cb, ca}); t.push_back({l, top, cr, cg, cb, ca});
+        };
+        push_quad(xL, yB, xR, yT, 0.04f, 0.08f, 0.14f, 0.88f);
+        push_quad(xL + 0.01f, yT - 0.09f, xR - 0.01f, yT - 0.01f, 0.08f, 0.18f, 0.30f, 0.94f);
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "GPS500 %s %.0fNM %s", gps->activeWptIdent[0] ? gps->activeWptIdent : "VFR",
+                 gps->rangeNm, gps->trackUp ? "TRK" : "N-UP");
+        push_text(v, hdr, xL + 0.03f, yT - 0.06f, 0.0085f, 0.017f, 0.90f, 0.96f, 1.0f, 1.0f);
+
+        float cx = (xL + xR) * 0.5f, cy = (yB + yT - 0.06f) * 0.5f;
+        float sc = 0.28f / (gps->rangeNm > 1.0f ? gps->rangeNm : 25.0f);
+        if (gps->pageMode == 0) {
+            for (int i = 0; i + 1 < gps->routeCount && i + 1 < 16; ++i) {
+                float ax = cx + gps->routeXNm[i] * sc, ay = cy + gps->routeZNm[i] * sc;
+                float bx = cx + gps->routeXNm[i + 1] * sc, by = cy + gps->routeZNm[i + 1] * sc;
+                v.push_back({ax, ay, 0.95f, 0.25f, 0.95f, 1.0f});
+                v.push_back({bx, by, 0.95f, 0.25f, 0.95f, 1.0f});
+            }
+            for (int s = 0; s < gps->symbolCount && s < 64; ++s) {
+                float sx = cx + gps->symbols[s].xNm * sc, sy = cy + gps->symbols[s].zNm * sc;
+                if (sx > xL + 0.03f && sx < xR - 0.03f && sy > yB + 0.12f && sy < yT - 0.10f) {
+                    push_text(v, gps->symbols[s].ident, sx + 0.01f, sy, 0.0065f, 0.013f, 0.4f, 0.9f, 0.95f, 1.0f);
+                }
+            }
+            push_text(v, "+", cx - 0.01f, cy - 0.01f, 0.010f, 0.020f, 1.0f, 1.0f, 1.0f, 1.0f);
+        } else if (gps->pageMode == 1) {
+            for (int i = 0; i < gps->routeCount && i < 8; ++i) {
+                push_text(v, gps->routeIdent[i], xL + 0.05f, yT - 0.18f - i * 0.07f, 0.0085f, 0.017f, 0.9f, 0.95f, 0.9f, 1.0f);
+            }
+        } else {
+            for (int i = 0; i < gps->nearestCount && i < 6; ++i) {
+                char line[48];
+                snprintf(line, sizeof(line), "%s  %.1fNM  %03.0f", gps->nearest[i].ident, gps->nearest[i].distNm, gps->nearest[i].brgDeg);
+                push_text(v, line, xL + 0.05f, yT - 0.18f - i * 0.08f, 0.008f, 0.016f, 0.85f, 0.95f, 1.0f, 1.0f);
+            }
+        }
+        const char* btns[6] = {"D->", "FPL", "NRST", "TRK", "-", "+"};
+        for (int b = 0; b < 6; ++b) {
+            float bl = xL + 0.02f + b * 0.105f;
+            push_quad(bl, yB + 0.015f, bl + 0.095f, yB + 0.085f, 0.12f, 0.22f, 0.36f, 0.94f);
+            push_text(v, btns[b], bl + 0.015f, yB + 0.038f, 0.0075f, 0.015f, 0.96f, 0.96f, 0.98f, 1.0f);
+        }
+
+        UINT strideHud = sizeof(HudVertex), offset = 0;
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->IASetInputLayout(m_hudLayout);
+        m_context->OMSetDepthStencilState(m_hudDs, 0);
+        m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+        m_context->VSSetShader(m_hudVs, nullptr, 0);
+        m_context->PSSetShader(m_hudPs, nullptr, 0);
+        if (!t.empty()) {
+            D3D11_MAPPED_SUBRESOURCE mt = {};
+            if (SUCCEEDED(m_context->Map(m_panelTriVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mt))) {
+                UINT tn = static_cast<UINT>(t.size()); if (tn > 128) tn = 128;
+                memcpy(mt.pData, t.data(), tn * sizeof(HudVertex));
+                m_context->Unmap(m_panelTriVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_panelTriVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->Draw(tn, 0);
+            }
+        }
+        if (!v.empty()) {
+            D3D11_MAPPED_SUBRESOURCE mv = {};
+            if (SUCCEEDED(m_context->Map(m_hudVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv))) {
+                UINT n = static_cast<UINT>(v.size()); if (n > kMaxHudVertices) n = kMaxHudVertices;
+                memcpy(mv.pData, v.data(), n * sizeof(HudVertex));
+                m_context->Unmap(m_hudVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_hudVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                m_context->Draw(n, 0);
+            }
+        }
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        return 0;
+    }
+
+    int HitTestGps(int clientX, int clientY, int pageMode, int* outAction, int* outItemIdx) const {
+        (void)pageMode;
+        if (m_width == 0 || m_height == 0) return 0;
+        float ndcX = (2.0f * static_cast<float>(clientX) / static_cast<float>(m_width)) - 1.0f;
+        float ndcY = 1.0f - (2.0f * static_cast<float>(clientY) / static_cast<float>(m_height));
+        const float xL = 0.30f, xR = 0.96f, yB = -0.94f, yT = -0.10f;
+        if (ndcX < xL || ndcX > xR || ndcY < yB || ndcY > yT) return 0;
+        int act = 0;
+        if (ndcY >= yB + 0.015f && ndcY <= yB + 0.085f) {
+            for (int b = 0; b < 6; ++b) {
+                float bl = xL + 0.02f + b * 0.105f;
+                if (ndcX >= bl && ndcX <= bl + 0.095f) act = b + 1;
+            }
+        }
+        if (outAction) *outAction = act;
+        if (outItemIdx) *outItemIdx = 0;
+        return 1;
+    }
+
+    int DrawAtcWindow(const FSX_AtcDisplayState* atc) {
+        if (!m_initialized || !m_context || !atc) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+        if (!m_panelReady && initPanelResources() != 0) return -1;
+        if (!m_panelTriVb || !m_hudVb) return -1;
+
+        const float xL = -0.96f, xR = -0.18f, yB = 0.18f, yT = 0.94f;
+        std::vector<HudVertex> t, v;
+        t.reserve(24);
+        v.reserve(1024);
+        auto push_quad = [&](float l, float b, float r, float top, float cr, float cg, float cb, float ca) {
+            t.push_back({l, b, cr, cg, cb, ca}); t.push_back({r, b, cr, cg, cb, ca}); t.push_back({r, top, cr, cg, cb, ca});
+            t.push_back({l, b, cr, cg, cb, ca}); t.push_back({r, top, cr, cg, cb, ca}); t.push_back({l, top, cr, cg, cb, ca});
+        };
+        push_quad(xL, yB, xR, yT, 0.05f, 0.08f, 0.12f, 0.86f);
+        push_quad(xL + 0.01f, yT - 0.09f, xR - 0.01f, yT - 0.01f, 0.10f, 0.24f, 0.38f, 0.94f);
+        char hdr[64];
+        snprintf(hdr, sizeof(hdr), "ATC - %s (AI:%d)", atc->stationTitle, atc->aiTrafficCount);
+        push_text(v, hdr, xL + 0.03f, yT - 0.06f, 0.0085f, 0.017f, 0.95f, 0.98f, 1.0f, 1.0f);
+        if (atc->lastAtcMsg[0]) push_text(v, atc->lastAtcMsg, xL + 0.03f, yT - 0.17f, 0.0075f, 0.015f, 0.95f, 0.90f, 0.45f, 1.0f);
+        if (atc->lastPilotMsg[0]) push_text(v, atc->lastPilotMsg, xL + 0.03f, yT - 0.25f, 0.0075f, 0.015f, 0.65f, 0.95f, 0.70f, 1.0f);
+        if (atc->taxiInfo[0]) push_text(v, atc->taxiInfo, xL + 0.03f, yT - 0.33f, 0.0075f, 0.015f, 0.60f, 0.85f, 1.0f, 1.0f);
+        for (int i = 0; i < atc->optionCount && i < 4; ++i) {
+            char opt[72];
+            snprintf(opt, sizeof(opt), "%d - %s", i + 1, atc->options[i]);
+            push_text(v, opt, xL + 0.03f, yB + 0.32f - i * 0.075f, 0.008f, 0.016f, 0.92f, 0.96f, 1.0f, 1.0f);
+        }
+
+        UINT strideHud = sizeof(HudVertex), offset = 0;
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->IASetInputLayout(m_hudLayout);
+        m_context->OMSetDepthStencilState(m_hudDs, 0);
+        m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+        m_context->VSSetShader(m_hudVs, nullptr, 0);
+        m_context->PSSetShader(m_hudPs, nullptr, 0);
+        if (!t.empty()) {
+            D3D11_MAPPED_SUBRESOURCE mt = {};
+            if (SUCCEEDED(m_context->Map(m_panelTriVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mt))) {
+                memcpy(mt.pData, t.data(), t.size() * sizeof(HudVertex));
+                m_context->Unmap(m_panelTriVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_panelTriVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->Draw(static_cast<UINT>(t.size()), 0);
+            }
+        }
+        if (!v.empty()) {
+            D3D11_MAPPED_SUBRESOURCE mv = {};
+            if (SUCCEEDED(m_context->Map(m_hudVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv))) {
+                UINT n = static_cast<UINT>(v.size()); if (n > kMaxHudVertices) n = kMaxHudVertices;
+                memcpy(mv.pData, v.data(), n * sizeof(HudVertex));
+                m_context->Unmap(m_hudVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_hudVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                m_context->Draw(n, 0);
+            }
+        }
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        return 0;
+    }
+
+    int DrawFlightSetup(const FSX_LauncherState* ui) {
+        if (!m_initialized || !m_context || !ui) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+        if (!m_panelReady && initPanelResources() != 0) return -1;
+        if (!m_panelTriVb || !m_hudVb) return -1;
+        const float xL = -0.58f, xR = 0.58f, yB = -0.68f, yT = 0.68f;
+        std::vector<HudVertex> t, v;
+        t.reserve(64);
+        v.reserve(1024);
+        auto push_quad = [&](float l, float b, float r, float top, float cr, float cg, float cb, float ca) {
+            t.push_back({l, b, cr, cg, cb, ca}); t.push_back({r, b, cr, cg, cb, ca}); t.push_back({r, top, cr, cg, cb, ca});
+            t.push_back({l, b, cr, cg, cb, ca}); t.push_back({r, top, cr, cg, cb, ca}); t.push_back({l, top, cr, cg, cb, ca});
+        };
+        push_quad(xL, yB, xR, yT, 0.05f, 0.09f, 0.16f, 0.92f);
+        push_text(v, "FREE FLIGHT SETUP (F2)", xL + 0.04f, yT - 0.08f, 0.010f, 0.020f, 0.96f, 0.98f, 1.0f, 1.0f);
+        push_text(v, ui->aircraftTitle[0] ? ui->aircraftTitle : ui->aircraftFolder, xL + 0.04f, yT - 0.24f, 0.009f, 0.018f, 0.92f, 0.96f, 1.0f, 1.0f);
+        push_text(v, ui->airportIcao, xL + 0.04f, yT - 0.40f, 0.009f, 0.018f, 0.92f, 0.96f, 1.0f, 1.0f);
+        push_text(v, ui->weatherName, xL + 0.04f, yT - 0.56f, 0.009f, 0.018f, 0.92f, 0.96f, 1.0f, 1.0f);
+        push_text(v, ui->todLabel, xL + 0.04f, yT - 0.72f, 0.009f, 0.018f, 0.92f, 0.96f, 1.0f, 1.0f);
+        push_quad(xR - 0.36f, yB + 0.04f, xR - 0.04f, yB + 0.15f, 0.16f, 0.52f, 0.24f, 0.98f);
+        push_text(v, "FLY NOW!", xR - 0.275f, yB + 0.082f, 0.012f, 0.024f, 1.0f, 1.0f, 1.0f, 1.0f);
+
+        UINT strideHud = sizeof(HudVertex), offset = 0;
+        const float blendFactor[4] = {0, 0, 0, 0};
+        m_context->IASetInputLayout(m_hudLayout);
+        m_context->OMSetDepthStencilState(m_hudDs, 0);
+        m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+        m_context->VSSetShader(m_hudVs, nullptr, 0);
+        m_context->PSSetShader(m_hudPs, nullptr, 0);
+        if (!t.empty()) {
+            D3D11_MAPPED_SUBRESOURCE mt = {};
+            if (SUCCEEDED(m_context->Map(m_panelTriVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mt))) {
+                UINT tn = static_cast<UINT>(t.size()); if (tn > 128) tn = 128;
+                memcpy(mt.pData, t.data(), tn * sizeof(HudVertex));
+                m_context->Unmap(m_panelTriVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_panelTriVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->Draw(tn, 0);
+            }
+        }
+        if (!v.empty()) {
+            D3D11_MAPPED_SUBRESOURCE mv = {};
+            if (SUCCEEDED(m_context->Map(m_hudVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mv))) {
+                UINT n = static_cast<UINT>(v.size()); if (n > kMaxHudVertices) n = kMaxHudVertices;
+                memcpy(mv.pData, v.data(), n * sizeof(HudVertex));
+                m_context->Unmap(m_hudVb, 0);
+                m_context->IASetVertexBuffers(0, 1, &m_hudVb, &strideHud, &offset);
+                m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                m_context->Draw(n, 0);
+            }
+        }
+        m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        return 0;
+    }
+
+    int HitTestFlightSetup(int clientX, int clientY, int* outAction) const {
+        if (m_width == 0 || m_height == 0) return 0;
+        float ndcX = (2.0f * static_cast<float>(clientX) / static_cast<float>(m_width)) - 1.0f;
+        float ndcY = 1.0f - (2.0f * static_cast<float>(clientY) / static_cast<float>(m_height));
+        const float xL = -0.58f, xR = 0.58f, yB = -0.68f, yT = 0.68f;
+        if (ndcX < xL || ndcX > xR || ndcY < yB || ndcY > yT) return 0;
+        int act = 0;
+        if (ndcY >= yB + 0.04f && ndcY <= yB + 0.15f && ndcX >= xR - 0.36f && ndcX <= xR - 0.04f) act = 12;
+        if (outAction) *outAction = act;
+        return 1;
     }
 
     int DrawCockpitPanel(const FSX_CockpitGaugeState* st) {
@@ -1707,6 +2060,26 @@ int __cdecl G2D_DrawCockpitPanel(const FSX_CockpitGaugeState* state) {
 
 int __cdecl G2D_MapClientToPanel(int clientX, int clientY, float* outX640, float* outY480) {
     return g_device ? g_device->MapClientToPanel(clientX, clientY, outX640, outY480) : 0;
+}
+
+int __cdecl G2D_DrawGpsMap(const FSX_GpsMapState* gps) {
+    return g_device ? g_device->DrawGpsMap(gps) : -1;
+}
+
+int __cdecl G2D_HitTestGps(int clientX, int clientY, int pageMode, int* outAction, int* outItemIdx) {
+    return g_device ? g_device->HitTestGps(clientX, clientY, pageMode, outAction, outItemIdx) : 0;
+}
+
+int __cdecl G2D_DrawAtcWindow(const FSX_AtcDisplayState* atc) {
+    return g_device ? g_device->DrawAtcWindow(atc) : -1;
+}
+
+int __cdecl G2D_DrawFlightSetup(const FSX_LauncherState* ui) {
+    return g_device ? g_device->DrawFlightSetup(ui) : -1;
+}
+
+int __cdecl G2D_HitTestFlightSetup(int clientX, int clientY, int* outAction) {
+    return g_device ? g_device->HitTestFlightSetup(clientX, clientY, outAction) : 0;
 }
 
 } // extern "C"

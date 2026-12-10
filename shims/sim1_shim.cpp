@@ -8,6 +8,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,14 +50,58 @@ struct FSX_ControlInputs {
     double rudder;   // -1..1
 };
 
+struct FSX_SystemsInput {
+    double mixture;        // 0..1
+    double propPitch;      // 0..1
+    double trim;           // -1..1
+    double spoilers;       // 0..1
+    int    gearDownCmd;    // 0 or 1
+    int    magnetos;       // 0=OFF, 1=R, 2=L, 3=BOTH, 4=START
+    int    masterBattery;  // 0 or 1
+    int    alternatorOn;   // 0 or 1
+    int    avionicsMaster; // 0 or 1
+    int    fuelSelector;   // 0=OFF, 1=LEFT, 2=RIGHT, 3=BOTH
+    int    pitotHeat;      // 0 or 1
+    int    lightMask;      // bit0=Nav,1=Bcn,2=Ldg,3=Taxi,4=Strobe,5=Panel
+};
+
+struct FSX_SystemsState {
+    double gearPos;          // 0=up .. 1=down
+    int    gearRetractable;  // 0 or 1
+    int    gearWarning;      // 0 or 1
+    double fuelLeftGal;
+    double fuelRightGal;
+    double fuelCapGal;
+    double fuelFlowGph;
+    double busVolts;
+    double batteryAmps;
+    double oilTempC;
+    double oilPressPsi;
+    double egtDegC;
+    double vacuumInHg;
+    double trimPos;
+    double spoilerPos;
+    double mixturePos;
+    double propPos;
+    int    engineRunning;
+    int    isJet;
+    int    isGlider;
+    int    hasConstantSpeedProp;
+    double eyeX, eyeY, eyeZ; // [Views] eyepoint in FSX body coords (meters: right, up, forward)
+};
+
 constexpr double kFeetToMeters = 0.3048;
 constexpr double kMetersToFeet = 1.0 / 0.3048;
 constexpr double kGearHeightMeters = 1.35;
 
 JSBSim::FGFDMExec* g_fdm = nullptr;
+std::mutex g_simMutex;
 FSX_AircraftState g_state = {};
 FSX_AircraftParams g_params = {53.0, 115.0, 163.0, 2700.0, 180.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1663.0, 2550.0};
 FSX_ControlInputs g_controls = {0.75, 0.0, 0.0, 0.0};
+FSX_SystemsInput  g_sysIn = {1.0, 1.0, 0.0, 0.0, 1, 3, 1, 1, 1, 3, 0, 1};
+FSX_SystemsState  g_sysOut = {1.0, 0, 0, 26.5, 26.5, 53.0, 8.5, 28.0, 2.0, 82.0, 65.0, 680.0, 5.0, 0.0, 0.0, 1.0, 1.0, 1, 0, 0, 0, -0.26, 0.55, 0.10};
+char   g_jsbsimModel[64] = "c172r";
 bool g_sim1Initialized = false;
 double g_groundAltMeters = 0.0;
 bool g_onGround = false;
@@ -69,6 +114,35 @@ double g_initLon = -122.3088;
 double g_initAltM = 1000.0;
 double g_initHdg = 360.0;
 double g_initKts = 120.0;
+double g_batterySoc = 1.0;
+double g_wxWindDirDeg = 0.0;
+double g_wxWindSpeedKts = 0.0;
+double g_wxTurbulence = 0.0;
+double g_wxTimeAccum = 0.0;
+
+const char* map_cfg_to_jsbsim_model(const char* cfgPath, int isJet, int isGlider, int engineCount) {
+    char low[512] = {};
+    if (cfgPath) {
+        for (size_t i = 0; i + 1 < sizeof(low) && cfgPath[i]; ++i) {
+            low[i] = static_cast<char>(tolower(static_cast<unsigned char>(cfgPath[i])));
+        }
+    }
+    if (strstr(low, "b737") || strstr(low, "md_83") || strstr(low, "crj")) return "737";
+    if (strstr(low, "a321") || strstr(low, "a320")) return "A320";
+    if (strstr(low, "b747") || strstr(low, "747")) return "B747";
+    if (strstr(low, "lear45")) return "global5000";
+    if (strstr(low, "fa-18") || strstr(low, "f18")) return "f16";
+    if (strstr(low, "p51")) return "p51d";
+    if (strstr(low, "baron")) return "c310";
+    if (strstr(low, "king_air") || strstr(low, "dash8") || strstr(low, "dc3")) return "DHC6";
+    if (strstr(low, "mooney") || strstr(low, "c208") || strstr(low, "extra")) return "c182";
+    if (strstr(low, "pa28")) return "pa28";
+    if (strstr(low, "j3cub") || strstr(low, "maule") || strstr(low, "beaver")) return "J3Cub";
+    if (strstr(low, "dg808") || isGlider) return "sgs233";
+    if (isJet) return (engineCount >= 4) ? "B747" : "737";
+    if (engineCount >= 2) return "c310";
+    return "c172r";
+}
 
 void trim_inplace(char* s) {
     char* p = s;
@@ -112,10 +186,11 @@ void apply_ic_to_jsbsim() {
     }
     ic->SetVcalibratedKtsIC(g_initKts);
     g_fdm->RunIC();
-    g_fdm->SetPropertyValue("propulsion/magneto_cmd", 3);
-    g_fdm->SetPropertyValue("fcs/mixture-cmd-norm", 1.0);
+    g_fdm->SetPropertyValue("propulsion/magneto_cmd", g_sysIn.magnetos >= 3 ? 3 : g_sysIn.magnetos);
+    g_fdm->SetPropertyValue("fcs/mixture-cmd-norm", g_sysIn.mixture);
     g_fdm->SetPropertyValue("fcs/throttle-cmd-norm", g_controls.throttle);
-    g_fdm->GetPropulsion()->InitRunning(-1);
+    g_fdm->SetPropertyValue("gear/gear-cmd-norm", g_sysIn.gearDownCmd ? 1.0 : 0.0);
+    if (!g_sysOut.isGlider) g_fdm->GetPropulsion()->InitRunning(-1);
     sync_state_from_jsbsim();
 }
 
@@ -124,6 +199,7 @@ void apply_ic_to_jsbsim() {
 extern "C" {
 
 int __cdecl Sim1_Init(void) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     if (g_fdm) {
         delete g_fdm;
         g_fdm = nullptr;
@@ -172,6 +248,7 @@ void __cdecl Sim1_Deinit(void) {
 }
 
 void __cdecl Sim1_SetControls(double throttle, double elevator, double aileron, double rudder) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     g_controls.throttle = (throttle < 0.0) ? 0.0 : (throttle > 1.0 ? 1.0 : throttle);
     g_controls.elevator = elevator;
     g_controls.aileron = aileron;
@@ -179,23 +256,49 @@ void __cdecl Sim1_SetControls(double throttle, double elevator, double aileron, 
 }
 
 int __cdecl Sim1_Step(double dtSeconds) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     if (!g_sim1Initialized || !g_fdm || dtSeconds <= 0.0) return -1;
 
     const bool prevOnGround = g_onGround;
     const double prevVsFpm = g_state.verticalSpeedFpm;
 
     g_fdm->GetInertial()->SetTerrainElevation(g_groundAltMeters * kMetersToFeet);
-    g_fdm->SetPropertyValue("propulsion/magneto_cmd", 3);
-    g_fdm->SetPropertyValue("fcs/mixture-cmd-norm", 1.0);
-    g_fdm->SetPropertyValue("fcs/throttle-cmd-norm", g_controls.throttle);
+    bool hasFuel = (g_sysIn.fuelSelector == 1 && g_sysOut.fuelLeftGal > 0.01) ||
+                   (g_sysIn.fuelSelector == 2 && g_sysOut.fuelRightGal > 0.01) ||
+                   (g_sysIn.fuelSelector == 3 && (g_sysOut.fuelLeftGal > 0.01 || g_sysOut.fuelRightGal > 0.01));
+    if (g_sysOut.isGlider) hasFuel = false;
+
+    int magCmd = (g_sysIn.magnetos == 4) ? 3 : g_sysIn.magnetos;
+    bool starterOn = (g_sysIn.magnetos == 4 && g_sysIn.masterBattery && g_sysOut.busVolts > 9.0 && hasFuel);
+    double effMix = (hasFuel && magCmd > 0) ? g_sysIn.mixture : 0.0;
+    double effThr = (g_sysOut.isGlider || !hasFuel || magCmd == 0) ? 0.0 : g_controls.throttle;
+
+    g_fdm->SetPropertyValue("propulsion/magneto_cmd", magCmd);
+    g_fdm->SetPropertyValue("propulsion/starter_cmd", starterOn ? 1 : 0);
+    g_fdm->SetPropertyValue("fcs/mixture-cmd-norm", effMix);
+    g_fdm->SetPropertyValue("fcs/advance-cmd-norm", g_sysIn.propPitch);
+    g_fdm->SetPropertyValue("fcs/throttle-cmd-norm", effThr);
     // JSBSim elevator convention: negative = pull back (nose up)
     g_fdm->SetPropertyValue("fcs/elevator-cmd-norm", -g_controls.elevator);
+    g_fdm->SetPropertyValue("fcs/pitch-trim-cmd-norm", -g_sysIn.trim);
     g_fdm->SetPropertyValue("fcs/aileron-cmd-norm", g_controls.aileron);
     g_fdm->SetPropertyValue("fcs/rudder-cmd-norm", g_controls.rudder + (g_onGround ? g_controls.aileron * 0.6 : 0.0));
     g_fdm->SetPropertyValue("fcs/flap-cmd-norm", g_flaps);
+    g_fdm->SetPropertyValue("fcs/speedbrake-cmd-norm", g_sysIn.spoilers);
+    g_fdm->SetPropertyValue("gear/gear-cmd-norm", g_sysOut.gearRetractable ? (g_sysIn.gearDownCmd ? 1.0 : 0.0) : 1.0);
     g_fdm->SetPropertyValue("fcs/left-brake-cmd-norm", g_brakesOn ? 1.0 : 0.0);
     g_fdm->SetPropertyValue("fcs/right-brake-cmd-norm", g_brakesOn ? 1.0 : 0.0);
     g_fdm->SetPropertyValue("fcs/center-brake-cmd-norm", g_brakesOn ? 1.0 : 0.0);
+
+    g_wxTimeAccum += dtSeconds;
+    double ktsToFps = 1.68781;
+    double toRad = (g_wxWindDirDeg + 180.0) * (3.14159265358979323846 / 180.0);
+    double gust = g_wxTurbulence * (sin(g_wxTimeAccum * 1.7) * 0.6 + sin(g_wxTimeAccum * 4.3) * 0.4) * 12.0;
+    double wFps = (g_wxWindSpeedKts + gust) * ktsToFps;
+    if (wFps < 0.0) wFps = 0.0;
+    g_fdm->SetPropertyValue("atmosphere/wind-north-fps", cos(toRad) * wFps);
+    g_fdm->SetPropertyValue("atmosphere/wind-east-fps",  sin(toRad) * wFps);
+    g_fdm->SetPropertyValue("atmosphere/turbulence/magnitude-norm", g_wxTurbulence);
 
     int subSteps = static_cast<int>(dtSeconds * 120.0 + 0.5);
     if (subSteps < 1) subSteps = 1;
@@ -205,6 +308,83 @@ int __cdecl Sim1_Step(double dtSeconds) {
     }
 
     sync_state_from_jsbsim();
+    if (!hasFuel || magCmd == 0) {
+        g_state.rpm = starterOn ? 320.0 : (g_state.airspeedKts > 45.0 ? g_state.airspeedKts * 8.0 : 0.0);
+    }
+    g_sysOut.engineRunning = (hasFuel && magCmd > 0 && g_state.rpm > 450.0) ? 1 : 0;
+
+    // Gear transit & warning
+    if (g_sysOut.gearRetractable) {
+        double targetG = g_sysIn.gearDownCmd ? 1.0 : 0.0;
+        double rateG = dtSeconds / 3.5;
+        if (g_sysOut.gearPos < targetG) g_sysOut.gearPos = (g_sysOut.gearPos + rateG > targetG) ? targetG : (g_sysOut.gearPos + rateG);
+        else if (g_sysOut.gearPos > targetG) g_sysOut.gearPos = (g_sysOut.gearPos - rateG < targetG) ? targetG : (g_sysOut.gearPos - rateG);
+    } else {
+        g_sysOut.gearPos = 1.0;
+    }
+    double aglM = g_state.altMeters - g_groundAltMeters;
+    g_sysOut.gearWarning = (g_sysOut.gearRetractable && g_sysOut.gearPos < 0.95 &&
+                            g_controls.throttle < 0.25 && aglM < 150.0 && !g_onGround) ? 1 : 0;
+
+    // Fuel consumption
+    if (g_sysOut.engineRunning) {
+        double baseGph = g_sysOut.isJet ? (180.0 + g_controls.throttle * 620.0)
+                                        : (3.5 + (g_params.maxRatedHp / 180.0) * g_controls.throttle * (0.4 + 0.6 * g_sysIn.mixture) * 11.0);
+        g_sysOut.fuelFlowGph = baseGph;
+        double burned = baseGph * (dtSeconds / 3600.0);
+        if (g_sysIn.fuelSelector == 1) {
+            g_sysOut.fuelLeftGal = (g_sysOut.fuelLeftGal > burned) ? (g_sysOut.fuelLeftGal - burned) : 0.0;
+        } else if (g_sysIn.fuelSelector == 2) {
+            g_sysOut.fuelRightGal = (g_sysOut.fuelRightGal > burned) ? (g_sysOut.fuelRightGal - burned) : 0.0;
+        } else if (g_sysIn.fuelSelector == 3) {
+            double half = burned * 0.5;
+            g_sysOut.fuelLeftGal  = (g_sysOut.fuelLeftGal  > half) ? (g_sysOut.fuelLeftGal  - half) : 0.0;
+            g_sysOut.fuelRightGal = (g_sysOut.fuelRightGal > half) ? (g_sysOut.fuelRightGal - half) : 0.0;
+        }
+    } else {
+        g_sysOut.fuelFlowGph = 0.0;
+    }
+
+    // Electrical bus & battery dynamics
+    double loadAmps = 0.0;
+    if (g_sysIn.masterBattery) {
+        loadAmps += 2.5;
+        if (g_sysIn.avionicsMaster) loadAmps += 6.0;
+        if (g_sysIn.pitotHeat) loadAmps += 8.0;
+        if (g_sysIn.lightMask & 4) loadAmps += 10.0; // landing lights
+        if (g_sysIn.lightMask & (1 | 2 | 8 | 16 | 32)) loadAmps += 4.5;
+        if (starterOn) loadAmps += 85.0;
+    }
+    bool altCharging = (g_sysOut.engineRunning && g_sysIn.alternatorOn && g_sysIn.masterBattery);
+    if (altCharging) {
+        g_batterySoc += dtSeconds * 0.008;
+        if (g_batterySoc > 1.0) g_batterySoc = 1.0;
+        g_sysOut.busVolts = 28.0;
+        g_sysOut.batteryAmps = (g_batterySoc < 0.99) ? 14.0 : 1.5;
+    } else if (g_sysIn.masterBattery) {
+        g_batterySoc -= (loadAmps * dtSeconds) / (24.0 * 3600.0);
+        if (g_batterySoc < 0.0) g_batterySoc = 0.0;
+        g_sysOut.busVolts = (g_batterySoc > 0.02) ? (20.0 + 4.8 * g_batterySoc - (starterOn ? 3.5 : 0.0)) : 0.0;
+        g_sysOut.batteryAmps = -loadAmps;
+    } else {
+        g_sysOut.busVolts = 0.0;
+        g_sysOut.batteryAmps = 0.0;
+    }
+
+    // Engine temps & vacuum
+    double targetOilT = g_sysOut.engineRunning ? (68.0 + g_controls.throttle * 28.0) : 22.0;
+    double targetOilP = g_sysOut.engineRunning ? (45.0 + (g_state.rpm / 2700.0) * 35.0) : 0.0;
+    double targetEgt  = g_sysOut.engineRunning ? (540.0 + g_controls.throttle * 260.0) : 22.0;
+    double targetVac  = g_sysOut.engineRunning ? (4.8 + 0.3 * (g_state.rpm / 2700.0)) : 0.0;
+    double alphaT = (dtSeconds * 0.4 > 1.0) ? 1.0 : (dtSeconds * 0.4);
+    g_sysOut.oilTempC    += (targetOilT - g_sysOut.oilTempC) * alphaT;
+    g_sysOut.oilPressPsi += (targetOilP - g_sysOut.oilPressPsi) * alphaT;
+    g_sysOut.egtDegC     += (targetEgt  - g_sysOut.egtDegC) * alphaT;
+    g_sysOut.vacuumInHg  += (targetVac  - g_sysOut.vacuumInHg) * alphaT;
+    g_sysOut.trimPos      = g_sysIn.trim;
+    g_sysOut.spoilerPos   = g_sysIn.spoilers;
+    g_sysOut.mixturePos   = g_sysIn.mixture;
+    g_sysOut.propPos      = g_sysIn.propPitch;
 
     bool wow = (g_fdm->GetPropertyValue("gear/unit[0]/WOW") > 0.5) ||
                (g_fdm->GetPropertyValue("gear/unit[1]/WOW") > 0.5) ||
@@ -221,12 +401,14 @@ int __cdecl Sim1_Step(double dtSeconds) {
 }
 
 int __cdecl Sim1_GetAircraftState(FSX_AircraftState* outState) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     if (!g_sim1Initialized || !outState) return -1;
     *outState = g_state;
     return 0;
 }
 
 void __cdecl Sim1_SetPosition(double latDeg, double lonDeg, double altMeters, double headingDeg) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     g_initLat = latDeg;
     g_initLon = lonDeg;
     g_initAltM = altMeters;
@@ -236,12 +418,18 @@ void __cdecl Sim1_SetPosition(double latDeg, double lonDeg, double altMeters, do
 }
 
 int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     if (!cfgPath || !*cfgPath) return -1;
     FILE* fp = nullptr;
     if (fopen_s(&fp, cfgPath, "r") != 0 || !fp) return -1;
 
     char line[512] = {};
     char section[64] = {};
+    int isJet = 0, isGlider = 0, engCount = 1, retractGear = 0, constProp = 0;
+    double leftCap = 0.0, rightCap = 0.0, centerCap = 0.0;
+    double refLonFt = 0.0, refLatFt = 0.0, refVertFt = 0.0;
+    double rawEyeLonFt = 0.0, rawEyeLatFt = 0.0, rawEyeVertFt = 0.0;
+    bool hasEyepoint = false;
     while (fgets(line, sizeof(line), fp)) {
         if (char* sc = strchr(line, ';')) *sc = '\0';
         if (char* sl = strstr(line, "//")) *sl = '\0';
@@ -273,6 +461,51 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
             if (strcmp(key, "max_rated_rpm") == 0 && dval > 0.0) g_params.maxRatedRpm = dval;
             else if (strcmp(key, "max_rated_hp") == 0 && dval > 0.0) g_params.maxRatedHp = dval;
             else if (strcmp(key, "power_scalar") == 0 && dval > 0.0) g_params.powerScalar = dval;
+        } else if (strcmp(section, "turbineenginedata") == 0 || strcmp(section, "jet_engine") == 0) {
+            isJet = 1;
+            if (strcmp(key, "static_thrust") == 0 && dval > 0.0) g_params.maxRatedHp = dval * 0.1;
+        } else if (strcmp(section, "generalenginedata") == 0) {
+            if (strcmp(key, "engine_type") == 0) {
+                int et = atoi(val);
+                if (et == 1 || et == 5) isJet = 1;
+                else if (et == 2) isGlider = 1;
+            } else if (strncmp(key, "engine.", 7) == 0) {
+                int idx = atoi(key + 7) + 1;
+                if (idx > engCount) engCount = idx;
+            }
+        } else if (strcmp(section, "propeller") == 0) {
+            if (strcmp(key, "propeller_type") == 0 && atoi(val) == 0) constProp = 1;
+        } else if (strcmp(section, "contact_points") == 0) {
+            if (strncmp(key, "point.", 6) == 0) {
+                // FSX point.N = class, lon, lat, vert, impact, brake, wheel_rad, steer, static_comp, max_stat, damp, ext_time, ret_time
+                double fields[16] = {};
+                int nf = 0;
+                const char* p = val;
+                while (*p && nf < 16) {
+                    fields[nf++] = atof(p);
+                    const char* comma = strchr(p, ',');
+                    if (!comma) break;
+                    p = comma + 1;
+                }
+                if (nf >= 13 && static_cast<int>(fields[0]) == 1 && fields[11] > 0.5 && fields[12] > 0.5) {
+                    retractGear = 1;
+                }
+            }
+        } else if (strcmp(section, "fuel") == 0) {
+            const char* comma = val;
+            for (int c = 0; c < 3 && comma; ++c) comma = strchr(comma + (c ? 1 : 0), ',');
+            if (comma) {
+                double gal = atof(comma + 1);
+                if (strcmp(key, "leftmain") == 0) leftCap = gal;
+                else if (strcmp(key, "rightmain") == 0) rightCap = gal;
+                else if (strcmp(key, "center1") == 0) centerCap = gal;
+            }
+        } else if (strcmp(section, "views") == 0) {
+            if (strcmp(key, "eyepoint") == 0) {
+                if (sscanf_s(val, "%lf , %lf , %lf", &rawEyeLonFt, &rawEyeLatFt, &rawEyeVertFt) >= 2) {
+                    hasEyepoint = true;
+                }
+            }
         } else if (strcmp(section, "flight_tuning") == 0) {
             if (strcmp(key, "parasite_drag_scalar") == 0 && dval > 0.0) g_params.parasiteDragScalar = dval;
             else if (strcmp(key, "elevator_effectiveness") == 0 && dval > 0.0) g_params.elevatorEffectiveness = dval;
@@ -281,9 +514,63 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
         } else if (strcmp(section, "weight_and_balance") == 0) {
             if (strcmp(key, "empty_weight") == 0 && dval > 0.0) g_params.emptyWeightLbs = dval;
             else if (strcmp(key, "max_gross_weight") == 0 && dval > 0.0) g_params.maxGrossWeightLbs = dval;
+            else if (strcmp(key, "reference_datum_position") == 0) {
+                sscanf_s(val, "%lf , %lf , %lf", &refLonFt, &refLatFt, &refVertFt);
+            }
         }
     }
     fclose(fp);
+
+    g_sysOut.isJet = isJet;
+    g_sysOut.isGlider = isGlider;
+    g_sysOut.gearRetractable = retractGear;
+    g_sysOut.hasConstantSpeedProp = constProp;
+    g_sysOut.gearPos = 1.0;
+    if (hasEyepoint) {
+        g_sysOut.eyeX = (rawEyeLatFt + refLatFt) * kFeetToMeters;
+        g_sysOut.eyeY = (rawEyeVertFt + refVertFt) * kFeetToMeters;
+        g_sysOut.eyeZ = (rawEyeLonFt + refLonFt) * kFeetToMeters;
+    } else {
+        g_sysOut.eyeX = -0.26;
+        g_sysOut.eyeY = 0.55;
+        g_sysOut.eyeZ = 0.10;
+    }
+    double totalCap = leftCap + rightCap + centerCap;
+    if (totalCap > 1.0) {
+        g_sysOut.fuelCapGal = totalCap;
+        g_sysOut.fuelLeftGal = (leftCap > 0.0) ? leftCap : totalCap * 0.5;
+        g_sysOut.fuelRightGal = (rightCap > 0.0) ? rightCap : (totalCap - g_sysOut.fuelLeftGal);
+    }
+
+    const char* targetModel = map_cfg_to_jsbsim_model(cfgPath, isJet, isGlider, engCount);
+    if (g_fdm && strcmp(g_jsbsimModel, targetModel) != 0) {
+        auto* nextFdm = new JSBSim::FGFDMExec();
+        nextFdm->SetDebugLevel(0);
+#ifdef FSX_JSBSIM_ROOT
+        nextFdm->SetRootDir(SGPath(FSX_JSBSIM_ROOT));
+#else
+        nextFdm->SetRootDir(SGPath("third_party/jsbsim"));
+#endif
+        nextFdm->SetAircraftPath(SGPath("aircraft"));
+        nextFdm->SetEnginePath(SGPath("engine"));
+        nextFdm->SetSystemsPath(SGPath("systems"));
+        if (nextFdm->LoadModel(targetModel)) {
+            if (g_sim1Initialized && g_state.latDeg != 0.0) {
+                g_initLat = g_state.latDeg;
+                g_initLon = g_state.lonDeg;
+                g_initAltM = g_state.altMeters;
+                g_initHdg = g_state.headingDeg;
+                g_initKts = g_state.airspeedKts;
+            }
+            delete g_fdm;
+            g_fdm = nextFdm;
+            _snprintf_s(g_jsbsimModel, sizeof(g_jsbsimModel), _TRUNCATE, "%s", targetModel);
+            g_fdm->Setdt(1.0 / 120.0);
+            apply_ic_to_jsbsim();
+        } else {
+            delete nextFdm;
+        }
+    }
     return 0;
 }
 
@@ -294,6 +581,7 @@ int __cdecl Sim1_GetAircraftParams(FSX_AircraftParams* outParams) {
 }
 
 void __cdecl Sim1_SetGroundElevation(double groundMeters) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     g_groundAltMeters = groundMeters;
     if (g_fdm) g_fdm->GetInertial()->SetTerrainElevation(groundMeters * kMetersToFeet);
 }
@@ -316,8 +604,33 @@ int __cdecl Sim1_ConsumeTouchdown(void) {
 void __cdecl Sim1_SetBrakes(int brakesOn) { g_brakesOn = (brakesOn != 0); }
 
 void __cdecl Sim1_SetAirspeed(double kts) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
     g_initKts = (kts < 0.0) ? 0.0 : kts;
     apply_ic_to_jsbsim();
+}
+
+void __cdecl Sim1_SetSystemsInput(const FSX_SystemsInput* inSys) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
+    if (!inSys) return;
+    g_sysIn = *inSys;
+    if (g_sysIn.mixture < 0.0) g_sysIn.mixture = 0.0; else if (g_sysIn.mixture > 1.0) g_sysIn.mixture = 1.0;
+    if (g_sysIn.propPitch < 0.0) g_sysIn.propPitch = 0.0; else if (g_sysIn.propPitch > 1.0) g_sysIn.propPitch = 1.0;
+    if (g_sysIn.trim < -1.0) g_sysIn.trim = -1.0; else if (g_sysIn.trim > 1.0) g_sysIn.trim = 1.0;
+    if (g_sysIn.spoilers < 0.0) g_sysIn.spoilers = 0.0; else if (g_sysIn.spoilers > 1.0) g_sysIn.spoilers = 1.0;
+}
+
+int __cdecl Sim1_GetSystemsState(FSX_SystemsState* outSys) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
+    if (!outSys) return -1;
+    *outSys = g_sysOut;
+    return 0;
+}
+
+void __cdecl Sim1_SetWeatherWind(double windDirDeg, double windSpeedKts, double turbulence) {
+    std::lock_guard<std::mutex> lock(g_simMutex);
+    g_wxWindDirDeg = windDirDeg;
+    g_wxWindSpeedKts = (windSpeedKts < 0.0) ? 0.0 : windSpeedKts;
+    g_wxTurbulence = (turbulence < 0.0) ? 0.0 : (turbulence > 1.0 ? 1.0 : turbulence);
 }
 
 } // extern "C"

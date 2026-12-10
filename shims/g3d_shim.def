@@ -29,3 +29,9 @@ EXPORTS
     G3D_AddGenericBuilding              @26  NONAME
     G3D_AddWindsock                     @27  NONAME
     G3D_AddVectorStrip                  @28  NONAME
+    G3D_RaycastCockpit                  @29  NONAME
+    G3D_SetCockpitEyepoint              @30  NONAME
+    G3D_SetSystemsAnim                  @31  NONAME
+    G3D_RegisterAiMDL                   @32  NONAME
+    G3D_UpdateAiTraffic                 @33  NONAME
+    G3D_SetGraphicsOptions              @34  NONAME

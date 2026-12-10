@@ -450,6 +450,160 @@ static bool prompt_airport_icao(HWND parent, char* outIcao, size_t maxSz) {
     return false;
 }
 
+struct FreeFlightDialogResult {
+    int  acIdx = 0;
+    char icao[16] = {};
+    char destIcao[16] = {};
+    int  wxIdx = 0;
+    int  todIdx = 0;
+    bool showAtc = false;
+    bool shadowsOn = true;
+    bool approachLightsOn = true;
+    bool showHud = false;
+};
+
+static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, FreeFlightDialogResult& res) {
+    struct State {
+        bool done = false;
+        bool flyNow = false;
+        FreeFlightDialogResult* r = nullptr;
+        HWND cbAc = nullptr, edIcao = nullptr, edDest = nullptr, cbWx = nullptr, cbTod = nullptr;
+        HWND chkAtc = nullptr, chkShad = nullptr, chkPapi = nullptr, chkHud = nullptr;
+    };
+    State st;
+    st.r = &res;
+
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSA wc = {};
+        wc.lpfnWndProc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            auto* s = reinterpret_cast<State*>(GetWindowLongPtrA(hw, GWLP_USERDATA));
+            if (msg == WM_CREATE) {
+                auto* cs = reinterpret_cast<CREATESTRUCTA*>(lp);
+                SetWindowLongPtrA(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                return 0;
+            }
+            if (msg == WM_COMMAND && s) {
+                if (LOWORD(wp) == 100) {
+                    s->r->acIdx = static_cast<int>(SendMessageA(s->cbAc, CB_GETCURSEL, 0, 0));
+                    if (s->r->acIdx < 0) s->r->acIdx = 0;
+                    GetWindowTextA(s->edIcao, s->r->icao, sizeof(s->r->icao));
+                    GetWindowTextA(s->edDest, s->r->destIcao, sizeof(s->r->destIcao));
+                    s->r->wxIdx = static_cast<int>(SendMessageA(s->cbWx, CB_GETCURSEL, 0, 0));
+                    if (s->r->wxIdx < 0) s->r->wxIdx = 0;
+                    s->r->todIdx = static_cast<int>(SendMessageA(s->cbTod, CB_GETCURSEL, 0, 0));
+                    if (s->r->todIdx < 0) s->r->todIdx = 0;
+                    s->r->showAtc = (SendMessageA(s->chkAtc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s->r->shadowsOn = (SendMessageA(s->chkShad, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s->r->approachLightsOn = (SendMessageA(s->chkPapi, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s->r->showHud = (SendMessageA(s->chkHud, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s->flyNow = true;
+                    s->done = true;
+                    DestroyWindow(hw);
+                    return 0;
+                }
+                if (LOWORD(wp) == 101) {
+                    s->flyNow = false;
+                    s->done = true;
+                    DestroyWindow(hw);
+                    return 0;
+                }
+            }
+            if (msg == WM_CLOSE && s) {
+                s->flyNow = false;
+                s->done = true;
+                DestroyWindow(hw);
+                return 0;
+            }
+            return DefWindowProcA(hw, msg, wp, lp);
+        };
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+        wc.lpszClassName = "FSXFreeFlightDlg";
+        RegisterClassA(&wc);
+        reg = true;
+    }
+
+    const int W = 540, H = 415;
+    int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
+    int sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
+    HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME, "FSXFreeFlightDlg",
+                               "Microsoft Flight Simulator X - Free Flight",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                               sx, sy, W, H, nullptr, nullptr, GetModuleHandleA(nullptr), &st);
+    if (!dlg) return true;
+
+    HFONT hFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    auto addCtrl = [&](const char* cls, const char* txt, DWORD style, DWORD exStyle,
+                       int x, int y, int w, int h, int id) -> HWND {
+        HWND cw = CreateWindowExA(exStyle, cls, txt, WS_CHILD | WS_VISIBLE | style,
+                                  x, y, w, h, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                  GetModuleHandleA(nullptr), nullptr);
+        if (cw) SendMessageA(cw, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+        return cw;
+    };
+
+    addCtrl("BUTTON", "1. Current Aircraft", BS_GROUPBOX, 0, 14, 10, 496, 56, 0);
+    st.cbAc = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 26, 30, 472, 220, 1);
+    for (const char* t : acTitles) {
+        SendMessageA(st.cbAc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+    }
+    SendMessageA(st.cbAc, CB_SETCURSEL, res.acIdx, 0);
+
+    addCtrl("BUTTON", "2. Departure & Flight Plan", BS_GROUPBOX, 0, 14, 74, 242, 82, 0);
+    addCtrl("STATIC", "Departure ICAO:", 0, 0, 26, 96, 105, 18, 0);
+    st.edIcao = addCtrl("EDIT", res.icao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 136, 93, 106, 22, 2);
+    addCtrl("STATIC", "Dest ICAO (Opt):", 0, 0, 26, 126, 105, 18, 0);
+    st.edDest = addCtrl("EDIT", res.destIcao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 136, 123, 106, 22, 3);
+
+    addCtrl("BUTTON", "3. Weather & Time of Day", BS_GROUPBOX, 0, 268, 74, 242, 82, 0);
+    addCtrl("STATIC", "Weather:", 0, 0, 280, 96, 62, 18, 0);
+    st.cbWx = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 93, 152, 180, 4);
+    const char* kWxItems[6] = {"Fair Weather", "Scattered Clouds", "Overcast", "Thunderstorms", "Snow", "Clear Skies"};
+    for (int i = 0; i < 6; ++i) SendMessageA(st.cbWx, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kWxItems[i]));
+    SendMessageA(st.cbWx, CB_SETCURSEL, res.wxIdx % 6, 0);
+
+    addCtrl("STATIC", "Time:", 0, 0, 280, 126, 62, 18, 0);
+    st.cbTod = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 123, 152, 160, 5);
+    const char* kTodItems[5] = {"Afternoon (15:00)", "Dusk (18:24)", "Night (22:00)", "Dawn (06:12)", "Noon (12:00)"};
+    for (int i = 0; i < 5; ++i) SendMessageA(st.cbTod, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kTodItems[i]));
+    SendMessageA(st.cbTod, CB_SETCURSEL, res.todIdx % 5, 0);
+
+    addCtrl("BUTTON", "4. Flight & Graphics Options", BS_GROUPBOX, 0, 14, 166, 496, 118, 0);
+    st.chkAtc  = addCtrl("BUTTON", "Launch flight with ATC window open", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 188, 250, 20, 6);
+    st.chkShad = addCtrl("BUTTON", "Aircraft Ground Shadows", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 214, 220, 20, 7);
+    st.chkPapi = addCtrl("BUTTON", "PAPI && Approach Lights (Daytime)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 240, 250, 20, 8);
+    st.chkHud  = addCtrl("BUTTON", "Show Flight HUD", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 290, 188, 200, 20, 9);
+    SendMessageA(st.chkAtc,  BM_SETCHECK, res.showAtc ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageA(st.chkShad, BM_SETCHECK, res.shadowsOn ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageA(st.chkPapi, BM_SETCHECK, res.approachLightsOn ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageA(st.chkHud,  BM_SETCHECK, res.showHud ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    addCtrl("STATIC", "In-Flight Keys: F11 Switch Plane | F5 Weather | T Time | F4 GPS | F8 Replay | F12 ATC",
+            0, 0, 16, 296, 494, 20, 0);
+
+    addCtrl("BUTTON", "FLY NOW!", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 314, 330, 110, 32, 100);
+    addCtrl("BUTTON", "Exit", WS_TABSTOP, 0, 434, 330, 76, 32, 101);
+
+    MSG msg = {};
+    while (!st.done && GetMessageA(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            SendMessageA(dlg, WM_COMMAND, 100, 0);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessageA(dlg, WM_COMMAND, 101, 0);
+            continue;
+        }
+        if (!IsDialogMessageA(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
+    return st.flyNow;
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
     int headlessTicks = parse_flag_int(lpCmdLine, "--headless-ticks=", 10);
     if (lpCmdLine && strstr(lpCmdLine, "--headless") != nullptr) {
@@ -500,9 +654,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         return (completed == static_cast<uintptr_t>(targetTicks)) ? 0 : 2;
     }
 
+    bool useExternalMenu = (!automatedD3D11 && !g_headlessMode && (!lpCmdLine || strstr(lpCmdLine, "--no-menu") == nullptr));
     HWND hwnd = app->GetMainWnd(0);
     if (!hwnd) {
-        hwnd = create_fs98main_window(hInstance, 1280, 720, !automatedD3D11);
+        hwnd = create_fs98main_window(hInstance, 1280, 720, !automatedD3D11 && !useExternalMenu);
     }
     if (!hwnd) {
         app->Shutdown();
@@ -595,6 +750,39 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         int   adfKhz, adfValid;
         char  nav1Ident[8];
         char  adfIdent[8];
+        int   com1StbyKhz, nav1StbyKhz;
+        int   apMaster, apHdgHold, apNavHold, apAprHold, apAltHold, navGpsMode;
+        float apAltTargetFt;
+    };
+
+    struct FSX_GpsMapSymbol {
+        float   xNm, zNm;
+        uint8_t kind;
+        char    ident[8];
+    };
+
+    struct FSX_GpsNearestAirport {
+        char  ident[8];
+        float distNm;
+        float brgDeg;
+    };
+
+    struct FSX_GpsMapState {
+        double acLatDeg, acLonDeg;
+        float  headingDeg, airspeedKts, rangeNm;
+        int    navGpsMode;
+        int    apMaster, apHdgHold, apNavHold, apAprHold, apAltHold;
+        float  apAltTargetFt;
+        char   activeWptIdent[8];
+        float  activeWptDistNm, activeWptBrgDeg, activeWptDtkDeg, activeWptXteNm;
+        int    routeCount, activeLegIdx, symbolCount;
+        float  routeXNm[16], routeZNm[16];
+        char   routeIdent[16][8];
+        FSX_GpsMapSymbol symbols[64];
+        int    pageMode; // 0 = MAP, 1 = FPL, 2 = NRST
+        int    trackUp;  // 0 = North-Up, 1 = Track-Up
+        int    nearestCount;
+        FSX_GpsNearestAirport nearest[6];
     };
 
     using G2DInitFn       = void(__cdecl*)(void);
@@ -606,6 +794,30 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     using G2DLoadPanelFn  = int(__cdecl*)(const char*, const char*);
     using G2DDrawPanelFn  = int(__cdecl*)(const FSX_CockpitGaugeState*);
     using G2DMapPanelFn   = int(__cdecl*)(int, int, float*, float*);
+    using G2DDrawGpsFn    = int(__cdecl*)(const FSX_GpsMapState*);
+    using G2DHitGpsFn     = int(__cdecl*)(int, int, int, int*, int*);
+    struct FSX_AtcDisplayState {
+        char stationTitle[48];
+        char lastAtcMsg[128];
+        char lastPilotMsg[128];
+        char options[4][64];
+        int  optionCount;
+        int  aiTrafficCount;
+        char taxiInfo[64];
+    };
+    using G2DDrawAtcFn    = int(__cdecl*)(const FSX_AtcDisplayState*);
+    struct FSX_LauncherState {
+        char aircraftTitle[64];
+        char aircraftFolder[32];
+        char airportIcao[16];
+        char weatherName[32];
+        char todLabel[24];
+        int  shadowsOn;
+        int  approachLightsOn;
+        int  hudOn;
+    };
+    using G2DDrawSetupFn  = int(__cdecl*)(const FSX_LauncherState*);
+    using G2DHitSetupFn   = int(__cdecl*)(int, int, int*);
     using G3DInitFn       = int(__cdecl*)(void);
     using G3DDeinitFn     = void(__cdecl*)(void);
     using G3DRenderFn     = int(__cdecl*)(void);
@@ -633,12 +845,39 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     using G3DAddGenBldgFn   = void(__cdecl*)(const FSX_GenericBldgDesc*);
     using G3DAddWindsockFn  = void(__cdecl*)(float, float, float, float, float);
     using G3DAddVecStripFn  = void(__cdecl*)(const float*, int, float, const char*, float);
+    using G3DRaycastVcFn    = int(__cdecl*)(int, int, int, int, int*, float*, float*);
+    using G3DVcEyeFn        = void(__cdecl*)(float, float, float);
+    using G3DSysAnimFn      = void(__cdecl*)(float, float, float, float, float, int, int, int, int);
+    struct FSX_AiDrawState {
+        int   slot;
+        float wx, wy, wz, pitchDeg, bankDeg, headingDeg;
+    };
+    using G3DRegAiMdlFn     = int(__cdecl*)(int, const char*);
+    using G3DUpdateAiFn     = void(__cdecl*)(const FSX_AiDrawState*, int);
+    using G3DSetGfxFn       = void(__cdecl*)(int, int);
+
+    struct FSX_SystemsInput {
+        double mixture, propPitch, trim, spoilers;
+        int    gearDownCmd, magnetos, masterBattery, alternatorOn, avionicsMaster, fuelSelector, pitotHeat, lightMask;
+    };
+    struct FSX_SystemsState {
+        double gearPos;
+        int    gearRetractable, gearWarning;
+        double fuelLeftGal, fuelRightGal, fuelCapGal, fuelFlowGph;
+        double busVolts, batteryAmps, oilTempC, oilPressPsi, egtDegC, vacuumInHg;
+        double trimPos, spoilerPos, mixturePos, propPos;
+        int    engineRunning, isJet, isGlider, hasConstantSpeedProp;
+        double eyeX, eyeY, eyeZ;
+    };
 
     using SimInitFn       = int(__cdecl*)(void);
     using SimDeinitFn     = void(__cdecl*)(void);
     using SimStepFn       = int(__cdecl*)(double);
     using SimGetStateFn   = int(__cdecl*)(FSX_AircraftState*);
     using SimSetCtrlFn    = void(__cdecl*)(double, double, double, double);
+    using SimSetSysFn     = void(__cdecl*)(const FSX_SystemsInput*);
+    using SimGetSysFn     = int(__cdecl*)(FSX_SystemsState*);
+    using SimSetWindFn    = void(__cdecl*)(double, double, double);
     using SimSetPosFn     = void(__cdecl*)(double, double, double, double);
     using SimLoadCfgFn    = int(__cdecl*)(const char*);
     using SimSetGndFn     = void(__cdecl*)(double);
@@ -651,10 +890,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     using SndListenFn     = void(__cdecl*)(double, double, double, int);
     using SndEngFn        = void(__cdecl*)(double, double);
     using SndWarnFn       = void(__cdecl*)(int, int, int);
+    struct FSX_SpatialSoundSource {
+        int    kind;
+        double x, y, z;
+        double speedKts;
+    };
+    using SndLoadSetFn    = int(__cdecl*)(const char*);
+    using SndSpatialFn    = void(__cdecl*)(const FSX_SpatialSoundSource*, int, double);
+    using SndEnvFn        = void(__cdecl*)(double, int, int, int, int, int);
     using WxInitFn        = void(__cdecl*)(void);
     using WxDeinitFn      = void(__cdecl*)(void);
     using WxAtAltFn       = int(__cdecl*)(double, FSX_Atmosphere*);
     using WxSetTodFn      = int(__cdecl*)(double);
+    using WxSetPresetFn   = int(__cdecl*)(int);
+    struct FSX_SkyStateHost {
+        double sunDirX, sunDirY, sunDirZ, visibilityMeters, cloudCoverage, windDirDeg, windSpeedKts, timeOfDayHours;
+        double cloudBaseM, cloudTopM;
+        int    precipType;
+        double precipIntensity, turbulence;
+    };
+    using WxGetSkyFn      = int(__cdecl*)(FSX_SkyStateHost*);
     using PanelsSyncFn    = void(__cdecl*)(double, double, double, double, double, double);
     using PanelsCockpitFn = void(__cdecl*)(double, double, double, int, int, int, int, double, double, int, int);
     using TerrLoadBglFn   = int(__cdecl*)(const char*);
@@ -687,6 +942,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG2dLoadPn = reinterpret_cast<G2DLoadPanelFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(21))));
     auto pG2dDrawPn = reinterpret_cast<G2DDrawPanelFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(22))));
     auto pG2dMapPn  = reinterpret_cast<G2DMapPanelFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(23))));
+    auto pG2dGpsMap = reinterpret_cast<G2DDrawGpsFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(24))));
+    auto pG2dHitGps = reinterpret_cast<G2DHitGpsFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(25))));
+    auto pG2dAtc    = reinterpret_cast<G2DDrawAtcFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(26))));
+    auto pG2dDrawSetup = reinterpret_cast<G2DDrawSetupFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(27))));
+    auto pG2dHitSetup  = reinterpret_cast<G2DHitSetupFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(28))));
 
     auto pG3dInit   = reinterpret_cast<G3DInitFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(1))));
     auto pG3dDeinit = reinterpret_cast<G3DDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(2))));
@@ -715,12 +975,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG3dAddGenB  = reinterpret_cast<G3DAddGenBldgFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(26))));
     auto pG3dAddSock  = reinterpret_cast<G3DAddWindsockFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(27))));
     auto pG3dAddVec   = reinterpret_cast<G3DAddVecStripFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(28))));
+    auto pG3dRayVc    = reinterpret_cast<G3DRaycastVcFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(29))));
+    auto pG3dVcEye    = reinterpret_cast<G3DVcEyeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(30))));
+    auto pG3dSysAnim  = reinterpret_cast<G3DSysAnimFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(31))));
+    auto pG3dRegAiMdl = reinterpret_cast<G3DRegAiMdlFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(32))));
+    auto pG3dUpdAi    = reinterpret_cast<G3DUpdateAiFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(33))));
+    auto pG3dGfx      = reinterpret_cast<G3DSetGfxFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(34))));
 
     auto pSimInit   = hSim1 ? reinterpret_cast<SimInitFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(1)))) : nullptr;
     auto pSimDeinit = hSim1 ? reinterpret_cast<SimDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(2)))) : nullptr;
     auto pSimStep   = hSim1 ? reinterpret_cast<SimStepFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(3)))) : nullptr;
     auto pSimState  = hSim1 ? reinterpret_cast<SimGetStateFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(4)))) : nullptr;
     auto pSimCtrl   = hSim1 ? reinterpret_cast<SimSetCtrlFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(5)))) : nullptr;
+    auto pSimSetSys = hSim1 ? reinterpret_cast<SimSetSysFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(17)))) : nullptr;
+    auto pSimGetSys = hSim1 ? reinterpret_cast<SimGetSysFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(18)))) : nullptr;
+    auto pSimWind   = hSim1 ? reinterpret_cast<SimSetWindFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(19)))) : nullptr;
     auto pSimSetPos = hSim1 ? reinterpret_cast<SimSetPosFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(6)))) : nullptr;
     auto pSimCfg    = hSim1 ? reinterpret_cast<SimLoadCfgFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(7)))) : nullptr;
     auto pSimSetGnd = hSim1 ? reinterpret_cast<SimSetGndFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(9)))) : nullptr;
@@ -736,11 +1005,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pSndListen = hSound ? reinterpret_cast<SndListenFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(5)))) : nullptr;
     auto pSndEng    = hSound ? reinterpret_cast<SndEngFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(7)))) : nullptr;
     auto pSndWarn   = hSound ? reinterpret_cast<SndWarnFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(8)))) : nullptr;
+    auto pSndLoadSet= hSound ? reinterpret_cast<SndLoadSetFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(9)))) : nullptr;
+    auto pSndSpat   = hSound ? reinterpret_cast<SndSpatialFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(10)))) : nullptr;
+    auto pSndEnv    = hSound ? reinterpret_cast<SndEnvFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(11)))) : nullptr;
 
     auto pWxInit     = hWx ? reinterpret_cast<WxInitFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(1)))) : nullptr;
     auto pWxDeinit   = hWx ? reinterpret_cast<WxDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(2)))) : nullptr;
     auto pWxAtAlt    = hWx ? reinterpret_cast<WxAtAltFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(39)))) : nullptr;
     auto pWxSetTod   = hWx ? reinterpret_cast<WxSetTodFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(40)))) : nullptr;
+    auto pWxGetSky   = hWx ? reinterpret_cast<WxGetSkyFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(41)))) : nullptr;
+    auto pWxPreset   = hWx ? reinterpret_cast<WxSetPresetFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(42)))) : nullptr;
     auto pPanInit    = hPanels ? reinterpret_cast<WxInitFn>(reinterpret_cast<void*>(GetProcAddress(hPanels, MAKEINTRESOURCEA(1)))) : nullptr;
     auto pPanDeinit  = hPanels ? reinterpret_cast<WxDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hPanels, MAKEINTRESOURCEA(2)))) : nullptr;
     auto pPanSync    = hPanels ? reinterpret_cast<PanelsSyncFn>(reinterpret_cast<void*>(GetProcAddress(hPanels, MAKEINTRESOURCEA(94)))) : nullptr;
@@ -814,8 +1088,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         if (pSndListen) pSndListen(0.0, 0.0, 0.0, automatedD3D11 ? 1 : 0);
     }
     CleanSimConnectServer simConnectSrv;
+    CleanMultiplayerNode  mpNode;
+    std::vector<FSX_MultiplayerPacket> mpPeers;
     if (!automatedD3D11) {
         simConnectSrv.start(5050);
+        uint16_t mpPort = static_cast<uint16_t>(parse_flag_int(lpCmdLine, "--mp-port=", 5051));
+        char mpPeerHost[64] = {};
+        uint16_t mpPeerPort = 0;
+        if (lpCmdLine) {
+            if (const char* mpArg = strstr(lpCmdLine, "--mp-peer=")) {
+                const char* v = mpArg + 10;
+                const char* colon = strchr(v, ':');
+                if (colon && colon > v) {
+                    size_t hlen = static_cast<size_t>(colon - v);
+                    if (hlen >= sizeof(mpPeerHost)) hlen = sizeof(mpPeerHost) - 1;
+                    memcpy(mpPeerHost, v, hlen);
+                    mpPeerHost[hlen] = '\0';
+                    mpPeerPort = static_cast<uint16_t>(atoi(colon + 1));
+                }
+            }
+        }
+        mpNode.start(mpPort, mpPeerHost[0] ? mpPeerHost : nullptr, mpPeerPort);
     }
 
     // Worldwide FSX Scenery Loader (defaults to LGAD Andravida, or --icao=XXXX)
@@ -1170,15 +1463,164 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     };
 
     load_airport_worldwide(activeIcao, true);
-    char c172Mdl[MAX_PATH] = {0}, c172VcMdl[MAX_PATH] = {0};
-    char c172PanelDay[MAX_PATH] = {0}, c172PanelNight[MAX_PATH] = {0};
-    fsx_path(c172Mdl, sizeof(c172Mdl), "SimObjects\\Airplanes\\C172\\model\\Cessna172SP.mdl");
-    fsx_path(c172VcMdl, sizeof(c172VcMdl), "SimObjects\\Airplanes\\C172\\model\\Cessna172SP_interior.mdl");
-    fsx_path(c172PanelDay, sizeof(c172PanelDay), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background.bmp");
-    fsx_path(c172PanelNight, sizeof(c172PanelNight), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background_night.bmp");
-    if (pG3dLoadMdl) pG3dLoadMdl(c172Mdl);
-    if (pG3dLoadVc)  pG3dLoadVc(c172VcMdl);
-    if (pG2dLoadPn)  pG2dLoadPn(c172PanelDay, c172PanelNight);
+
+    struct AircraftEntry {
+        char folder[64];
+        char title[128];
+        char cfgPath[MAX_PATH];
+        char extMdlPath[MAX_PATH];
+        char vcMdlPath[MAX_PATH];
+        char panelDayPath[MAX_PATH];
+        char panelNightPath[MAX_PATH];
+    };
+    std::vector<AircraftEntry> aircraftList;
+    auto trimStr = [](char* s) {
+        char* p = s;
+        while (*p && isspace(static_cast<unsigned char>(*p))) ++p;
+        if (p != s) memmove(s, p, strlen(p) + 1);
+        size_t l = strlen(s);
+        while (l > 0 && isspace(static_cast<unsigned char>(s[l - 1]))) s[--l] = '\0';
+    };
+    auto readIniVal = [&](const char* path, const char* targetSec, const char* targetKey, char* out, size_t outSz) -> bool {
+        out[0] = '\0';
+        FILE* fp = nullptr;
+        if (fopen_s(&fp, path, "r") != 0 || !fp) return false;
+        char line[512] = {}, sec[64] = {};
+        bool found = false;
+        while (fgets(line, sizeof(line), fp)) {
+            if (char* sc = strchr(line, ';')) *sc = '\0';
+            if (char* sl = strstr(line, "//")) *sl = '\0';
+            trimStr(line);
+            if (!line[0]) continue;
+            if (line[0] == '[') {
+                char* rb = strchr(line, ']');
+                if (rb) {
+                    *rb = '\0';
+                    _snprintf_s(sec, sizeof(sec), _TRUNCATE, "%s", line + 1);
+                    for (char* c = sec; *c; ++c) *c = static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+                }
+                continue;
+            }
+            if (_stricmp(sec, targetSec) != 0) continue;
+            char* eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char* k = line; char* v = eq + 1;
+            trimStr(k); trimStr(v);
+            if (_stricmp(k, targetKey) == 0) {
+                _snprintf_s(out, outSz, _TRUNCATE, "%s", v);
+                found = true;
+                break;
+            }
+        }
+        fclose(fp);
+        return found;
+    };
+    {
+        char airGlob[MAX_PATH] = {};
+        fsx_path(airGlob, sizeof(airGlob), "SimObjects\\Airplanes\\*");
+        WIN32_FIND_DATAA fd = {};
+        HANDLE hf = FindFirstFileA(airGlob, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+                if (fd.cFileName[0] == '.') continue;
+                char cfg[MAX_PATH] = {};
+                _snprintf_s(cfg, sizeof(cfg), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\aircraft.cfg", g_fsxRoot, fd.cFileName);
+                if (GetFileAttributesA(cfg) == INVALID_FILE_ATTRIBUTES) continue;
+                char mCfg[MAX_PATH] = {}, normM[128] = {}, intM[128] = {};
+                _snprintf_s(mCfg, sizeof(mCfg), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\model\\model.cfg", g_fsxRoot, fd.cFileName);
+                readIniVal(mCfg, "models", "normal", normM, sizeof(normM));
+                readIniVal(mCfg, "models", "interior", intM, sizeof(intM));
+                if (!normM[0]) continue;
+                auto ensureMdlExt = [](char* name, size_t cap) {
+                    size_t n = strlen(name);
+                    if (n > 0 && (n < 4 || _stricmp(name + n - 4, ".mdl") != 0)) {
+                        _snprintf_s(name + n, cap - n, _TRUNCATE, ".mdl");
+                    }
+                };
+                ensureMdlExt(normM, sizeof(normM));
+                if (intM[0]) ensureMdlExt(intM, sizeof(intM));
+
+                AircraftEntry ac = {};
+                _snprintf_s(ac.folder, sizeof(ac.folder), _TRUNCATE, "%s", fd.cFileName);
+                _snprintf_s(ac.cfgPath, sizeof(ac.cfgPath), _TRUNCATE, "%s", cfg);
+                if (!readIniVal(cfg, "fltsim.0", "title", ac.title, sizeof(ac.title))) {
+                    _snprintf_s(ac.title, sizeof(ac.title), _TRUNCATE, "%s", fd.cFileName);
+                }
+                _snprintf_s(ac.extMdlPath, sizeof(ac.extMdlPath), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\model\\%s", g_fsxRoot, fd.cFileName, normM);
+                if (intM[0]) {
+                    _snprintf_s(ac.vcMdlPath, sizeof(ac.vcMdlPath), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\model\\%s", g_fsxRoot, fd.cFileName, intM);
+                }
+                char pCfg[MAX_PATH] = {}, pFile[128] = {};
+                _snprintf_s(pCfg, sizeof(pCfg), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\panel\\panel.cfg", g_fsxRoot, fd.cFileName);
+                if (!readIniVal(pCfg, "Window00", "file_1024", pFile, sizeof(pFile))) {
+                    readIniVal(pCfg, "Window00", "file", pFile, sizeof(pFile));
+                }
+                if (pFile[0]) {
+                    _snprintf_s(ac.panelDayPath, sizeof(ac.panelDayPath), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\panel\\%s", g_fsxRoot, fd.cFileName, pFile);
+                }
+                if (!ac.panelDayPath[0] || GetFileAttributesA(ac.panelDayPath) == INVALID_FILE_ATTRIBUTES) {
+                    fsx_path(ac.panelDayPath, sizeof(ac.panelDayPath), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background.bmp");
+                }
+                fsx_path(ac.panelNightPath, sizeof(ac.panelNightPath), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background_night.bmp");
+                if (GetFileAttributesA(ac.extMdlPath) != INVALID_FILE_ATTRIBUTES) {
+                    aircraftList.push_back(ac);
+                }
+            } while (FindNextFileA(hf, &fd));
+            FindClose(hf);
+        }
+    }
+    if (aircraftList.empty()) {
+        AircraftEntry def = {};
+        _snprintf_s(def.folder, sizeof(def.folder), _TRUNCATE, "C172");
+        _snprintf_s(def.title, sizeof(def.title), _TRUNCATE, "Cessna Skyhawk 172SP");
+        fsx_path(def.cfgPath, sizeof(def.cfgPath), "SimObjects\\Airplanes\\C172\\aircraft.cfg");
+        fsx_path(def.extMdlPath, sizeof(def.extMdlPath), "SimObjects\\Airplanes\\C172\\model\\Cessna172SP.mdl");
+        fsx_path(def.vcMdlPath, sizeof(def.vcMdlPath), "SimObjects\\Airplanes\\C172\\model\\Cessna172SP_interior.mdl");
+        fsx_path(def.panelDayPath, sizeof(def.panelDayPath), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background.bmp");
+        fsx_path(def.panelNightPath, sizeof(def.panelNightPath), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background_night.bmp");
+        aircraftList.push_back(def);
+    }
+    std::sort(aircraftList.begin(), aircraftList.end(), [](const AircraftEntry& a, const AircraftEntry& b) {
+        bool aC172 = (_stricmp(a.folder, "C172") == 0);
+        bool bC172 = (_stricmp(b.folder, "C172") == 0);
+        if (aC172 != bC172) return aC172;
+        return _stricmp(a.folder, b.folder) < 0;
+    });
+    int activeAcIdx = 0;
+    if (lpCmdLine) {
+        if (const char* acArg = strstr(lpCmdLine, "--aircraft=")) {
+            char req[64] = {};
+            sscanf_s(acArg + 11, "%63s", req, static_cast<unsigned>(sizeof(req)));
+            for (size_t i = 0; i < aircraftList.size(); ++i) {
+                if (_stricmp(aircraftList[i].folder, req) == 0) { activeAcIdx = static_cast<int>(i); break; }
+            }
+        }
+    }
+    FSX_SystemsState sysState = {};
+    auto apply_aircraft_idx = [&](int idx) {
+        if (aircraftList.empty()) return;
+        activeAcIdx = (idx % static_cast<int>(aircraftList.size()) + static_cast<int>(aircraftList.size())) % static_cast<int>(aircraftList.size());
+        const auto& ac = aircraftList[static_cast<size_t>(activeAcIdx)];
+        if (pSimCfg) pSimCfg(ac.cfgPath);
+        if (pG3dLoadMdl) pG3dLoadMdl(ac.extMdlPath);
+        if (pG3dLoadVc && ac.vcMdlPath[0]) pG3dLoadVc(ac.vcMdlPath);
+        if (pG2dLoadPn) pG2dLoadPn(ac.panelDayPath, ac.panelNightPath);
+        if (pG3dVcEye) {
+            if (_stricmp(ac.folder, "C172") == 0) {
+                pG3dVcEye(-0.26f, 0.55f, 0.10f);
+            } else if (pSimGetSys && pSimGetSys(&sysState) == 0) {
+                pG3dVcEye(static_cast<float>(sysState.eyeX), static_cast<float>(sysState.eyeY), static_cast<float>(sysState.eyeZ));
+            }
+        }
+        if (pSndLoadSet) {
+            char sndDir[MAX_PATH] = {};
+            _snprintf_s(sndDir, sizeof(sndDir), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\sound", g_fsxRoot, ac.folder);
+            pSndLoadSet(sndDir);
+        }
+    };
+    apply_aircraft_idx(activeAcIdx);
 
     int camMode = 1; // 1 = 3D Virtual Cockpit (default), 0 = 3D Chase, 2 = 2D Cockpit (hotkey P/F10)
     if (pG3dCockpit) pG3dCockpit(camMode);
@@ -1188,10 +1630,104 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     bool showHud = false;
     bool hKeyWasDown = false;
     int masterBat = 1, avionicsOn = 1, panelLightsOn = 0, parkBrakeOn = 0;
+    int alternatorOn = 1, gearDownCmd = 1, magnetos = 3, fuelSelector = 3, pitotHeat = 0;
+    int lightMask = 1 | 2; // Nav + Beacon on by default
+    double mixture = 1.0, propPitch = 1.0, pitchTrim = 0.0, spoilers = 0.0;
+    bool uKeyWasDown = false, lKeyWasDown = false, slashKeyWasDown = false, f11KeyWasDown = false;
+    bool jKeyWasDown = false, kKeyWasDown = false;
     float kollsmanHpa = 1013.25f, headingBugDeg = 360.0f;
     float obs1Deg = 340.0f;
-    int com1Khz = 118500, nav1Khz = 110300, adfKhz = 350, xpdrCode = 1200;
-    bool nKeyWasDown = false, mKeyWasDown = false;
+    int com1Khz = 118500, com1StbyKhz = 122100, nav1Khz = 110300, nav1StbyKhz = 112700, adfKhz = 350, xpdrCode = 1200;
+    int apMaster = 0, apHdgHold = 1, apNavHold = 0, apAprHold = 0, apAltHold = 1, navGpsMode = 0;
+    float apAltTargetFt = 2500.0f;
+    bool showGps = false;
+    float gpsRangeNm = 25.0f;
+    int gpsPageMode = 0; // 0 = MAP, 1 = FPL, 2 = NRST
+    int gpsTrackUp = 1;  // 1 = Track-Up, 0 = North-Up
+    struct GpsWpt { char ident[8]; double latDeg, lonDeg; };
+    std::vector<GpsWpt> gpsRoute;
+    int gpsLegIdx = 1;
+    std::vector<FSX_GpsNearestAirport> gpsNearestCache;
+    bool nKeyWasDown = false, mKeyWasDown = false, zKeyWasDown = false;
+    bool f4KeyWasDown = false, f5KeyWasDown = false, f6KeyWasDown = false, f9KeyWasDown = false;
+    int wxPresetIdx = 0;
+    bool k1WasDown = false, k2WasDown = false, k3WasDown = false;
+    auto build_gps_route = [&](const char* origIcao, double origLat, double origLon, const char* dstIdent) {
+        gpsRoute.clear();
+        GpsWpt dep = {};
+        _snprintf_s(dep.ident, sizeof(dep.ident), _TRUNCATE, "%s", origIcao);
+        dep.latDeg = origLat; dep.lonDeg = origLon;
+        gpsRoute.push_back(dep);
+        if (dstIdent && dstIdent[0]) {
+            double dstLat = 0.0, dstLon = 0.0;
+            bool found = false;
+            FSX_BGLAirport dap = {};
+            if (pTerrFindAp && pTerrFindAp(g_fsxRoot, dstIdent, &dap) == 0) {
+                dstLat = dap.latDeg; dstLon = dap.lonDeg; found = true;
+            } else if (pTerrNavCt && pTerrNav) {
+                int32_t nc = pTerrNavCt();
+                for (int32_t i = 0; i < nc; ++i) {
+                    FSX_BGLNavaid nv = {};
+                    if (pTerrNav(i, &nv) == 0 && _stricmp(nv.ident, dstIdent) == 0) {
+                        dstLat = nv.latDeg; dstLon = nv.lonDeg; found = true; break;
+                    }
+                }
+            }
+            if (found) {
+                if (pTerrNavCt && pTerrNav) {
+                    int32_t nc = pTerrNavCt();
+                    double cosM = cos((origLat + dstLat) * 0.5 * 3.14159265358979323846 / 180.0);
+                    double totNm = hypot((dstLat - origLat) * 60.0, (dstLon - origLon) * 60.0 * cosM);
+                    int segs = (totNm > 80.0) ? static_cast<int>(totNm / 45.0) : 2;
+                    if (segs < 2) segs = 2;
+                    if (segs > 6) segs = 6;
+                    for (int si = 1; si < segs; ++si) {
+                        double frac = static_cast<double>(si) / static_cast<double>(segs);
+                        double midLat = origLat + (dstLat - origLat) * frac;
+                        double midLon = origLon + (dstLon - origLon) * frac;
+                        double bestD = 1e9; GpsWpt midW = {};
+                        for (int32_t i = 0; i < nc; ++i) {
+                            FSX_BGLNavaid nv = {};
+                            if (pTerrNav(i, &nv) == 0 && (nv.type == 1 || nv.type == 2 || nv.type == 5) && _stricmp(nv.ident, dstIdent) != 0) {
+                                double d = hypot((nv.latDeg - midLat) * 60.0, (nv.lonDeg - midLon) * 60.0 * cosM);
+                                if (d < bestD && d < 25.0) {
+                                    bool dup = false;
+                                    for (const auto& ex : gpsRoute) if (_stricmp(ex.ident, nv.ident) == 0) { dup = true; break; }
+                                    if (!dup) {
+                                        bestD = d;
+                                        _snprintf_s(midW.ident, sizeof(midW.ident), _TRUNCATE, "%s", nv.ident);
+                                        midW.latDeg = nv.latDeg; midW.lonDeg = nv.lonDeg;
+                                    }
+                                }
+                            }
+                        }
+                        if (midW.ident[0]) gpsRoute.push_back(midW);
+                    }
+                }
+                GpsWpt dst = {};
+                _snprintf_s(dst.ident, sizeof(dst.ident), _TRUNCATE, "%s", dstIdent);
+                dst.latDeg = dstLat; dst.lonDeg = dstLon;
+                gpsRoute.push_back(dst);
+            }
+        } else if (pTerrNavCt && pTerrNav) {
+            int32_t nc = pTerrNavCt();
+            double bestD = 1e9; GpsWpt vor = {};
+            const double cosL = cos(origLat * 3.14159265358979323846 / 180.0);
+            for (int32_t i = 0; i < nc; ++i) {
+                FSX_BGLNavaid nv = {};
+                if (pTerrNav(i, &nv) == 0 && (nv.type == 1 || nv.type == 2 || nv.type == 5)) {
+                    double d = hypot((nv.latDeg - origLat) * 60.0, (nv.lonDeg - origLon) * 60.0 * cosL);
+                    if (d > 2.0 && d < bestD && d < 40.0) {
+                        bestD = d;
+                        _snprintf_s(vor.ident, sizeof(vor.ident), _TRUNCATE, "%s", nv.ident);
+                        vor.latDeg = nv.latDeg; vor.lonDeg = nv.lonDeg;
+                    }
+                }
+            }
+            if (vor.ident[0]) gpsRoute.push_back(vor);
+        }
+        gpsLegIdx = (gpsRoute.size() > 1) ? 1 : 0;
+    };
     auto auto_tune_radios = [&](const char* icao, double refLat, double refLon, double rwyHdg) {
         obs1Deg = static_cast<float>(rwyHdg);
         if (pTerrComCt && pTerrCom) {
@@ -1226,13 +1762,279 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         }
     };
     auto_tune_radios(activeIcao, rwySpawnLat, rwySpawnLon, rwySpawnHdg);
+    build_gps_route(activeIcao, rwySpawnLat, rwySpawnLon, nullptr);
+
+    // AI Traffic & ATC Ground Operations State
+    struct AiTrafficUnit {
+        int   slot;
+        int   phase; // 0=Parked, 1=Taxi, 2=HoldShort, 3=TakeoffRoll, 4=ClimbOut, 5=FinalApproach, 6=LandingRoll
+        float wx, wy, wz, pitchDeg, bankDeg, headingDeg, speedMps;
+        float baseWy, rwyHdg, rwyLen;
+        float rwyStartX, rwyStartZ, rwyEndX, rwyEndZ;
+        std::vector<std::pair<float, float>> taxiWpts;
+        size_t taxiIdx = 0;
+        double waitTimer = 0.0;
+    };
+    std::vector<AiTrafficUnit> aiUnits;
+    bool aiMdlsRegistered = false;
+    bool showAtc = false;
+    bool showLauncher = (lpCmdLine && strstr(lpCmdLine, "--launcher") != nullptr);
+    bool f2KeyWasDown = false;
+    bool shadowsOn = true;
+    bool approachLightsOn = true;
+    struct ReplaySample {
+        double t, lat, lon, alt, pitch, bank, hdg, kts, vs, rpm, flaps, gear, spoilers;
+    };
+    std::vector<ReplaySample> replayBuf;
+    bool replayMode = false;
+    bool f8KeyWasDown = false;
+    double replayClock = 0.0;
+    double replayRecAccum = 0.0;
+    double replayPlayTime = 0.0;
+    bool f12KeyWasDown = false, tildeKeyWasDown = false, k4WasDown = false;
+    FSX_AtcDisplayState atcState = {};
+    std::vector<std::pair<float, float>> userTaxiRoute;
+    size_t userTaxiIdx = 0;
+
+    auto init_ai_traffic_for_airport = [&](const char* icao, double apAltM, double rwyHdgDeg) {
+        aiUnits.clear();
+        userTaxiRoute.clear();
+        userTaxiIdx = 0;
+        if (!aiMdlsRegistered && pG3dRegAiMdl) {
+            char p0[MAX_PATH] = {}, p1[MAX_PATH] = {}, p2[MAX_PATH] = {};
+            fsx_path(p0, sizeof(p0), "SimObjects\\Airplanes\\C172\\model\\Cessna172SP.mdl");
+            fsx_path(p1, sizeof(p1), "SimObjects\\Airplanes\\B737_800\\model\\B737_800.mdl");
+            fsx_path(p2, sizeof(p2), "SimObjects\\Airplanes\\Airbus_A321\\model\\Airbus_A321.mdl");
+            pG3dRegAiMdl(0, p0);
+            pG3dRegAiMdl(1, p1);
+            pG3dRegAiMdl(2, p2);
+            aiMdlsRegistered = true;
+        }
+        double mPerLon = 111130.55 * cos(originLat * 3.14159265358979323846 / 180.0);
+        double rwyRad = rwyHdgDeg * (3.14159265358979323846 / 180.0);
+        float rwyFwdX = static_cast<float>(sin(rwyRad));
+        float rwyFwdZ = static_cast<float>(cos(rwyRad));
+        float rwyStartX = static_cast<float>((rwySpawnLon - originLon) * mPerLon);
+        float rwyStartZ = static_cast<float>((rwySpawnLat - originLat) * 111130.55);
+        float rwyLen = 2800.0f;
+        if (pTerrFindAp) {
+            FSX_BGLAirport curAp = {};
+            if (pTerrFindAp(g_fsxRoot, icao, &curAp) == 0 && curAp.runwayCount > 0) {
+                rwyLen = curAp.runways[0].lengthMeters;
+                if (rwyLen < 800.0f) rwyLen = 2000.0f;
+            }
+        }
+        float thrX = rwyStartX - rwyFwdX * (rwyLen * 0.45f);
+        float thrZ = rwyStartZ - rwyFwdZ * (rwyLen * 0.45f);
+        float depX = rwyStartX + rwyFwdX * (rwyLen * 0.50f);
+        float depZ = rwyStartZ + rwyFwdZ * (rwyLen * 0.50f);
+
+        // Build taxiway node graph around active airport
+        std::vector<std::pair<float, float>> tNodes;
+        std::vector<std::vector<int>> tAdj;
+        auto getNode = [&](float x, float z) -> int {
+            for (size_t i = 0; i < tNodes.size(); ++i) {
+                if (hypotf(tNodes[i].first - x, tNodes[i].second - z) < 12.0f) return static_cast<int>(i);
+            }
+            tNodes.push_back({x, z});
+            tAdj.emplace_back();
+            return static_cast<int>(tNodes.size() - 1);
+        };
+        if (pTerrTaxiCt && pTerrTaxi) {
+            int32_t tc = pTerrTaxiCt();
+            for (int32_t i = 0; i < tc; ++i) {
+                FSX_BGLTaxiPath tp = {};
+                if (pTerrTaxi(i, &tp) == 0) {
+                    float x0 = static_cast<float>((tp.startLonDeg - originLon) * mPerLon);
+                    float z0 = static_cast<float>((tp.startLatDeg - originLat) * 111130.55);
+                    float x1 = static_cast<float>((tp.endLonDeg - originLon) * mPerLon);
+                    float z1 = static_cast<float>((tp.endLatDeg - originLat) * 111130.55);
+                    if (hypotf(x0 - rwyStartX, z0 - rwyStartZ) > 5500.0f) continue;
+                    int a = getNode(x0, z0), b = getNode(x1, z1);
+                    if (a != b) { tAdj[a].push_back(b); tAdj[b].push_back(a); }
+                }
+            }
+        }
+        auto findTaxiPath = [&](float sx, float sz, float gx, float gz) -> std::vector<std::pair<float, float>> {
+            std::vector<std::pair<float, float>> path;
+            if (tNodes.size() < 2) { path.push_back({gx, gz}); return path; }
+            int sIdx = 0, gIdx = 0;
+            float bestS = 1e9f, bestG = 1e9f;
+            for (size_t i = 0; i < tNodes.size(); ++i) {
+                float ds = hypotf(tNodes[i].first - sx, tNodes[i].second - sz);
+                float dg = hypotf(tNodes[i].first - gx, tNodes[i].second - gz);
+                if (ds < bestS) { bestS = ds; sIdx = static_cast<int>(i); }
+                if (dg < bestG) { bestG = dg; gIdx = static_cast<int>(i); }
+            }
+            std::vector<int> prev(tNodes.size(), -1);
+            std::vector<int> q;
+            q.push_back(sIdx);
+            prev[sIdx] = sIdx;
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                int u = q[qi];
+                if (u == gIdx) break;
+                for (int v : tAdj[u]) {
+                    if (prev[v] == -1) { prev[v] = u; q.push_back(v); }
+                }
+            }
+            if (prev[gIdx] != -1) {
+                for (int cur = gIdx; cur != sIdx; cur = prev[cur]) path.push_back(tNodes[cur]);
+                std::reverse(path.begin(), path.end());
+            }
+            path.push_back({gx, gz});
+            return path;
+        };
+
+        // Populate parked & taxiing AI aircraft from real BGL parking spots
+        int activeDeparts = 0;
+        if (pTerrParkCt && pTerrPark) {
+            int32_t pkCt = pTerrParkCt();
+            int parkedAdded = 0;
+            int stepStride = (pkCt > 24) ? (pkCt / 16) : 1;
+            for (int32_t i = 0; i < pkCt && parkedAdded < 14; i += stepStride) {
+                FSX_BGLParking pk = {};
+                if (pTerrPark(i, &pk) != 0) continue;
+                float px = static_cast<float>((pk.lonDeg - originLon) * mPerLon);
+                float pz = static_cast<float>((pk.latDeg - originLat) * 111130.55);
+                if (hypotf(px - rwyStartX, pz - rwyStartZ) > 5000.0f) continue;
+                AiTrafficUnit u = {};
+                u.slot = (pk.radiusMeters >= 18.0f) ? ((parkedAdded & 1) ? 1 : 2) : 0;
+                u.wx = px; u.wy = static_cast<float>(apAltM); u.wz = pz;
+                u.baseWy = static_cast<float>(apAltM);
+                u.headingDeg = pk.headingDeg;
+                u.rwyHdg = static_cast<float>(rwyHdgDeg);
+                u.rwyLen = rwyLen;
+                u.rwyStartX = thrX; u.rwyStartZ = thrZ;
+                u.rwyEndX = depX; u.rwyEndZ = depZ;
+                if (activeDeparts < 2 && !tNodes.empty()) {
+                    u.phase = 1; // Taxiing to runway
+                    u.speedMps = 7.5f;
+                    u.taxiWpts = findTaxiPath(px, pz, thrX, thrZ);
+                    u.taxiIdx = 0;
+                    ++activeDeparts;
+                } else {
+                    u.phase = 0; // Parked at gate/stand
+                }
+                aiUnits.push_back(std::move(u));
+                ++parkedAdded;
+            }
+        }
+        // Spawn 2 arriving AI aircraft on 4.5 NM and 8.5 NM final approach
+        for (int a = 0; a < 2; ++a) {
+            float distM = (a == 0) ? 7500.0f : 14500.0f;
+            AiTrafficUnit u = {};
+            u.slot = (a == 0) ? 1 : 2;
+            u.phase = 5; // Final Approach
+            u.wx = thrX - rwyFwdX * distM;
+            u.wz = thrZ - rwyFwdZ * distM;
+            u.baseWy = static_cast<float>(apAltM);
+            u.wy = u.baseWy + distM * 0.0524f; // 3-deg glideslope
+            u.pitchDeg = -2.5f;
+            u.headingDeg = static_cast<float>(rwyHdgDeg);
+            u.speedMps = 68.0f;
+            u.rwyHdg = static_cast<float>(rwyHdgDeg);
+            u.rwyLen = rwyLen;
+            u.rwyStartX = thrX; u.rwyStartZ = thrZ;
+            u.rwyEndX = depX; u.rwyEndZ = depZ;
+            aiUnits.push_back(std::move(u));
+        }
+
+        // Reset ATC window strings for active airport
+        _snprintf_s(atcState.stationTitle, sizeof(atcState.stationTitle), _TRUNCATE, "%s TOWER", icao);
+        _snprintf_s(atcState.lastAtcMsg, sizeof(atcState.lastAtcMsg), _TRUNCATE,
+                    "%s GROUND: TAXI AND HOLD SHORT RWY %02d", icao, static_cast<int>((rwyHdgDeg + 5.0) / 10.0) % 36);
+        atcState.lastPilotMsg[0] = '\0';
+        atcState.taxiInfo[0] = '\0';
+        _snprintf_s(atcState.options[0], 64, _TRUNCATE, "Tune %s ATIS (Weather & Active Rwy)", icao);
+        _snprintf_s(atcState.options[1], 64, _TRUNCATE, "Request Taxi to Active Runway");
+        _snprintf_s(atcState.options[2], 64, _TRUNCATE, "Request Takeoff / Landing Clearance");
+        _snprintf_s(atcState.options[3], 64, _TRUNCATE, "Request Approach / Flight Following Vectors");
+        atcState.optionCount = 4;
+        atcState.aiTrafficCount = static_cast<int>(aiUnits.size());
+    };
+    init_ai_traffic_for_airport(activeIcao, rwySpawnAlt, rwySpawnHdg);
+    int initTodIdx = 0;
+    if (useExternalMenu) {
+        std::vector<const char*> acTitles;
+        acTitles.reserve(aircraftList.size());
+        for (const auto& ac : aircraftList) {
+            acTitles.push_back(ac.title[0] ? ac.title : ac.folder);
+        }
+        FreeFlightDialogResult ffr;
+        ffr.acIdx = activeAcIdx;
+        _snprintf_s(ffr.icao, sizeof(ffr.icao), _TRUNCATE, "%s", activeIcao);
+        ffr.wxIdx = wxPresetIdx;
+        ffr.todIdx = 0;
+        ffr.showAtc = showAtc;
+        ffr.shadowsOn = shadowsOn;
+        ffr.approachLightsOn = approachLightsOn;
+        ffr.showHud = showHud;
+        if (!show_free_flight_dialog(acTitles, ffr)) {
+            mpNode.stop();
+            simConnectSrv.stop();
+            if (pSndDeinit) pSndDeinit();
+            if (pTerrDeinit) pTerrDeinit();
+            if (pPanDeinit) pPanDeinit();
+            if (pWxDeinit) pWxDeinit();
+            if (pSimDeinit) pSimDeinit();
+            g_pG2dResize = nullptr;
+            pG3dDeinit();
+            pG2dDeinit();
+            DestroyWindow(hwnd);
+            app->Shutdown();
+            if (hSound) FreeLibrary(hSound);
+            if (hTerr) FreeLibrary(hTerr);
+            if (hPanels) FreeLibrary(hPanels);
+            if (hWx) FreeLibrary(hWx);
+            if (hSim1) FreeLibrary(hSim1);
+            FreeLibrary(hG3d);
+            FreeLibrary(hG2d);
+            FreeLibrary(hApi);
+            return 0;
+        }
+        if (ffr.acIdx != activeAcIdx) {
+            apply_aircraft_idx(ffr.acIdx);
+        }
+        if (ffr.icao[0] && _stricmp(ffr.icao, activeIcao) != 0) {
+            if (load_airport_worldwide(ffr.icao, false)) {
+                auto_tune_radios(ffr.icao, rwySpawnLat, rwySpawnLon, rwySpawnHdg);
+                init_ai_traffic_for_airport(ffr.icao, rwySpawnAlt, rwySpawnHdg);
+            }
+        }
+        if (ffr.destIcao[0]) {
+            build_gps_route(activeIcao, rwySpawnLat, rwySpawnLon, ffr.destIcao);
+            navGpsMode = 1;
+            showGps = true;
+        } else {
+            build_gps_route(activeIcao, rwySpawnLat, rwySpawnLon, nullptr);
+        }
+        wxPresetIdx = ffr.wxIdx % 6;
+        if (pWxPreset) {
+            pWxPreset(wxPresetIdx);
+            if (pWxGetSky && pSimWind) {
+                FSX_SkyStateHost sky = {};
+                if (pWxGetSky(&sky) == 0) pSimWind(sky.windDirDeg, sky.windSpeedKts, sky.turbulence);
+            }
+        }
+        static const double kInitTod[5] = {15.0, 18.4, 22.0, 6.2, 12.0};
+        initTodIdx = ffr.todIdx % 5;
+        if (pWxSetTod) pWxSetTod(kInitTod[initTodIdx]);
+        showAtc = ffr.showAtc;
+        shadowsOn = ffr.shadowsOn;
+        approachLightsOn = ffr.approachLightsOn;
+        showHud = ffr.showHud;
+        if (pG3dGfx) pG3dGfx(shadowsOn ? 1 : 0, approachLightsOn ? 1 : 0);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+    }
     double flapsSetting = 0.0;
     bool fKeyWasDown = false;
     bool rKeyWasDown = false;
     bool tKeyWasDown = false;
     bool gKeyWasDown = false;
     static const double kTodPresets[5] = {15.0, 18.4, 22.0, 6.2, 12.0};
-    int todIdx = 0;
+    int todIdx = initTodIdx;
     const double metersPerDegLon = 111130.55 * cos(originLat * 3.14159265358979323846 / 180.0);
 
     LARGE_INTEGER qpcFreq = {}, qpcPrev = {};
@@ -1252,6 +2054,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         int flapsTrig = 0;
         bool resetReq = false;
         FSX_AircraftState state = {};
+        FSX_SystemsInput  sysIn = {1.0, 1.0, 0.0, 0.0, 1, 3, 1, 1, 1, 3, 0, 3};
+        FSX_SystemsState  sysOut = {};
         bool haveState = false;
         int onGround = 0, isStalling = 0;
         // Function pointers & config
@@ -1266,6 +2070,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         decltype(pSimOnGnd) pSimOnGnd = nullptr;
         decltype(pSimStall) pSimStall = nullptr;
         decltype(pSimTd) pSimTd = nullptr;
+        decltype(pSimSetSys) pSimSetSys = nullptr;
+        decltype(pSimGetSys) pSimGetSys = nullptr;
         decltype(pTerrElev) pTerrElev = nullptr;
         decltype(pSndEng) pSndEng = nullptr;
         decltype(pSndWarn) pSndWarn = nullptr;
@@ -1277,6 +2083,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     bridge.pSimSetPos = pSimSetPos; bridge.pSimSetGnd = pSimSetGnd; bridge.pSimFlaps = pSimFlaps;
     bridge.pSimBrakes = pSimBrakes; bridge.pSimSetKts = pSimSetKts; bridge.pSimOnGnd = pSimOnGnd;
     bridge.pSimStall = pSimStall; bridge.pSimTd = pSimTd; bridge.pTerrElev = pTerrElev;
+    bridge.pSimSetSys = pSimSetSys; bridge.pSimGetSys = pSimGetSys;
     bridge.pSndEng = pSndEng; bridge.pSndWarn = pSndWarn; bridge.srv = &simConnectSrv;
     bridge.rwyLat = rwySpawnLat; bridge.rwyLon = rwySpawnLon; bridge.rwyAlt = rwySpawnAlt; bridge.rwyHdg = rwySpawnHdg;
     if (pSimState) bridge.haveState = (pSimState(&bridge.state) == 0);
@@ -1300,6 +2107,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 AcquireSRWLockExclusive(&b->lock);
                 double thr = b->throttle, elv = b->elevator, ail = b->aileron, rud = b->rudder, flp = b->flaps;
                 int brk = b->brakes, flpTrig = b->flapsTrig;
+                FSX_SystemsInput sysIn = b->sysIn;
                 b->flapsTrig = 0;
                 bool doReset = b->resetReq;
                 b->resetReq = false;
@@ -1312,6 +2120,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 }
                 if (b->pSimFlaps) b->pSimFlaps(flp);
                 if (b->pSimBrakes) b->pSimBrakes(brk);
+                if (b->pSimSetSys) b->pSimSetSys(&sysIn);
                 FSX_AircraftState cur = {};
                 if (b->pTerrElev && b->pSimSetGnd && b->pSimState(&cur) == 0) {
                     double gnd = 0.0;
@@ -1323,12 +2132,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     int onGnd = b->pSimOnGnd ? b->pSimOnGnd() : 0;
                     int stall = b->pSimStall ? b->pSimStall() : 0;
                     int td = b->pSimTd ? b->pSimTd() : 0;
+                    FSX_SystemsState curSys = {};
+                    if (b->pSimGetSys) b->pSimGetSys(&curSys);
                     if (b->pSndEng) b->pSndEng(cur.rpm, thr);
-                    if (b->pSndWarn) b->pSndWarn(stall, flpTrig, td);
+                    if (b->pSndWarn) b->pSndWarn(stall || curSys.gearWarning, flpTrig, td);
                     if (b->srv) b->srv->pump(cur.latDeg, cur.lonDeg, cur.altMeters, cur.airspeedKts,
                                              cur.headingDeg, cur.pitchDeg, cur.bankDeg, cur.verticalSpeedFpm, cur.rpm);
                     AcquireSRWLockExclusive(&b->lock);
                     b->state = cur;
+                    b->sysOut = curSys;
                     b->haveState = true;
                     b->onGround = onGnd;
                     b->isStalling = stall;
@@ -1444,6 +2256,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 if (prompt_airport_icao(hwnd, chosenIcao, sizeof(chosenIcao))) {
                     if (load_airport_worldwide(chosenIcao, false)) {
                         auto_tune_radios(chosenIcao, rwySpawnLat, rwySpawnLon, rwySpawnHdg);
+                        build_gps_route(chosenIcao, rwySpawnLat, rwySpawnLon, nullptr);
+                        init_ai_traffic_for_airport(chosenIcao, rwySpawnAlt, rwySpawnHdg);
                         AcquireSRWLockExclusive(&bridge.lock);
                         bridge.rwyLat = rwySpawnLat; bridge.rwyLon = rwySpawnLon;
                         bridge.rwyAlt = rwySpawnAlt + 0.5; bridge.rwyHdg = rwySpawnHdg;
@@ -1509,6 +2323,193 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 }
             }
             mKeyWasDown = mDown;
+            bool zDown = (GetAsyncKeyState('Z') & 0x8000) != 0;
+            if (zDown && !zKeyWasDown) {
+                apMaster = !apMaster;
+                if (apMaster && apAltHold && bridge.haveState) {
+                    apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                }
+            }
+            zKeyWasDown = zDown;
+            bool f4Down = (GetAsyncKeyState(VK_F4) & 0x8000) != 0;
+            if (f4Down && !f4KeyWasDown) showGps = !showGps;
+            f4KeyWasDown = f4Down;
+            bool f5Down = (GetAsyncKeyState(VK_F5) & 0x8000) != 0;
+            if (f5Down && !f5KeyWasDown && pWxPreset) {
+                wxPresetIdx = (wxPresetIdx + 1) % 6;
+                pWxPreset(wxPresetIdx);
+                if (pWxGetSky && pSimWind) {
+                    FSX_SkyStateHost sky = {};
+                    if (pWxGetSky(&sky) == 0) pSimWind(sky.windDirDeg, sky.windSpeedKts, sky.turbulence);
+                }
+            }
+            f5KeyWasDown = f5Down;
+            bool f6Down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+            if (f6Down && !f6KeyWasDown) {
+                char dstBuf[16] = {};
+                if (gpsRoute.size() > 1) _snprintf_s(dstBuf, sizeof(dstBuf), _TRUNCATE, "%s", gpsRoute.back().ident);
+                if (prompt_airport_icao(hwnd, dstBuf, sizeof(dstBuf))) {
+                    double curLat = bridge.haveState ? bridge.state.latDeg : rwySpawnLat;
+                    double curLon = bridge.haveState ? bridge.state.lonDeg : rwySpawnLon;
+                    build_gps_route(activeIcao, curLat, curLon, dstBuf);
+                    navGpsMode = 1;
+                    showGps = true;
+                }
+                QueryPerformanceCounter(&qpcPrev);
+            }
+            f6KeyWasDown = f6Down;
+            if (GetAsyncKeyState(VK_F7) & 0x8000) headingBugDeg = fmodf(headingBugDeg - 1.5f + 360.0f, 360.0f);
+            if (GetAsyncKeyState(VK_F8) & 0x8000) headingBugDeg = fmodf(headingBugDeg + 1.5f + 360.0f, 360.0f);
+            bool f9Down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+            if (f9Down && !f9KeyWasDown) navGpsMode = !navGpsMode;
+            f9KeyWasDown = f9Down;
+            bool k1Down = (GetAsyncKeyState('1') & 0x8000) != 0;
+            if (!showAtc && k1Down && !k1WasDown) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } }
+            bool k2Down = (GetAsyncKeyState('2') & 0x8000) != 0;
+            if (!showAtc && k2Down && !k2WasDown) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } }
+            bool k3Down = (GetAsyncKeyState('3') & 0x8000) != 0;
+            if (!showAtc && k3Down && !k3WasDown) {
+                apAltHold = !apAltHold;
+                if (apAltHold && bridge.haveState) {
+                    apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                }
+            }
+            bool uDown = (GetAsyncKeyState('U') & 0x8000) != 0;
+            if (uDown && !uKeyWasDown) gearDownCmd = !gearDownCmd;
+            uKeyWasDown = uDown;
+            bool lDown = (GetAsyncKeyState('L') & 0x8000) != 0;
+            if (lDown && !lKeyWasDown) {
+                if ((lightMask & 4) == 0) lightMask |= (1 | 2 | 4 | 8 | 16);
+                else lightMask = (lightMask & ~(4 | 8 | 16)) | 1 | 2;
+                panelLightsOn = (lightMask & 32) ? 1 : panelLightsOn;
+            }
+            lKeyWasDown = lDown;
+            bool slashDown = (GetAsyncKeyState(VK_OEM_2) & 0x8000) != 0;
+            if (slashDown && !slashKeyWasDown) spoilers = (spoilers < 0.5) ? 1.0 : 0.0;
+            slashKeyWasDown = slashDown;
+            if (GetAsyncKeyState(VK_HOME) & 0x8000) { pitchTrim += 0.015; if (pitchTrim > 1.0) pitchTrim = 1.0; }
+            if (GetAsyncKeyState(VK_END) & 0x8000)  { pitchTrim -= 0.015; if (pitchTrim < -1.0) pitchTrim = -1.0; }
+            if (GetAsyncKeyState(VK_OEM_4) & 0x8000) { mixture -= 0.02; if (mixture < 0.0) mixture = 0.0; }
+            if (GetAsyncKeyState(VK_OEM_6) & 0x8000) { mixture += 0.02; if (mixture > 1.0) mixture = 1.0; }
+            bool jDown = (GetAsyncKeyState('J') & 0x8000) != 0;
+            if (jDown && !jKeyWasDown) magnetos = (magnetos + 1) % 4;
+            jKeyWasDown = jDown;
+            bool kDown = (GetAsyncKeyState('K') & 0x8000) != 0;
+            int effMagnetos = kDown ? 4 : magnetos;
+            kKeyWasDown = kDown;
+            bool f11Down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+            if (f11Down && !f11KeyWasDown) {
+                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                apply_aircraft_idx(activeAcIdx + (shift ? -1 : 1));
+            }
+            f11KeyWasDown = f11Down;
+            bool f12Down = (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+            bool tildeDown = (GetAsyncKeyState(VK_OEM_3) & 0x8000) != 0;
+            if ((f12Down && !f12KeyWasDown) || (tildeDown && !tildeKeyWasDown)) showAtc = !showAtc;
+            f12KeyWasDown = f12Down; tildeKeyWasDown = tildeDown;
+            bool f2Down = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+            if (f2Down && !f2KeyWasDown) showLauncher = !showLauncher;
+            f2KeyWasDown = f2Down;
+            bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+            if (f8Down && !f8KeyWasDown) {
+                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (shift && !replayBuf.empty()) {
+                    FILE* rf = nullptr;
+                    if (fopen_s(&rf, "fsx_replay.fdr", "wb") == 0 && rf) {
+                        uint32_t cnt = static_cast<uint32_t>(replayBuf.size());
+                        fwrite(&cnt, sizeof(cnt), 1, rf);
+                        fwrite(replayBuf.data(), sizeof(ReplaySample), cnt, rf);
+                        fclose(rf);
+                    }
+                } else if (ctrl) {
+                    FILE* rf = nullptr;
+                    if (fopen_s(&rf, "fsx_replay.fdr", "rb") == 0 && rf) {
+                        uint32_t cnt = 0;
+                        if (fread(&cnt, sizeof(cnt), 1, rf) == 1 && cnt > 0 && cnt < 200000) {
+                            replayBuf.resize(cnt);
+                            fread(replayBuf.data(), sizeof(ReplaySample), cnt, rf);
+                            replayMode = true;
+                            replayPlayTime = replayBuf.front().t;
+                        }
+                        fclose(rf);
+                    }
+                } else if (!replayBuf.empty()) {
+                    replayMode = !replayMode;
+                    if (replayMode) {
+                        double endT = replayBuf.back().t;
+                        double startT = replayBuf.front().t;
+                        replayPlayTime = (endT - startT > 60.0) ? (endT - 60.0) : startT;
+                    }
+                }
+            }
+            f8KeyWasDown = f8Down;
+
+            bool k4Down = (GetAsyncKeyState('4') & 0x8000) != 0;
+            if (showAtc) {
+                int atcChoice = 0;
+                if (k1Down && !k1WasDown) atcChoice = 1;
+                else if (k2Down && !k2WasDown) atcChoice = 2;
+                else if (k3Down && !k3WasDown) atcChoice = 3;
+                else if (k4Down && !k4WasDown) atcChoice = 4;
+                if (atcChoice > 0) {
+                    int rwyNum = static_cast<int>((rwySpawnHdg + 5.0) / 10.0) % 36;
+                    if (rwyNum == 0) rwyNum = 36;
+                    bool rwyBusy = false;
+                    for (const auto& au : aiUnits) {
+                        if (au.phase == 3 || au.phase == 6 || (au.phase == 5 && hypotf(au.wx - au.rwyStartX, au.wz - au.rwyStartZ) < 2500.0f)) {
+                            rwyBusy = true; break;
+                        }
+                    }
+                    if (atcChoice == 1) {
+                        FSX_SkyStateHost sky = {};
+                        if (pWxGetSky) pWxGetSky(&sky);
+                        _snprintf_s(atcState.stationTitle, 48, _TRUNCATE, "%s ATIS", activeIcao);
+                        _snprintf_s(atcState.lastPilotMsg, 128, _TRUNCATE, "MONITORING %s ATIS", activeIcao);
+                        _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE, "%s INFO A: WIND %03d AT %02dKT VIS %.0fKM ACTIVE RWY %02d",
+                                    activeIcao, static_cast<int>(sky.windDirDeg), static_cast<int>(sky.windSpeedKts),
+                                    sky.visibilityMeters / 1000.0, rwyNum);
+                    } else if (atcChoice == 2) {
+                        _snprintf_s(atcState.stationTitle, 48, _TRUNCATE, "%s GROUND", activeIcao);
+                        _snprintf_s(atcState.lastPilotMsg, 128, _TRUNCATE, "%s GROUND, REQUEST TAXI TO RWY %02d", activeIcao, rwyNum);
+                        _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE, "TAXI TO AND HOLD SHORT RWY %02d VIA TAXIWAYS", rwyNum);
+                        _snprintf_s(atcState.taxiInfo, 64, _TRUNCATE, "PROGRESSIVE TAXI ACTIVE -> RWY %02d", rwyNum);
+                    } else if (atcChoice == 3) {
+                        _snprintf_s(atcState.stationTitle, 48, _TRUNCATE, "%s TOWER", activeIcao);
+                        bool onGndNow = bridge.haveState ? (bridge.onGround != 0) : true;
+                        _snprintf_s(atcState.lastPilotMsg, 128, _TRUNCATE, "%s TOWER, REQUEST %s RWY %02d",
+                                    activeIcao, onGndNow ? "TAKEOFF" : "LANDING", rwyNum);
+                        if (rwyBusy) {
+                            _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE,
+                                        "%s: HOLD SHORT RWY %02d, TRAFFIC ON RUNWAY", activeIcao, rwyNum);
+                        } else {
+                            _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE,
+                                        "%s: CLEARED %s RWY %02d, WIND CALM",
+                                        activeIcao, onGndNow ? "FOR TAKEOFF" : "TO LAND", rwyNum);
+                        }
+                    } else if (atcChoice == 4) {
+                        const char* tgtId = activeIcao;
+                        double tLat = rwySpawnLat, tLon = rwySpawnLon;
+                        if (!gpsRoute.empty()) {
+                            int gi = (gpsLegIdx >= 0 && gpsLegIdx < static_cast<int>(gpsRoute.size())) ? gpsLegIdx : 0;
+                            tgtId = gpsRoute[static_cast<size_t>(gi)].ident;
+                            tLat = gpsRoute[static_cast<size_t>(gi)].latDeg;
+                            tLon = gpsRoute[static_cast<size_t>(gi)].lonDeg;
+                        }
+                        double cLat = bridge.haveState ? bridge.state.latDeg : rwySpawnLat;
+                        double cLon = bridge.haveState ? bridge.state.lonDeg : rwySpawnLon;
+                        double dN = (tLat - cLat) * 60.0;
+                        double dE = (tLon - cLon) * 60.0 * cos(cLat * 0.017453292519943295);
+                        double dNm = hypot(dE, dN);
+                        int brg = (static_cast<int>(atan2(dE, dN) * 57.2957795 + 360.5) % 360 + 360) % 360;
+                        _snprintf_s(atcState.stationTitle, 48, _TRUNCATE, "%s APPROACH", activeIcao);
+                        _snprintf_s(atcState.lastPilotMsg, 128, _TRUNCATE, "REQUEST VECTORS TO %s", tgtId);
+                        _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE,
+                                    "FLY HDG %03d, %.1fNM TO %s, EXPECT RWY %02d", brg, dNm, tgtId, rwyNum);
+                    }
+                }
+            }
+            k1WasDown = k1Down; k2WasDown = k2Down; k3WasDown = k3Down; k4WasDown = k4Down;
             int brakesOn = ((GetAsyncKeyState('B') & 0x8000) || parkBrakeOn) ? 1 : 0;
 
             // Mouse right-drag head look & 2D cockpit hotspot interaction
@@ -1522,6 +2523,155 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 g_dragDeltaX = 0; g_dragDeltaY = 0;
                 if (pG3dCamLook) pG3dCamLook(camYawOff, camPitchOff);
             }
+            auto handlePanelClickAt = [&](float px, float py) {
+                if (px >= 121.0f && px <= 161.0f && py >= 425.0f && py <= 470.0f) {
+                    masterBat = !masterBat;
+                } else if (px >= 288.0f && px <= 325.0f && py >= 426.0f && py <= 473.0f) {
+                    avionicsOn = !avionicsOn;
+                } else if (px >= 342.0f && px <= 372.0f && py >= 418.0f && py <= 452.0f) {
+                    panelLightsOn = !panelLightsOn;
+                    if (panelLightsOn) lightMask |= 32; else lightMask &= ~32;
+                } else if (px >= 467.0f && px <= 515.0f && py >= 415.0f && py <= 479.0f) {
+                    flapsSetting = (flapsSetting < 0.25) ? 0.34 : (flapsSetting < 0.55 ? 0.67 : (flapsSetting < 0.85 ? 1.0 : 0.0));
+                    flapsTrig = 1;
+                } else if (px >= 340.0f && px <= 366.0f && py >= 225.0f && py <= 248.0f) {
+                    kollsmanHpa += (px >= 353.0f) ? 1.0f : -1.0f;
+                    if (kollsmanHpa < 950.0f) kollsmanHpa = 950.0f;
+                    if (kollsmanHpa > 1050.0f) kollsmanHpa = 1050.0f;
+                } else if (px >= 325.0f && px <= 350.0f && py >= 308.0f && py <= 332.0f) {
+                    headingBugDeg = fmodf(headingBugDeg + ((px >= 337.0f) ? 5.0f : -5.0f) + 360.0f, 360.0f);
+                } else if (px >= 515.0f && px <= 545.0f && py >= 156.0f && py <= 178.0f) {
+                    parkBrakeOn = !parkBrakeOn;
+                } else if (px >= 430.0f && px <= 452.0f && py >= 224.0f && py <= 246.0f) {
+                    obs1Deg = fmodf(obs1Deg + ((px >= 441.0f) ? 5.0f : -5.0f) + 360.0f, 360.0f);
+                } else if (px >= 519.0f && px <= 639.0f && py >= 200.0f && py < 240.0f) {
+                    if (px >= 570.0f && px <= 586.0f) { std::swap(com1Khz, com1StbyKhz); }
+                    else if (px > 586.0f) {
+                        int step = (py < 220.0f) ? 1000 : 25;
+                        com1StbyKhz += (px >= 613.0f) ? step : -step;
+                        if (com1StbyKhz < 118000) com1StbyKhz = 136975;
+                        if (com1StbyKhz > 136975) com1StbyKhz = 118000;
+                    }
+                } else if (px >= 519.0f && px <= 639.0f && py >= 240.0f && py < 281.0f) {
+                    if (px >= 570.0f && px <= 586.0f) { std::swap(nav1Khz, nav1StbyKhz); }
+                    else if (px > 586.0f) {
+                        int step = (py < 260.0f) ? 1000 : 50;
+                        nav1StbyKhz += (px >= 613.0f) ? step : -step;
+                        if (nav1StbyKhz < 108000) nav1StbyKhz = 117950;
+                        if (nav1StbyKhz > 117950) nav1StbyKhz = 108000;
+                    }
+                } else if (px >= 519.0f && px <= 639.0f && py >= 281.0f && py < 313.0f) {
+                    int step = (py < 297.0f) ? 10 : 1;
+                    adfKhz += (px >= 579.0f) ? step : -step;
+                    if (adfKhz < 190) adfKhz = 1750;
+                    if (adfKhz > 1750) adfKhz = 190;
+                } else if (px >= 519.0f && px <= 639.0f && py >= 343.0f && py < 377.0f) {
+                    xpdrCode = (xpdrCode + ((px >= 579.0f) ? 1 : 7776)) % 7778;
+                } else if (px >= 519.0f && px <= 640.0f && py >= 377.0f && py <= 412.0f) {
+                    if (px < 537.0f) { apMaster = !apMaster; }
+                    else if (px < 554.0f) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } }
+                    else if (px < 570.0f) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } }
+                    else if (px < 586.0f) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; } }
+                    else if (px < 604.0f) {
+                        apAltHold = !apAltHold;
+                        if (apAltHold && bridge.haveState) apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                    } else {
+                        apAltTargetFt += (px >= 622.0f) ? 100.0f : -100.0f;
+                        if (apAltTargetFt < 500.0f) apAltTargetFt = 500.0f;
+                        if (apAltTargetFt > 18000.0f) apAltTargetFt = 18000.0f;
+                    }
+                }
+            };
+            if (showLauncher && pG2dHitSetup && g_lBtnClicked) {
+                int uAct = 0;
+                if (pG2dHitSetup(g_mouseX, g_mouseY, &uAct)) {
+                    g_lBtnClicked = false;
+                    if (uAct == 1 || uAct == 2) {
+                        apply_aircraft_idx(activeAcIdx + (uAct == 1 ? -1 : 1));
+                    } else if (uAct == 3 || uAct == 4) {
+                        char chosenIcao[16] = {};
+                        _snprintf_s(chosenIcao, sizeof(chosenIcao), _TRUNCATE, "%s", activeIcao);
+                        if (prompt_airport_icao(hwnd, chosenIcao, sizeof(chosenIcao))) {
+                            if (load_airport_worldwide(chosenIcao, false)) {
+                                auto_tune_radios(chosenIcao, rwySpawnLat, rwySpawnLon, rwySpawnHdg);
+                                build_gps_route(chosenIcao, rwySpawnLat, rwySpawnLon, nullptr);
+                                init_ai_traffic_for_airport(chosenIcao, rwySpawnAlt, rwySpawnHdg);
+                                AcquireSRWLockExclusive(&bridge.lock);
+                                bridge.rwyLat = rwySpawnLat; bridge.rwyLon = rwySpawnLon;
+                                bridge.rwyAlt = rwySpawnAlt + 0.5; bridge.rwyHdg = rwySpawnHdg;
+                                bridge.resetReq = true;
+                                ReleaseSRWLockExclusive(&bridge.lock);
+                                throttle = 0.10;
+                            } else {
+                                MessageBoxA(hwnd, "ICAO not found in FSX Scenery.", "FSX Airport Search", MB_OK | MB_ICONINFORMATION);
+                            }
+                        }
+                        QueryPerformanceCounter(&qpcPrev);
+                    } else if ((uAct == 5 || uAct == 6) && pWxPreset) {
+                        wxPresetIdx = (wxPresetIdx + (uAct == 5 ? 5 : 1)) % 6;
+                        pWxPreset(wxPresetIdx);
+                        if (pWxGetSky && pSimWind) {
+                            FSX_SkyStateHost sky = {};
+                            if (pWxGetSky(&sky) == 0) pSimWind(sky.windDirDeg, sky.windSpeedKts, sky.turbulence);
+                        }
+                    } else if ((uAct == 7 || uAct == 8) && pWxSetTod) {
+                        todIdx = (todIdx + (uAct == 7 ? 4 : 1)) % 5;
+                        pWxSetTod(kTodPresets[todIdx]);
+                    } else if (uAct == 9) {
+                        shadowsOn = !shadowsOn;
+                        if (pG3dGfx) pG3dGfx(shadowsOn ? 1 : 0, approachLightsOn ? 1 : 0);
+                    } else if (uAct == 10) {
+                        approachLightsOn = !approachLightsOn;
+                        if (pG3dGfx) pG3dGfx(shadowsOn ? 1 : 0, approachLightsOn ? 1 : 0);
+                    } else if (uAct == 11) {
+                        showHud = !showHud;
+                    } else if (uAct == 12) {
+                        showLauncher = false;
+                    }
+                }
+            }
+            if (showGps && pG2dHitGps && g_lBtnClicked) {
+                int gAct = 0, gIdx = 0;
+                if (pG2dHitGps(g_mouseX, g_mouseY, gpsPageMode, &gAct, &gIdx)) {
+                    g_lBtnClicked = false;
+                    if (gAct == 1) { // D-> Direct-To prompt
+                        char dstBuf[16] = {};
+                        if (gpsRoute.size() > 1) _snprintf_s(dstBuf, sizeof(dstBuf), _TRUNCATE, "%s", gpsRoute.back().ident);
+                        if (prompt_airport_icao(hwnd, dstBuf, sizeof(dstBuf))) {
+                            double curLat = bridge.haveState ? bridge.state.latDeg : rwySpawnLat;
+                            double curLon = bridge.haveState ? bridge.state.lonDeg : rwySpawnLon;
+                            build_gps_route("P.POS", curLat, curLon, dstBuf);
+                            navGpsMode = 1;
+                            gpsPageMode = 0;
+                        }
+                        QueryPerformanceCounter(&qpcPrev);
+                    } else if (gAct == 2) {
+                        gpsPageMode = (gpsPageMode == 1) ? 0 : 1;
+                    } else if (gAct == 3) {
+                        gpsPageMode = (gpsPageMode == 2) ? 0 : 2;
+                    } else if (gAct == 4) {
+                        gpsTrackUp = !gpsTrackUp;
+                    } else if (gAct == 5) {
+                        static const float kRngs[6] = {5.0f, 10.0f, 25.0f, 50.0f, 100.0f, 200.0f};
+                        for (int ri = 5; ri > 0; --ri) { if (gpsRangeNm >= kRngs[ri] - 0.5f) { gpsRangeNm = kRngs[ri - 1]; break; } }
+                    } else if (gAct == 6) {
+                        static const float kRngs[6] = {5.0f, 10.0f, 25.0f, 50.0f, 100.0f, 200.0f};
+                        for (int ri = 0; ri < 5; ++ri) { if (gpsRangeNm <= kRngs[ri] + 0.5f) { gpsRangeNm = kRngs[ri + 1]; break; } }
+                    } else if (gAct == 7 && gIdx >= 0 && static_cast<size_t>(gIdx) < gpsNearestCache.size()) {
+                        double curLat = bridge.haveState ? bridge.state.latDeg : rwySpawnLat;
+                        double curLon = bridge.haveState ? bridge.state.lonDeg : rwySpawnLon;
+                        build_gps_route("P.POS", curLat, curLon, gpsNearestCache[static_cast<size_t>(gIdx)].ident);
+                        navGpsMode = 1;
+                        gpsPageMode = 0;
+                    } else if (gAct == 8 && gIdx >= 0 && static_cast<size_t>(gIdx) < gpsRoute.size()) {
+                        gpsLegIdx = gIdx;
+                        navGpsMode = 1;
+                        gpsPageMode = 0;
+                    } else if (gAct == 9) {
+                        navGpsMode = !navGpsMode;
+                    }
+                }
+            }
             if (showPanel2D && pG2dMapPn && (g_lBtnClicked || g_lBtnDown)) {
                 float px = 0.0f, py = 0.0f;
                 if (pG2dMapPn(g_mouseX, g_mouseY, &px, &py)) {
@@ -1531,25 +2681,58 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                         if (t < 0.0) t = 0.0; if (t > 1.0) t = 1.0;
                         throttle = t;
                     }
-                    if (g_lBtnClicked) {
-                        if (px >= 121.0f && px <= 161.0f && py >= 425.0f && py <= 470.0f) {
-                            masterBat = !masterBat;
-                        } else if (px >= 288.0f && px <= 325.0f && py >= 426.0f && py <= 473.0f) {
-                            avionicsOn = !avionicsOn;
-                        } else if (px >= 342.0f && px <= 372.0f && py >= 418.0f && py <= 452.0f) {
-                            panelLightsOn = !panelLightsOn;
-                        } else if (px >= 467.0f && px <= 515.0f && py >= 415.0f && py <= 479.0f) {
-                            flapsSetting = (flapsSetting < 0.25) ? 0.34 : (flapsSetting < 0.55 ? 0.67 : (flapsSetting < 0.85 ? 1.0 : 0.0));
-                            flapsTrig = 1;
-                        } else if (px >= 340.0f && px <= 366.0f && py >= 225.0f && py <= 248.0f) {
-                            kollsmanHpa += (px >= 353.0f) ? 1.0f : -1.0f;
-                            if (kollsmanHpa < 950.0f) kollsmanHpa = 950.0f;
-                            if (kollsmanHpa > 1050.0f) kollsmanHpa = 1050.0f;
-                        } else if (px >= 325.0f && px <= 350.0f && py >= 308.0f && py <= 332.0f) {
-                            headingBugDeg = fmodf(headingBugDeg + ((px >= 337.0f) ? 5.0f : -5.0f) + 360.0f, 360.0f);
-                        } else if (px >= 515.0f && px <= 545.0f && py >= 156.0f && py <= 178.0f) {
-                            parkBrakeOn = !parkBrakeOn;
+                    if (g_lBtnClicked) handlePanelClickAt(px, py);
+                }
+            } else if (camMode == 1 && !showPanel2D && pG3dRayVc && g_lBtnClicked) {
+                RECT rcVc = {};
+                GetClientRect(hwnd, &rcVc);
+                int vcAct = 0;
+                float hitU = 0.0f, hitV = 0.0f;
+                if (pG3dRayVc(g_mouseX, g_mouseY, rcVc.right - rcVc.left, rcVc.bottom - rcVc.top, &vcAct, &hitU, &hitV) == 0) {
+                    if (vcAct == 1 || vcAct == 2) {
+                        // Map VC $ panel UV (0..1) into equivalent radio/AP/switch hotspots
+                        if (vcAct == 2) {
+                            // $C172_2: radio stack, AP, XPDR, ADF (right half of 2D panel 519..640, 200..412)
+                            handlePanelClickAt(519.0f + hitU * 121.0f, 200.0f + hitV * 212.0f);
+                        } else {
+                            // $C172_1: switches & primary instruments
+                            if (hitV > 0.75f) {
+                                handlePanelClickAt(120.0f + hitU * 400.0f, 445.0f);
+                            } else if (hitU > 0.72f) {
+                                handlePanelClickAt(440.0f, 235.0f); // OBS1 knob
+                            } else {
+                                handlePanelClickAt(337.0f, 320.0f); // Heading bug / Kollsman
+                            }
                         }
+                    } else if (vcAct == 100) { // ANIM_THROTTLE
+                        throttle = (throttle < 0.5) ? 0.85 : 0.25;
+                    } else if (vcAct == 101) { // ANIM_FLAPS_HANDLE
+                        flapsSetting = (flapsSetting < 0.25) ? 0.34 : (flapsSetting < 0.55 ? 0.67 : (flapsSetting < 0.85 ? 1.0 : 0.0));
+                        flapsTrig = 1;
+                    } else if (vcAct == 102) { // ANIM_GEAR
+                        gearDownCmd = !gearDownCmd;
+                    } else if (vcAct == 103) { // ANIM_MIXTURE
+                        mixture = (mixture < 0.5) ? 1.0 : 0.0;
+                    } else if (vcAct == 104) { // ANIM_PROP_LEVER
+                        propPitch = (propPitch < 0.5) ? 1.0 : 0.5;
+                    } else if (vcAct == 105) { // ANIM_TRIM
+                        pitchTrim = 0.0;
+                    } else if (vcAct == 106) { // ANIM_MASTER_BAT
+                        masterBat = !masterBat;
+                    } else if (vcAct == 107) { // ANIM_AVIONICS
+                        avionicsOn = !avionicsOn;
+                    } else if (vcAct == 108) { // ANIM_MAGNETOS
+                        magnetos = (magnetos + 1) % 4;
+                    } else if (vcAct == 109) { // ANIM_PARK_BRAKE
+                        parkBrakeOn = !parkBrakeOn;
+                    } else if (vcAct == 110) { // ANIM_FUEL_SEL
+                        fuelSelector = (fuelSelector + 1) % 4;
+                    } else if (vcAct == 111) { // ANIM_LIGHT_SWITCH
+                        lightMask ^= 4;
+                    } else if (vcAct == 112) { // ANIM_PITOT_HEAT
+                        pitotHeat = !pitotHeat;
+                    } else if (vcAct == 113) { // ANIM_SPOILERS
+                        spoilers = (spoilers < 0.5) ? 1.0 : 0.0;
                     }
                 }
             }
@@ -1755,6 +2938,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             bridge.rudder = rudder;
             bridge.flaps = flapsSetting;
             bridge.brakes = brakesOn;
+            bridge.sysIn = {mixture, propPitch, pitchTrim, spoilers, gearDownCmd, effMagnetos,
+                            masterBat, alternatorOn, avionicsOn, fuelSelector, pitotHeat, lightMask};
             if (flapsTrig) bridge.flapsTrig = 1;
             if (doReset) bridge.resetReq = true;
             ReleaseSRWLockExclusive(&bridge.lock);
@@ -1768,6 +2953,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         if (hPhysThread) {
             AcquireSRWLockShared(&bridge.lock);
             st = bridge.state;
+            sysState = bridge.sysOut;
             haveState = bridge.haveState;
             isStall = bridge.isStalling;
             onGnd = bridge.onGround;
@@ -1777,17 +2963,104 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 double gnd = 0.0;
                 if (pTerrElev(st.latDeg, st.lonDeg, &gnd) == 0) pSimSetGnd(gnd);
             }
+            if (pSimSetSys) {
+                FSX_SystemsInput si = {mixture, propPitch, pitchTrim, spoilers, gearDownCmd, magnetos,
+                                       masterBat, alternatorOn, avionicsOn, fuelSelector, pitotHeat, lightMask};
+                pSimSetSys(&si);
+            }
             pSimCtrl(throttle, elevator, aileron, rudder);
             pSimStep(dt);
             if (pSimState(&st) == 0) {
                 haveState = true;
                 isStall = pSimStall ? pSimStall() : 0;
                 onGnd = pSimOnGnd ? pSimOnGnd() : 0;
+                if (pSimGetSys) pSimGetSys(&sysState);
                 if (pSndEng) pSndEng(st.rpm, throttle);
                 int tdTrig = pSimTd ? pSimTd() : 0;
-                if (pSndWarn) pSndWarn(isStall, flapsTrig, tdTrig);
+                if (pSndWarn) pSndWarn(isStall || sysState.gearWarning, flapsTrig, tdTrig);
                 simConnectSrv.pump(st.latDeg, st.lonDeg, st.altMeters, st.airspeedKts,
                                    st.headingDeg, st.pitchDeg, st.bankDeg, st.verticalSpeedFpm, st.rpm);
+            }
+        }
+        if (!automatedD3D11) {
+            SimConnectRemoteCmd rc;
+            while (simConnectSrv.pollCommand(rc)) {
+                if (rc.type == SimConnectRemoteCmd::CMD_SET_POS) {
+                    AcquireSRWLockExclusive(&bridge.lock);
+                    bridge.rwyLat = rc.a; bridge.rwyLon = rc.b;
+                    bridge.rwyAlt = rc.c; bridge.rwyHdg = rc.d;
+                    bridge.resetReq = true;
+                    ReleaseSRWLockExclusive(&bridge.lock);
+                } else if (rc.type == SimConnectRemoteCmd::CMD_SET_WX && pWxPreset) {
+                    wxPresetIdx = ((static_cast<int>(rc.a) % 6) + 6) % 6;
+                    pWxPreset(wxPresetIdx);
+                    if (pWxGetSky && pSimWind) {
+                        FSX_SkyStateHost sky = {};
+                        if (pWxGetSky(&sky) == 0) pSimWind(sky.windDirDeg, sky.windSpeedKts, sky.turbulence);
+                    }
+                } else if (rc.type == SimConnectRemoteCmd::CMD_SET_TOD && pWxSetTod) {
+                    pWxSetTod(rc.a);
+                } else if (rc.type == SimConnectRemoteCmd::CMD_EVENT) {
+                    if (_stricmp(rc.text, "GEAR_TOGGLE") == 0) gearDownCmd = !gearDownCmd;
+                    else if (_stricmp(rc.text, "SPOILERS_TOGGLE") == 0) spoilers = (spoilers < 0.5) ? 1.0 : 0.0;
+                    else if (_stricmp(rc.text, "FLAPS_INCR") == 0) { flapsSetting += 0.3333; if (flapsSetting > 1.0) flapsSetting = 1.0; }
+                    else if (_stricmp(rc.text, "FLAPS_DECR") == 0) { flapsSetting -= 0.3333; if (flapsSetting < 0.0) flapsSetting = 0.0; }
+                }
+            }
+        }
+        if (haveState) {
+            if (!replayMode) {
+                replayClock += dt;
+                replayRecAccum += dt;
+                if (replayRecAccum >= 0.033) {
+                    replayRecAccum = 0.0;
+                    replayBuf.push_back({replayClock, st.latDeg, st.lonDeg, st.altMeters,
+                                         st.pitchDeg, st.bankDeg, st.headingDeg,
+                                         st.airspeedKts, st.verticalSpeedFpm, st.rpm,
+                                         flapsSetting, sysState.gearPos, spoilers});
+                    if (replayBuf.size() > 18000) replayBuf.erase(replayBuf.begin());
+                }
+            } else if (!replayBuf.empty()) {
+                replayPlayTime += dt;
+                if (replayPlayTime > replayBuf.back().t) replayPlayTime = replayBuf.front().t;
+                size_t hi = 0;
+                while (hi + 1 < replayBuf.size() && replayBuf[hi + 1].t < replayPlayTime) ++hi;
+                size_t lo = hi;
+                size_t nx = (hi + 1 < replayBuf.size()) ? (hi + 1) : hi;
+                double span = replayBuf[nx].t - replayBuf[lo].t;
+                double alpha = (span > 1e-6) ? ((replayPlayTime - replayBuf[lo].t) / span) : 0.0;
+                if (alpha < 0.0) alpha = 0.0;
+                if (alpha > 1.0) alpha = 1.0;
+                auto lerpD = [&](double a, double b) { return a + (b - a) * alpha; };
+                const auto& s0 = replayBuf[lo];
+                const auto& s1 = replayBuf[nx];
+                st.latDeg = lerpD(s0.lat, s1.lat);
+                st.lonDeg = lerpD(s0.lon, s1.lon);
+                st.altMeters = lerpD(s0.alt, s1.alt);
+                st.pitchDeg = lerpD(s0.pitch, s1.pitch);
+                st.bankDeg = lerpD(s0.bank, s1.bank);
+                double dh = fmod(s1.hdg - s0.hdg + 540.0, 360.0) - 180.0;
+                st.headingDeg = fmod(s0.hdg + dh * alpha + 360.0, 360.0);
+                st.airspeedKts = lerpD(s0.kts, s1.kts);
+                st.verticalSpeedFpm = lerpD(s0.vs, s1.vs);
+                st.rpm = lerpD(s0.rpm, s1.rpm);
+                flapsSetting = lerpD(s0.flaps, s1.flaps);
+                sysState.gearPos = lerpD(s0.gear, s1.gear);
+                spoilers = lerpD(s0.spoilers, s1.spoilers);
+            }
+            if (mpNode.isRunning()) {
+                FSX_MultiplayerPacket lp = {};
+                lp.magic = 0x4653584Du;
+                lp.peerId = static_cast<uint32_t>(GetCurrentProcessId()) ^ 0x5A17u;
+                const char* acF = aircraftList.empty() ? "C172" : aircraftList[static_cast<size_t>(activeAcIdx)].folder;
+                lp.aircraftSlot = (_stricmp(acF, "B737_800") == 0) ? 1 : ((_stricmp(acF, "Airbus_A321") == 0) ? 2 : 0);
+                _snprintf_s(lp.callsign, sizeof(lp.callsign), _TRUNCATE, "FSX-%04X", lp.peerId & 0xFFFFu);
+                lp.latDeg = st.latDeg; lp.lonDeg = st.lonDeg; lp.altMeters = st.altMeters;
+                lp.pitchDeg = static_cast<float>(st.pitchDeg);
+                lp.bankDeg = static_cast<float>(st.bankDeg);
+                lp.headingDeg = static_cast<float>(st.headingDeg);
+                lp.airspeedKts = static_cast<float>(st.airspeedKts);
+                mpNode.pump(lp, static_cast<uint64_t>(GetTickCount64()), mpPeers);
             }
         }
         if (haveState) {
@@ -1811,6 +3084,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                          static_cast<float>(st.bankDeg),
                                          static_cast<float>(st.headingDeg));
             if (pG3dAnim)    pG3dAnim(st.rpm, elevator, aileron, rudder, flapsSetting, st.airspeedKts, onGnd);
+            if (pG3dSysAnim) pG3dSysAnim(static_cast<float>(sysState.gearPos), static_cast<float>(mixture),
+                                         static_cast<float>(propPitch), static_cast<float>(pitchTrim),
+                                         static_cast<float>(spoilers), masterBat, avionicsOn, magnetos, lightMask);
+            if (pSndListen) pSndListen(eastM, st.altMeters, northM, automatedD3D11 ? 1 : 0);
+            if (pSndEnv) {
+                int gearMov = (sysState.gearRetractable && sysState.gearPos > 0.02 && sysState.gearPos < 0.98) ? 1 : 0;
+                int starter = (kKeyWasDown && masterBat && sysState.busVolts > 9.0) ? 1 : 0;
+                pSndEnv(st.airspeedKts, onGnd, gearMov, camMode != 0 ? 1 : 0, starter, sysState.engineRunning);
+            }
             if (pPanSync) pPanSync(st.altMeters, st.airspeedKts, st.headingDeg,
                                    st.pitchDeg, st.bankDeg, st.verticalSpeedFpm);
             if (pPanCockpit) pPanCockpit(st.rpm, throttle, flapsSetting, parkBrakeOn, masterBat, avionicsOn,
@@ -1821,14 +3103,151 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 if (pWxAtAlt) pWxAtAlt(st.altMeters, &atmo);
                 const char* phaseTag = onGnd ? "GND" : (isStall ? "STALL!" : "AIR");
                 const char* camTag = (camMode == 2) ? "2D" : (camMode == 1 ? "VC" : "CHASE");
+                const char* acFolder = aircraftList.empty() ? "C172" : aircraftList[static_cast<size_t>(activeAcIdx)].folder;
                 double curTod = kTodPresets[todIdx];
                 int todH = static_cast<int>(curTod);
                 int todM = static_cast<int>((curTod - todH) * 60.0 + 0.5);
                 char titleBuf[256];
+                static const char* kWxTags[6] = {"FAIR", "SCT", "OVC", "STORM", "SNOW", "CLR"};
+                char extraTag[48] = {};
+                if (replayMode && !replayBuf.empty()) {
+                    _snprintf_s(extraTag, sizeof(extraTag), _TRUNCATE, " [REPLAY %.1f/%.1fs]",
+                                replayPlayTime - replayBuf.front().t, replayBuf.back().t - replayBuf.front().t);
+                } else if (!mpPeers.empty()) {
+                    _snprintf_s(extraTag, sizeof(extraTag), _TRUNCATE, " [MP:%zu]", mpPeers.size());
+                }
                 _snprintf_s(titleBuf, sizeof(titleBuf), _TRUNCATE,
-                            "FSX [%s %s %s %02d:%02d] ALT:%.0fm IAS:%.0fkt HDG:%.0f FLP:%.0f%% | [WASD:Fly Q/E:Thr F:Flp B:Brk C:Cam(%s) P/F10:2D H:HUD G:Ap]",
-                            activeIcao, camTag, phaseTag, todH, todM, st.altMeters, st.airspeedKts, st.headingDeg, flapsSetting * 100.0, camTag);
+                            "FSX [%s %s %s %s %02d:%02d %s]%s ALT:%.0fm IAS:%.0fkt HDG:%.0f FLP:%.0f%% GEAR:%s BAT:%.1fV | [F8:Replay F11:Plane F5:Wx]",
+                            acFolder, activeIcao, camTag, phaseTag, todH, todM, kWxTags[wxPresetIdx % 6], extraTag,
+                            st.altMeters, st.airspeedKts, st.headingDeg,
+                            flapsSetting * 100.0, sysState.gearPos > 0.5 ? "DN" : "UP", sysState.busVolts);
                 SetWindowTextA(hwnd, titleBuf);
+            }
+        }
+
+        FSX_GpsMapState gpsMap = {};
+        auto wrap180d = [](double deg) -> double {
+            deg = fmod(deg, 360.0);
+            if (deg > 180.0) deg -= 360.0;
+            if (deg < -180.0) deg += 360.0;
+            return deg;
+        };
+        auto wrap360d = [](double deg) -> double {
+            deg = fmod(deg, 360.0);
+            if (deg < 0.0) deg += 360.0;
+            return deg;
+        };
+        {
+            double curLat = haveState ? st.latDeg : rwySpawnLat;
+            double curLon = haveState ? st.lonDeg : rwySpawnLon;
+            double cosL = cos(curLat * 3.14159265358979323846 / 180.0);
+            gpsMap.acLatDeg = curLat;
+            gpsMap.acLonDeg = curLon;
+            gpsMap.headingDeg = haveState ? static_cast<float>(st.headingDeg) : static_cast<float>(rwySpawnHdg);
+            gpsMap.airspeedKts = haveState ? static_cast<float>(st.airspeedKts) : 92.0f;
+            gpsMap.rangeNm = gpsRangeNm;
+            gpsMap.navGpsMode = navGpsMode;
+            gpsMap.pageMode = gpsPageMode;
+            gpsMap.trackUp = gpsTrackUp;
+            gpsMap.apMaster = apMaster; gpsMap.apHdgHold = apHdgHold;
+            gpsMap.apNavHold = apNavHold; gpsMap.apAprHold = apAprHold; gpsMap.apAltHold = apAltHold;
+            gpsMap.apAltTargetFt = apAltTargetFt;
+
+            if (!gpsRoute.empty()) {
+                if (gpsLegIdx < 0) gpsLegIdx = 0;
+                if (gpsLegIdx >= static_cast<int>(gpsRoute.size())) gpsLegIdx = static_cast<int>(gpsRoute.size()) - 1;
+                const auto& wpt = gpsRoute[static_cast<size_t>(gpsLegIdx)];
+                double dN = (wpt.latDeg - curLat) * 60.0;
+                double dE = (wpt.lonDeg - curLon) * 60.0 * cosL;
+                double distNm = hypot(dE, dN);
+                if (distNm < 1.2 && gpsLegIdx + 1 < static_cast<int>(gpsRoute.size())) {
+                    ++gpsLegIdx;
+                }
+                const auto& aw = gpsRoute[static_cast<size_t>(gpsLegIdx)];
+                dN = (aw.latDeg - curLat) * 60.0;
+                dE = (aw.lonDeg - curLon) * 60.0 * cosL;
+                distNm = hypot(dE, dN);
+                double brg = wrap360d(atan2(dE, dN) * (180.0 / 3.14159265358979323846));
+                double dtk = brg;
+                double xteNm = 0.0;
+                if (gpsLegIdx > 0) {
+                    const auto& pw = gpsRoute[static_cast<size_t>(gpsLegIdx - 1)];
+                    double legN = (aw.latDeg - pw.latDeg) * 60.0;
+                    double legE = (aw.lonDeg - pw.lonDeg) * 60.0 * cosL;
+                    double legLen = hypot(legE, legN);
+                    if (legLen > 0.1) {
+                        dtk = wrap360d(atan2(legE, legN) * (180.0 / 3.14159265358979323846));
+                        double acRelN = (curLat - pw.latDeg) * 60.0;
+                        double acRelE = (curLon - pw.lonDeg) * 60.0 * cosL;
+                        xteNm = (acRelE * legN - acRelN * legE) / legLen;
+                    }
+                }
+                _snprintf_s(gpsMap.activeWptIdent, sizeof(gpsMap.activeWptIdent), _TRUNCATE, "%s", aw.ident);
+                gpsMap.activeWptDistNm = static_cast<float>(distNm);
+                gpsMap.activeWptBrgDeg = static_cast<float>(brg);
+                gpsMap.activeWptDtkDeg = static_cast<float>(dtk);
+                gpsMap.activeWptXteNm  = static_cast<float>(xteNm);
+                gpsMap.routeCount = static_cast<int>(gpsRoute.size() < 16 ? gpsRoute.size() : 16);
+                gpsMap.activeLegIdx = (gpsLegIdx > 0) ? (gpsLegIdx - 1) : 0;
+                for (int ri = 0; ri < gpsMap.routeCount; ++ri) {
+                    gpsMap.routeXNm[ri] = static_cast<float>((gpsRoute[ri].lonDeg - curLon) * 60.0 * cosL);
+                    gpsMap.routeZNm[ri] = static_cast<float>((gpsRoute[ri].latDeg - curLat) * 60.0);
+                    _snprintf_s(gpsMap.routeIdent[ri], sizeof(gpsMap.routeIdent[ri]), _TRUNCATE, "%s", gpsRoute[ri].ident);
+                }
+            }
+            if (showGps) {
+                int symN = 0;
+                gpsNearestCache.clear();
+                if (pTerrCnt && pTerrAp) {
+                    int32_t ac = pTerrCnt();
+                    std::vector<FSX_GpsNearestAirport> cands;
+                    for (int32_t i = 0; i < ac; ++i) {
+                        FSX_BGLAirport ap = {};
+                        if (pTerrAp(i, &ap) == 0) {
+                            float xNm = static_cast<float>((ap.lonDeg - curLon) * 60.0 * cosL);
+                            float zNm = static_cast<float>((ap.latDeg - curLat) * 60.0);
+                            float dNm = hypotf(xNm, zNm);
+                            if (dNm <= gpsRangeNm * 1.2f && symN < 64) {
+                                gpsMap.symbols[symN].xNm = xNm; gpsMap.symbols[symN].zNm = zNm;
+                                gpsMap.symbols[symN].kind = 1;
+                                _snprintf_s(gpsMap.symbols[symN].ident, 8, _TRUNCATE, "%s", ap.icao);
+                                ++symN;
+                            }
+                            if (dNm < 120.0f) {
+                                FSX_GpsNearestAirport na = {};
+                                _snprintf_s(na.ident, sizeof(na.ident), _TRUNCATE, "%s", ap.icao);
+                                na.distNm = dNm;
+                                na.brgDeg = static_cast<float>(wrap360d(atan2(xNm, zNm) * (180.0 / 3.14159265358979323846)));
+                                cands.push_back(na);
+                            }
+                        }
+                    }
+                    std::sort(cands.begin(), cands.end(), [](const FSX_GpsNearestAirport& a, const FSX_GpsNearestAirport& b) {
+                        return a.distNm < b.distNm;
+                    });
+                    gpsMap.nearestCount = static_cast<int>(cands.size() < 6 ? cands.size() : 6);
+                    for (int ni = 0; ni < gpsMap.nearestCount; ++ni) {
+                        gpsMap.nearest[ni] = cands[static_cast<size_t>(ni)];
+                        gpsNearestCache.push_back(cands[static_cast<size_t>(ni)]);
+                    }
+                }
+                if (pTerrNavCt && pTerrNav) {
+                    int32_t nc = pTerrNavCt();
+                    for (int32_t i = 0; i < nc && symN < 64; ++i) {
+                        FSX_BGLNavaid nv = {};
+                        if (pTerrNav(i, &nv) == 0 && (nv.type == 1 || nv.type == 2 || nv.type == 5 || nv.type == 7)) {
+                            float xNm = static_cast<float>((nv.lonDeg - curLon) * 60.0 * cosL);
+                            float zNm = static_cast<float>((nv.latDeg - curLat) * 60.0);
+                            if (xNm * xNm + zNm * zNm <= gpsRangeNm * gpsRangeNm * 1.4f) {
+                                gpsMap.symbols[symN].xNm = xNm; gpsMap.symbols[symN].zNm = zNm;
+                                gpsMap.symbols[symN].kind = (nv.type == 7) ? 3 : 2;
+                                _snprintf_s(gpsMap.symbols[symN].ident, 8, _TRUNCATE, "%s", nv.ident);
+                                ++symN;
+                            }
+                        }
+                    }
+                }
+                gpsMap.symbolCount = symN;
             }
         }
 
@@ -1850,14 +3269,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         gState.sunY = (todIdx == 2) ? -0.15f : ((todIdx == 1 || todIdx == 3) ? 0.05f : 0.65f);
         gState.brakesOn = parkBrakeOn;
         gState.isStalling = isStall;
-        gState.masterBat = masterBat;
-        gState.avionicsOn = avionicsOn;
+        bool hasBusPower = (!pSimGetSys || sysState.busVolts > 8.0);
+        gState.masterBat = (masterBat && hasBusPower) ? 1 : 0;
+        gState.avionicsOn = (avionicsOn && gState.masterBat) ? 1 : 0;
         gState.panelLightsOn = panelLightsOn;
         gState.com1Khz = com1Khz;
         gState.nav1Khz = nav1Khz;
         gState.xpdrCode = xpdrCode;
         gState.obs1Deg = obs1Deg;
         gState.adfKhz = adfKhz;
+        gState.com1StbyKhz = com1StbyKhz;
+        gState.nav1StbyKhz = nav1StbyKhz;
+        gState.apMaster = apMaster;
+        gState.apHdgHold = apHdgHold;
+        gState.apNavHold = apNavHold;
+        gState.apAprHold = apAprHold;
+        gState.apAltHold = apAltHold;
+        gState.navGpsMode = navGpsMode;
+        gState.apAltTargetFt = apAltTargetFt;
         if (pTerrCompNav && masterBat && avionicsOn) {
             double rxLat = haveState ? st.latDeg : rwySpawnLat;
             double rxLon = haveState ? st.lonDeg : rwySpawnLon;
@@ -1879,12 +3308,184 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             }
         }
 
+        // Autopilot closed-loop lateral & vertical guidance (writes back to bridge for next tick)
+        if (!automatedD3D11 && apMaster && masterBat && avionicsOn && haveState && !onGnd) {
+            double apAil = 0.0, apElev = 0.0;
+            double desiredHdg = st.headingDeg;
+            if (apHdgHold) {
+                desiredHdg = headingBugDeg;
+            } else if (apNavHold) {
+                if (navGpsMode && gpsMap.activeWptIdent[0]) {
+                    double xteCorr = gpsMap.activeWptXteNm * -25.0;
+                    if (xteCorr < -40.0) xteCorr = -40.0; else if (xteCorr > 40.0) xteCorr = 40.0;
+                    desiredHdg = gpsMap.activeWptDtkDeg + xteCorr;
+                } else if (gState.nav1Ident[0]) {
+                    double cdiCorr = static_cast<double>(gState.nav1Cdi) * 35.0;
+                    desiredHdg = obs1Deg + cdiCorr;
+                }
+            } else if (apAprHold && gState.nav1Ident[0]) {
+                desiredHdg = obs1Deg + static_cast<double>(gState.nav1Cdi) * 35.0;
+            }
+            double hdgErr = wrap180d(desiredHdg - st.headingDeg);
+            double tgtBank = hdgErr * 0.9;
+            if (tgtBank < -22.0) tgtBank = -22.0; else if (tgtBank > 22.0) tgtBank = 22.0;
+            apAil = (tgtBank - st.bankDeg) * 0.045;
+            if (apAil < -0.55) apAil = -0.55; else if (apAil > 0.55) apAil = 0.55;
+
+            double tgtPitch = 0.0;
+            if (apAprHold && gState.nav1HasGs) {
+                tgtPitch = -3.0 + static_cast<double>(gState.nav1Gs) * 4.0;
+            } else if (apAltHold) {
+                double altErrFt = static_cast<double>(apAltTargetFt) - (st.altMeters * 3.28084);
+                double tgtVs = altErrFt * 3.5;
+                if (tgtVs < -700.0) tgtVs = -700.0; else if (tgtVs > 700.0) tgtVs = 700.0;
+                tgtPitch = (tgtVs - st.verticalSpeedFpm) * 0.006;
+            }
+            if (tgtPitch < -8.0) tgtPitch = -8.0; else if (tgtPitch > 10.0) tgtPitch = 10.0;
+            apElev = -(tgtPitch - st.pitchDeg) * 0.06;
+            if (apElev < -0.45) apElev = -0.45; else if (apElev > 0.45) apElev = 0.45;
+
+            AcquireSRWLockExclusive(&bridge.lock);
+            if (fabs(bridge.aileron) < 0.25)  bridge.aileron  = apAil;
+            if (fabs(bridge.elevator) < 0.25) bridge.elevator = apElev;
+            ReleaseSRWLockExclusive(&bridge.lock);
+        }
+
+        // Step AI Traffic (taxiing, runway hold-short, takeoff, climbout, final approach & landing)
+        if (!aiUnits.empty()) {
+            bool rwyBusy = false;
+            for (const auto& au : aiUnits) {
+                if (au.phase == 3 || au.phase == 6) { rwyBusy = true; break; }
+            }
+            std::vector<FSX_AiDrawState> drawAi;
+            drawAi.reserve(aiUnits.size());
+            float stepDt = static_cast<float>(dt > 0.05 ? 0.05 : dt);
+            for (auto& au : aiUnits) {
+                if (au.phase == 1) { // Taxi along BGL taxiway path
+                    if (au.taxiIdx < au.taxiWpts.size()) {
+                        float tx = au.taxiWpts[au.taxiIdx].first, tz = au.taxiWpts[au.taxiIdx].second;
+                        float dx = tx - au.wx, dz = tz - au.wz;
+                        float d = hypotf(dx, dz);
+                        if (d < 8.0f) {
+                            ++au.taxiIdx;
+                        } else {
+                            au.headingDeg = fmodf(atan2f(dx, dz) * 57.29578f + 360.0f, 360.0f);
+                            au.wx += (dx / d) * au.speedMps * stepDt;
+                            au.wz += (dz / d) * au.speedMps * stepDt;
+                        }
+                    } else {
+                        au.phase = 2; // Reached hold-short
+                        au.waitTimer = 3.0;
+                    }
+                } else if (au.phase == 2) { // Hold short of active runway
+                    au.waitTimer -= stepDt;
+                    if (au.waitTimer <= 0.0 && !rwyBusy) {
+                        au.phase = 3;
+                        au.speedMps = 8.0f;
+                        au.headingDeg = au.rwyHdg;
+                        rwyBusy = true;
+                    }
+                } else if (au.phase == 3) { // Takeoff roll
+                    au.speedMps += 7.5f * stepDt;
+                    float dx = au.rwyEndX - au.wx, dz = au.rwyEndZ - au.wz;
+                    float d = hypotf(dx, dz);
+                    float rRad = au.rwyHdg * 0.01745329f;
+                    au.wx += sinf(rRad) * au.speedMps * stepDt;
+                    au.wz += cosf(rRad) * au.speedMps * stepDt;
+                    if (au.speedMps > 62.0f || d < 400.0f) {
+                        au.phase = 4;
+                        au.pitchDeg = 9.0f;
+                    }
+                } else if (au.phase == 4) { // Climb out
+                    float rRad = au.rwyHdg * 0.01745329f;
+                    au.wx += sinf(rRad) * 78.0f * stepDt;
+                    au.wz += cosf(rRad) * 78.0f * stepDt;
+                    au.wy += 10.5f * stepDt;
+                    if (au.wy > au.baseWy + 1800.0f) {
+                        // Recycle back onto 8 NM final approach
+                        au.phase = 5;
+                        au.wx = au.rwyStartX - sinf(rRad) * 14000.0f;
+                        au.wz = au.rwyStartZ - cosf(rRad) * 14000.0f;
+                        au.wy = au.baseWy + 14000.0f * 0.0524f;
+                        au.pitchDeg = -2.5f;
+                        au.speedMps = 68.0f;
+                    }
+                } else if (au.phase == 5) { // Final approach
+                    float dx = au.rwyStartX - au.wx, dz = au.rwyStartZ - au.wz;
+                    float d = hypotf(dx, dz);
+                    if (d < 40.0f || au.wy <= au.baseWy + 1.0f) {
+                        au.phase = 6;
+                        au.wy = au.baseWy;
+                        au.pitchDeg = 0.0f;
+                    } else {
+                        au.wx += (dx / d) * au.speedMps * stepDt;
+                        au.wz += (dz / d) * au.speedMps * stepDt;
+                        au.wy = au.baseWy + d * 0.0524f;
+                    }
+                } else if (au.phase == 6) { // Landing rollout
+                    au.speedMps -= 6.5f * stepDt;
+                    if (au.speedMps < 10.0f) au.speedMps = 10.0f;
+                    float rRad = au.rwyHdg * 0.01745329f;
+                    au.wx += sinf(rRad) * au.speedMps * stepDt;
+                    au.wz += cosf(rRad) * au.speedMps * stepDt;
+                    if (hypotf(au.wx - au.rwyEndX, au.wz - au.rwyEndZ) < 250.0f) {
+                        au.phase = 5;
+                        au.wx = au.rwyStartX - sinf(rRad) * 14000.0f;
+                        au.wz = au.rwyStartZ - cosf(rRad) * 14000.0f;
+                        au.wy = au.baseWy + 14000.0f * 0.0524f;
+                        au.pitchDeg = -2.5f;
+                        au.speedMps = 68.0f;
+                    }
+                }
+                drawAi.push_back({au.slot, au.wx, au.wy, au.wz, au.pitchDeg, au.bankDeg, au.headingDeg});
+            }
+            if (!mpPeers.empty()) {
+                double mpMetersPerDegLon = 111130.55 * cos(originLat * 3.14159265358979323846 / 180.0);
+                for (const auto& mp : mpPeers) {
+                    float px = static_cast<float>((mp.lonDeg - originLon) * mpMetersPerDegLon);
+                    float pz = static_cast<float>((mp.latDeg - originLat) * 111130.55);
+                    drawAi.push_back({mp.aircraftSlot, px, static_cast<float>(mp.altMeters), pz,
+                                      mp.pitchDeg, mp.bankDeg, mp.headingDeg});
+                }
+            }
+            if (pG3dUpdAi) pG3dUpdAi(drawAi.data(), static_cast<int>(drawAi.size()));
+            if (pSndSpat && haveState) {
+                std::vector<FSX_SpatialSoundSource> sp;
+                sp.reserve(aiUnits.size());
+                for (const auto& au : aiUnits) {
+                    if (au.phase == 0) continue;
+                    sp.push_back({au.slot == 0 ? 0 : 1, au.wx, au.wy, au.wz, au.speedMps * 1.94384});
+                }
+                pSndSpat(sp.data(), static_cast<int>(sp.size()), st.headingDeg);
+            }
+            atcState.aiTrafficCount = static_cast<int>(drawAi.size());
+        }
+
+        FSX_LauncherState uiState = {};
+        if (showLauncher) {
+            if (!aircraftList.empty()) {
+                const auto& ac = aircraftList[static_cast<size_t>(activeAcIdx % static_cast<int>(aircraftList.size()))];
+                _snprintf_s(uiState.aircraftTitle, sizeof(uiState.aircraftTitle), _TRUNCATE, "%s", ac.title);
+                _snprintf_s(uiState.aircraftFolder, sizeof(uiState.aircraftFolder), _TRUNCATE, "%s", ac.folder);
+            }
+            _snprintf_s(uiState.airportIcao, sizeof(uiState.airportIcao), _TRUNCATE, "%s", activeIcao);
+            static const char* kWxFullNames[6] = {"Fair Weather", "Scattered Clouds", "Overcast", "Thunderstorms", "Snow", "Clear Skies"};
+            static const char* kTodNames[5]    = {"Afternoon (15:00)", "Dusk (18:24)", "Night (22:00)", "Dawn (06:12)", "Noon (12:00)"};
+            _snprintf_s(uiState.weatherName, sizeof(uiState.weatherName), _TRUNCATE, "%s", kWxFullNames[wxPresetIdx % 6]);
+            _snprintf_s(uiState.todLabel, sizeof(uiState.todLabel), _TRUNCATE, "%s", kTodNames[todIdx % 5]);
+            uiState.shadowsOn = shadowsOn ? 1 : 0;
+            uiState.approachLightsOn = approachLightsOn ? 1 : 0;
+            uiState.hudOn = showHud ? 1 : 0;
+        }
         if (pG3dVcTel) pG3dVcTel(&gState);
         if (pG2dBegin(0.16f, 0.34f, 0.58f, 1.0f) == 0 &&
             pG3dRender() == 0 &&
             (!showPanel2D || !pG2dDrawPn || pG2dDrawPn(&gState) == 0) &&
+            (!showGps || !pG2dGpsMap || pG2dGpsMap(&gpsMap) == 0) &&
+            (!showAtc || !pG2dAtc || pG2dAtc(&atcState) == 0) &&
             (!showHud || !pG2dHud || pG2dHud(gState.pitchDeg, gState.bankDeg, gState.airspeedKts,
                                              gState.altMeters, gState.headingDeg, gState.verticalSpeedFpm) == 0) &&
+            (!showLauncher || !pG2dDrawSetup || pG2dDrawSetup(&uiState) == 0) &&
             pG2dPres(automatedD3D11 ? 0 : 1) == 0) {
             ++renderedFrames;
         } else {
@@ -1902,6 +3503,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         CloseHandle(hPhysThread);
         hPhysThread = nullptr;
     }
+    mpNode.stop();
     simConnectSrv.stop();
     if (pSndDeinit) pSndDeinit();
     if (pTerrDeinit) pTerrDeinit();

@@ -1,29 +1,54 @@
 // Clean-room sound.dll implementation (real FSX C172 WAV mixer + waveOut fallback)
 #include <windows.h>
 #include <mmsystem.h>
+#include <ctype.h>
 #include <math.h>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
 
 namespace {
+
+struct FSX_SpatialSoundSource {
+    int    kind; // 0 = Prop AI, 1 = Jet AI
+    double x, y, z;
+    double speedKts;
+};
 
 bool g_soundInitialized = false;
 bool g_noAudioDevice = false;
 bool g_muted = false;
 double g_listenerPos[3] = {0.0, 0.0, 0.0};
+double g_listenerHdgDeg = 0.0;
 volatile LONG g_engineRpmX10 = 24000;
 volatile LONG g_engineThrX100 = 75;
 volatile LONG g_stallHorn = 0;
 volatile LONG g_flapsTrigger = 0;
 volatile LONG g_touchdownTrigger = 0;
+volatile LONG g_iasX10 = 0;
+volatile LONG g_onGround = 0;
+volatile LONG g_gearMoving = 0;
+volatile LONG g_interiorView = 1;
+volatile LONG g_starterOn = 0;
+volatile LONG g_engineRunning = 1;
 volatile LONG g_audioStop = 0;
 HANDLE g_audioThread = nullptr;
+std::mutex g_soundMutex;
 
 std::vector<int16_t> g_rpmWavs[4];
 std::vector<int16_t> g_stallWav;
 std::vector<int16_t> g_flapsWav;
+std::vector<int16_t> g_windWav;
+std::vector<int16_t> g_touchWav;
+std::vector<int16_t> g_starterWav;
+std::vector<int16_t> g_gearWav;
+std::vector<int16_t> g_aiPropWav;
+std::vector<int16_t> g_aiJetWav;
+std::vector<FSX_SpatialSoundSource> g_spatialSources;
 
 bool load_pcm_wav_mono(const char* path, std::vector<int16_t>& outMono) {
     FILE* fp = nullptr;
@@ -93,24 +118,128 @@ static const char* get_fsx_root() {
     return s_root;
 }
 
-void ensure_c172_wavs_loaded() {
-    if (!g_rpmWavs[0].empty()) return;
-    static const char* kRelPaths[4] = {
-        "SimObjects\\Airplanes\\C172\\sound\\c172_rpm1.wav",
-        "SimObjects\\Airplanes\\C172\\sound\\c172_rpm2.wav",
-        "SimObjects\\Airplanes\\C172\\sound\\c172_rpm3.wav",
-        "SimObjects\\Airplanes\\C172\\sound\\c172_rpm4.wav"
-    };
-    const char* root = get_fsx_root();
+bool load_sound_file_with_fallback(const char* dir, const char* baseName, std::vector<int16_t>& outMono) {
+    if (!baseName || !*baseName) return false;
     char path[MAX_PATH] = {};
-    for (int i = 0; i < 4; ++i) {
-        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", root, kRelPaths[i]);
-        load_pcm_wav_mono(path, g_rpmWavs[i]);
+    if (dir && *dir) {
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", dir, baseName);
+        if (load_pcm_wav_mono(path, outMono)) return true;
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s.wav", dir, baseName);
+        if (load_pcm_wav_mono(path, outMono)) return true;
     }
-    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\SimObjects\\Airplanes\\C172\\sound\\c172_stallhorn.wav", root);
-    load_pcm_wav_mono(path, g_stallWav);
-    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\SimObjects\\Airplanes\\C172\\sound\\c172_flaps.wav", root);
-    load_pcm_wav_mono(path, g_flapsWav);
+    const char* root = get_fsx_root();
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\Sound\\%s", root, baseName);
+    if (load_pcm_wav_mono(path, outMono)) return true;
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\Sound\\%s.wav", root, baseName);
+    return load_pcm_wav_mono(path, outMono);
+}
+
+void load_sound_set_dir(const char* soundDir) {
+    const char* root = get_fsx_root();
+    char c172Dir[MAX_PATH] = {};
+    _snprintf_s(c172Dir, sizeof(c172Dir), _TRUNCATE, "%s\\SimObjects\\Airplanes\\C172\\sound", root);
+    std::string activeDir = (soundDir && *soundDir) ? soundDir : c172Dir;
+
+    // Parse sound.cfg (handles [FLTSIM] alias=... and COMBUSTION / JET_WHINE / STARTER / FLAPS / STALL / TOUCHDOWN / WIND)
+    char cfgPath[MAX_PATH] = {};
+    _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\sound.cfg", activeDir.c_str());
+    std::string rpmNames[4], starterName, flapsName, stallName, touchName, windName, gearName;
+    for (int pass = 0; pass < 2; ++pass) {
+        FILE* fp = nullptr;
+        if (fopen_s(&fp, cfgPath, "r") != 0 || !fp) break;
+        char line[512] = {}, sec[64] = {}, aliasDir[256] = {};
+        while (fgets(line, sizeof(line), fp)) {
+            if (char* sc = strchr(line, ';')) *sc = '\0';
+            if (char* sl = strstr(line, "//")) *sl = '\0';
+            char* p = line;
+            while (*p && isspace(static_cast<unsigned char>(*p))) ++p;
+            size_t l = strlen(p);
+            while (l > 0 && isspace(static_cast<unsigned char>(p[l - 1]))) p[--l] = '\0';
+            if (!p[0]) continue;
+            if (p[0] == '[') {
+                if (char* rb = strchr(p, ']')) {
+                    *rb = '\0';
+                    _snprintf_s(sec, sizeof(sec), _TRUNCATE, "%s", p + 1);
+                    for (char* c = sec; *c; ++c) *c = static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+                }
+                continue;
+            }
+            char* eq = strchr(p, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char* k = p; char* v = eq + 1;
+            while (*k && isspace(static_cast<unsigned char>(*k))) ++k;
+            size_t kl = strlen(k); while (kl > 0 && isspace(static_cast<unsigned char>(k[kl - 1]))) k[--kl] = '\0';
+            while (*v && isspace(static_cast<unsigned char>(*v))) ++v;
+            size_t vl = strlen(v); while (vl > 0 && isspace(static_cast<unsigned char>(v[vl - 1]))) v[--vl] = '\0';
+
+            if (strcmp(sec, "fltsim") == 0 && _stricmp(k, "alias") == 0 && *v) {
+                _snprintf_s(aliasDir, sizeof(aliasDir), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s", root, v);
+                break;
+            }
+            if (_stricmp(k, "filename") != 0 || !*v) continue;
+            if ((strncmp(sec, "combustion.1.", 13) == 0 || strncmp(sec, "jet_whine.1.", 12) == 0)) {
+                const char* dot = strrchr(sec, '.');
+                int idx = dot ? atoi(dot + 1) : 0;
+                if (idx >= 0 && idx < 4 && rpmNames[idx].empty()) rpmNames[idx] = v;
+            } else if (strcmp(sec, "starter") == 0 && starterName.empty()) starterName = v;
+            else if ((strcmp(sec, "flaps") == 0 || strcmp(sec, "flaps.0") == 0) && flapsName.empty()) flapsName = v;
+            else if (strcmp(sec, "stall_warning") == 0 && stallName.empty()) stallName = v;
+            else if (strcmp(sec, "touchdown") == 0 && touchName.empty()) touchName = v;
+            else if (strcmp(sec, "wind_sound") == 0 && windName.empty()) windName = v;
+            else if ((strcmp(sec, "gear_down") == 0 || strcmp(sec, "gear_up") == 0) && gearName.empty()) gearName = v;
+        }
+        fclose(fp);
+        if (aliasDir[0] && pass == 0) {
+            activeDir = aliasDir;
+            _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\sound.cfg", activeDir.c_str());
+        } else {
+            break;
+        }
+    }
+
+    std::vector<int16_t> nextRpm[4], nextStall, nextFlaps, nextWind, nextTouch, nextStart, nextGear;
+    for (int i = 0; i < 4; ++i) {
+        if (!rpmNames[i].empty()) load_sound_file_with_fallback(activeDir.c_str(), rpmNames[i].c_str(), nextRpm[i]);
+    }
+    if (nextRpm[0].empty()) {
+        static const char* kDef[4] = {"c172_rpm1", "c172_rpm2", "c172_rpm3", "c172_rpm4"};
+        for (int i = 0; i < 4; ++i) load_sound_file_with_fallback(c172Dir, kDef[i], nextRpm[i]);
+    } else {
+        for (int i = 1; i < 4; ++i) {
+            if (nextRpm[i].empty()) nextRpm[i] = nextRpm[i - 1];
+        }
+    }
+    if (!stallName.empty()) load_sound_file_with_fallback(activeDir.c_str(), stallName.c_str(), nextStall);
+    if (nextStall.empty()) load_sound_file_with_fallback(c172Dir, "c172_stallhorn", nextStall);
+    if (!flapsName.empty()) load_sound_file_with_fallback(activeDir.c_str(), flapsName.c_str(), nextFlaps);
+    if (nextFlaps.empty()) load_sound_file_with_fallback(c172Dir, "c172_flaps", nextFlaps);
+    if (!windName.empty()) load_sound_file_with_fallback(activeDir.c_str(), windName.c_str(), nextWind);
+    if (nextWind.empty()) load_sound_file_with_fallback(nullptr, "airframe_wind", nextWind);
+    if (!touchName.empty()) load_sound_file_with_fallback(activeDir.c_str(), touchName.c_str(), nextTouch);
+    if (nextTouch.empty()) load_sound_file_with_fallback(nullptr, "bmtouch1", nextTouch);
+    if (!starterName.empty()) load_sound_file_with_fallback(activeDir.c_str(), starterName.c_str(), nextStart);
+    if (nextStart.empty()) load_sound_file_with_fallback(c172Dir, "c172_starter", nextStart);
+    if (!gearName.empty()) load_sound_file_with_fallback(activeDir.c_str(), gearName.c_str(), nextGear);
+
+    std::lock_guard<std::mutex> lock(g_soundMutex);
+    for (int i = 0; i < 4; ++i) g_rpmWavs[i].swap(nextRpm[i]);
+    g_stallWav.swap(nextStall);
+    g_flapsWav.swap(nextFlaps);
+    g_windWav.swap(nextWind);
+    g_touchWav.swap(nextTouch);
+    g_starterWav.swap(nextStart);
+    g_gearWav.swap(nextGear);
+    if (g_aiPropWav.empty()) load_sound_file_with_fallback(nullptr, "ai_singleprop01", g_aiPropWav);
+    if (g_aiJetWav.empty())  load_sound_file_with_fallback(nullptr, "ai_lgjet01", g_aiJetWav);
+}
+
+void ensure_c172_wavs_loaded() {
+    {
+        std::lock_guard<std::mutex> lock(g_soundMutex);
+        if (!g_rpmWavs[0].empty()) return;
+    }
+    load_sound_set_dir(nullptr);
 }
 
 DWORD WINAPI engine_audio_thread(LPVOID) {
@@ -118,11 +247,11 @@ DWORD WINAPI engine_audio_thread(LPVOID) {
 
     WAVEFORMATEX wfx = {};
     wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 1;
+    wfx.nChannels = 2; // Stereo spatial output
     wfx.nSamplesPerSec = 22050;
     wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 2;
-    wfx.nAvgBytesPerSec = 44100;
+    wfx.nBlockAlign = 4;
+    wfx.nAvgBytesPerSec = 88200;
 
     HWAVEOUT hwo = nullptr;
     if (waveOutOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR || !hwo) {
@@ -130,8 +259,8 @@ DWORD WINAPI engine_audio_thread(LPVOID) {
     }
 
     constexpr int kNumBufs = 4;
-    constexpr int kSamples = 2048; // ~93 ms per buffer (~370 ms total ring)
-    static int16_t bufs[kNumBufs][kSamples] = {};
+    constexpr int kSamples = 2048; // stereo frames (~93 ms per buffer)
+    static int16_t bufs[kNumBufs][kSamples * 2] = {};
     WAVEHDR hdrs[kNumBufs] = {};
     for (int i = 0; i < kNumBufs; ++i) {
         hdrs[i].lpData = reinterpret_cast<LPSTR>(bufs[i]);
@@ -141,17 +270,13 @@ DWORD WINAPI engine_audio_thread(LPVOID) {
     }
 
     size_t wavPos[4] = {0, 0, 0, 0};
-    size_t stallPos = 0, flapsPos = 0;
-    bool flapsPlaying = false;
-    double tdEnv = 0.0, tdPhase = 0.0;
-    double phase1 = 0.0, phase2 = 0.0;
+    size_t stallPos = 0, flapsPos = 0, windPos = 0, touchPos = 0, startPos = 0, gearPos = 0;
+    size_t aiPropPos = 0, aiJetPos = 0;
+    bool flapsPlaying = false, touchPlaying = false;
     double startupRamp = 0.0;
     double smoothVol = 0.35;
     double smoothW[4] = {0.0, 0.0, 1.0, 0.0};
-    constexpr double kTwoPi = 6.28318530717958647692;
     int cur = 0;
-    const bool haveRealWavs = (!g_rpmWavs[0].empty() && !g_rpmWavs[1].empty() &&
-                               !g_rpmWavs[2].empty() && !g_rpmWavs[3].empty());
 
     while (InterlockedCompareExchange(&g_audioStop, 0, 0) == 0) {
         if (!(hdrs[cur].dwFlags & WHDR_DONE)) {
@@ -160,35 +285,55 @@ DWORD WINAPI engine_audio_thread(LPVOID) {
         }
         double rpm = static_cast<double>(InterlockedCompareExchange(&g_engineRpmX10, 0, 0)) * 0.1;
         double thr = static_cast<double>(InterlockedCompareExchange(&g_engineThrX100, 0, 0)) * 0.01;
-        if (rpm < 400.0) rpm = 400.0;
+        double ias = static_cast<double>(InterlockedCompareExchange(&g_iasX10, 0, 0)) * 0.1;
+        bool interior = (InterlockedCompareExchange(&g_interiorView, 1, 1) != 0);
+        bool starterOn = (InterlockedCompareExchange(&g_starterOn, 0, 0) != 0);
+        bool engRun = (InterlockedCompareExchange(&g_engineRunning, 1, 1) != 0);
+        bool gearMov = (InterlockedCompareExchange(&g_gearMoving, 0, 0) != 0);
+        if (rpm < 200.0) rpm = 200.0;
 
-        if (haveRealWavs) {
-            double norm = (rpm - 650.0) / 2050.0;
-            if (norm < 0.0) norm = 0.0;
-            if (norm > 1.0) norm = 1.0;
-            double band = norm * 3.0; // 0..3 across c172_rpm1..4
-            double targetW[4];
-            for (int i = 0; i < 4; ++i) {
-                double d = fabs(band - static_cast<double>(i));
-                targetW[i] = (d < 1.0) ? (1.0 - d) : 0.0;
-            }
-            double targetVol = g_muted ? 0.0 : (0.30 + 0.35 * thr);
-            bool stallOn = (InterlockedCompareExchange(&g_stallHorn, 0, 0) != 0) && !g_stallWav.empty();
-            if (InterlockedExchange(&g_flapsTrigger, 0) != 0 && !g_flapsWav.empty()) {
-                flapsPlaying = true;
-                flapsPos = 0;
-            }
-            if (InterlockedExchange(&g_touchdownTrigger, 0) != 0) {
-                tdEnv = 1.0;
-                tdPhase = 0.0;
-            }
+        double norm = (rpm - 650.0) / 2050.0;
+        if (norm < 0.0) norm = 0.0; else if (norm > 1.0) norm = 1.0;
+        double band = norm * 3.0;
+        double targetW[4];
+        for (int i = 0; i < 4; ++i) {
+            double d = fabs(band - static_cast<double>(i));
+            targetW[i] = (d < 1.0) ? (1.0 - d) : 0.0;
+        }
+        double targetVol = g_muted ? 0.0 : ((engRun ? (0.28 + 0.36 * thr) : 0.06) * (interior ? 0.85 : 1.05));
+        double windGain = g_muted ? 0.0 : (ias > 35.0 ? ((ias - 35.0) / 140.0) * 0.32 : 0.0);
+        if (windGain > 0.35) windGain = 0.35;
 
-            for (int s = 0; s < kSamples; ++s) {
-                if (startupRamp < 1.0) {
-                    startupRamp += 0.0004;
-                    if (startupRamp > 1.0) startupRamp = 1.0;
-                }
-                smoothVol += 0.001 * (targetVol - smoothVol);
+        std::lock_guard<std::mutex> lock(g_soundMutex);
+        const bool haveRealWavs = (!g_rpmWavs[0].empty() && !g_rpmWavs[1].empty() &&
+                                   !g_rpmWavs[2].empty() && !g_rpmWavs[3].empty());
+        bool stallOn = (InterlockedCompareExchange(&g_stallHorn, 0, 0) != 0) && !g_stallWav.empty();
+        if (InterlockedExchange(&g_flapsTrigger, 0) != 0 && !g_flapsWav.empty()) { flapsPlaying = true; flapsPos = 0; }
+        if (InterlockedExchange(&g_touchdownTrigger, 0) != 0 && !g_touchWav.empty()) { touchPlaying = true; touchPos = 0; }
+
+        // Compute spatial left/right gains for closest AI Prop and AI Jet
+        double aiPropL = 0.0, aiPropR = 0.0, aiJetL = 0.0, aiJetR = 0.0;
+        if (!g_muted && !g_spatialSources.empty()) {
+            double hRad = g_listenerHdgDeg * 0.017453292519943295;
+            double rx = cos(hRad), rz = -sin(hRad); // listener right vector in East(X)/North(Z)
+            for (const auto& src : g_spatialSources) {
+                double dx = src.x - g_listenerPos[0], dy = src.y - g_listenerPos[1], dz = src.z - g_listenerPos[2];
+                double dist = sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist > 2500.0 || dist < 1.0) continue;
+                double atten = 0.45 / (1.0 + (dist / 130.0) * (dist / 130.0));
+                double pan = (dx * rx + dz * rz) / dist; // -1 left .. +1 right
+                double gl = atten * sqrt(0.5 * (1.0 - pan));
+                double gr = atten * sqrt(0.5 * (1.0 + pan));
+                if (src.kind == 1) { if (gl + gr > aiJetL + aiJetR) { aiJetL = gl; aiJetR = gr; } }
+                else               { if (gl + gr > aiPropL + aiPropR) { aiPropL = gl; aiPropR = gr; } }
+            }
+        }
+
+        for (int s = 0; s < kSamples; ++s) {
+            if (startupRamp < 1.0) { startupRamp += 0.0004; if (startupRamp > 1.0) startupRamp = 1.0; }
+            smoothVol += 0.001 * (targetVol - smoothVol);
+            double center = 0.0;
+            if (haveRealWavs) {
                 double mixed = 0.0;
                 for (int i = 0; i < 4; ++i) {
                     smoothW[i] += 0.0008 * (targetW[i] - smoothW[i]);
@@ -197,36 +342,49 @@ DWORD WINAPI engine_audio_thread(LPVOID) {
                         wavPos[i] = (wavPos[i] + 1) % g_rpmWavs[i].size();
                     }
                 }
-                double val = mixed * smoothVol * startupRamp;
-                if (stallOn && !g_muted) {
-                    val += static_cast<double>(g_stallWav[stallPos]) * 0.32;
-                    stallPos = (stallPos + 1) % g_stallWav.size();
-                }
-                if (flapsPlaying && !g_muted) {
-                    val += static_cast<double>(g_flapsWav[flapsPos]) * 0.38;
-                    if (++flapsPos >= g_flapsWav.size()) flapsPlaying = false;
-                }
-                if (tdEnv > 0.001 && !g_muted) {
-                    tdPhase += kTwoPi * 68.0 / 22050.0;
-                    val += sin(tdPhase) * tdEnv * 9000.0;
-                    tdEnv *= 0.9985;
-                }
-                if (val > 32000.0) val = 32000.0;
-                if (val < -32000.0) val = -32000.0;
-                bufs[cur][s] = static_cast<int16_t>(val);
+                center = mixed * smoothVol * startupRamp;
             }
-        } else {
-            double fFiring = (rpm / 60.0) * 2.0;
-            double fCrank  = (rpm / 60.0);
-            double gain    = (g_muted ? 0.0 : (0.05 + 0.08 * thr));
-            for (int s = 0; s < kSamples; ++s) {
-                phase1 += kTwoPi * fFiring / 22050.0;
-                phase2 += kTwoPi * fCrank / 22050.0;
-                if (phase1 >= kTwoPi) phase1 -= kTwoPi;
-                if (phase2 >= kTwoPi) phase2 -= kTwoPi;
-                double sig = 0.55 * sin(phase1) + 0.25 * sin(phase1 * 2.0) + 0.20 * sin(phase2);
-                bufs[cur][s] = static_cast<int16_t>(sig * gain * 20000.0);
+            if (starterOn && !g_starterWav.empty() && !g_muted) {
+                center += static_cast<double>(g_starterWav[startPos]) * 0.40;
+                startPos = (startPos + 1) % g_starterWav.size();
             }
+            if (windGain > 0.005 && !g_windWav.empty()) {
+                center += static_cast<double>(g_windWav[windPos]) * windGain;
+                windPos = (windPos + 1) % g_windWav.size();
+            }
+            if (stallOn) {
+                center += static_cast<double>(g_stallWav[stallPos]) * 0.32;
+                stallPos = (stallPos + 1) % g_stallWav.size();
+            }
+            if (flapsPlaying) {
+                center += static_cast<double>(g_flapsWav[flapsPos]) * 0.38;
+                if (++flapsPos >= g_flapsWav.size()) flapsPlaying = false;
+            }
+            if (gearMov && !g_gearWav.empty() && !g_muted) {
+                center += static_cast<double>(g_gearWav[gearPos]) * 0.32;
+                gearPos = (gearPos + 1) % g_gearWav.size();
+            }
+            if (touchPlaying) {
+                center += static_cast<double>(g_touchWav[touchPos]) * 0.50;
+                if (++touchPos >= g_touchWav.size()) touchPlaying = false;
+            }
+
+            double valL = center, valR = center;
+            if ((aiPropL + aiPropR) > 0.002 && !g_aiPropWav.empty()) {
+                double smp = static_cast<double>(g_aiPropWav[aiPropPos]);
+                valL += smp * aiPropL; valR += smp * aiPropR;
+                aiPropPos = (aiPropPos + 1) % g_aiPropWav.size();
+            }
+            if ((aiJetL + aiJetR) > 0.002 && !g_aiJetWav.empty()) {
+                double smp = static_cast<double>(g_aiJetWav[aiJetPos]);
+                valL += smp * aiJetL; valR += smp * aiJetR;
+                aiJetPos = (aiJetPos + 1) % g_aiJetWav.size();
+            }
+
+            if (valL > 32000.0) valL = 32000.0; else if (valL < -32000.0) valL = -32000.0;
+            if (valR > 32000.0) valR = 32000.0; else if (valR < -32000.0) valR = -32000.0;
+            bufs[cur][s * 2 + 0] = static_cast<int16_t>(valL);
+            bufs[cur][s * 2 + 1] = static_cast<int16_t>(valR);
         }
         waveOutWrite(hwo, &hdrs[cur], sizeof(WAVEHDR));
         cur = (cur + 1) % kNumBufs;
@@ -296,6 +454,33 @@ void __cdecl Sound_SetFlightWarnings(int stallHorn, int flapsTrigger, int touchd
     InterlockedExchange(&g_stallHorn, stallHorn ? 1 : 0);
     if (flapsTrigger) InterlockedExchange(&g_flapsTrigger, 1);
     if (touchdownTrigger) InterlockedExchange(&g_touchdownTrigger, 1);
+}
+
+int __cdecl Sound_LoadAircraftSoundSet(const char* soundDir) {
+    if (!g_soundInitialized) return -1;
+    load_sound_set_dir(soundDir);
+    return 0;
+}
+
+void __cdecl Sound_UpdateSpatialSources(const FSX_SpatialSoundSource* list, int count, double listenerHdgDeg) {
+    if (!g_soundInitialized) return;
+    std::lock_guard<std::mutex> lock(g_soundMutex);
+    g_listenerHdgDeg = listenerHdgDeg;
+    g_spatialSources.clear();
+    if (list && count > 0) {
+        int n = (count > 24) ? 24 : count;
+        g_spatialSources.assign(list, list + n);
+    }
+}
+
+void __cdecl Sound_SetEnvState(double iasKts, int onGround, int gearMoving, int isInteriorView, int starterOn, int engineRunning) {
+    if (!g_soundInitialized) return;
+    InterlockedExchange(&g_iasX10, static_cast<LONG>(iasKts * 10.0));
+    InterlockedExchange(&g_onGround, onGround ? 1 : 0);
+    InterlockedExchange(&g_gearMoving, gearMoving ? 1 : 0);
+    InterlockedExchange(&g_interiorView, isInteriorView ? 1 : 0);
+    InterlockedExchange(&g_starterOn, starterOn ? 1 : 0);
+    InterlockedExchange(&g_engineRunning, engineRunning ? 1 : 0);
 }
 
 } // extern "C"

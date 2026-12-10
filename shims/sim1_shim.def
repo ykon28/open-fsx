@@ -17,3 +17,6 @@ EXPORTS
     Sim1_ConsumeTouchdown               @14  NONAME
     Sim1_SetBrakes                      @15  NONAME
     Sim1_SetAirspeed                    @16  NONAME
+    Sim1_SetSystemsInput                @17  NONAME
+    Sim1_GetSystemsState                @18  NONAME
+    Sim1_SetWeatherWind                 @19  NONAME

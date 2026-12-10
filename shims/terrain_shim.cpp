@@ -1578,7 +1578,7 @@ int __cdecl Terrain_GetParking(int32_t index, FSX_BGLParking* outParking) {
 }
 
 // Ordinal 30: Parse FSX OBX*.bgl section type 0x25 (SceneryObject placements) and 0x2b (MDLD models)
-int __cdecl Terrain_LoadOBXObjects(const char* obxPath) {
+static int append_obx_objects_from_file(const char* obxPath, bool setLocalTexDir) {
     if (!g_terrainInitialized || !obxPath) return -1;
     FILE* f = fopen(obxPath, "rb");
     if (!f) return -1;
@@ -1597,10 +1597,7 @@ int __cdecl Terrain_LoadOBXObjects(const char* obxPath) {
     uint32_t secCt = read_le<uint32_t>(&data[0x14]);
     if (magic != 0x0201 || ver != 0x1992 || hdrSz + secCt * 20 > data.size()) return -1;
 
-    g_objects.clear();
-    g_objectsDetail.clear();
-    g_localMdlBytes.clear();
-    {
+    if (setLocalTexDir) {
         std::string op(obxPath);
         size_t s1 = op.find_last_of("\\/");
         if (s1 != std::string::npos) {
@@ -1730,6 +1727,14 @@ int __cdecl Terrain_LoadOBXObjects(const char* obxPath) {
         }
     }
     return static_cast<int>(g_objects.size());
+}
+
+int __cdecl Terrain_LoadOBXObjects(const char* obxPath) {
+    if (!g_terrainInitialized || !obxPath) return -1;
+    g_objects.clear();
+    g_objectsDetail.clear();
+    g_localMdlBytes.clear();
+    return append_obx_objects_from_file(obxPath, true);
 }
 
 int32_t __cdecl Terrain_GetObjectCount(void) { return static_cast<int32_t>(g_objects.size()); }
@@ -2676,6 +2681,9 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
 
     _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\OBX%02d%02d0.bgl", fsxRoot, fc, fr, cc, rr);
     Terrain_LoadOBXObjects(p);
+
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\APX%02d%02d0.bgl", fsxRoot, fc, fr, cc, rr);
+    append_obx_objects_from_file(p, false);
 
     _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\cvx%02d%02d.bgl", fsxRoot, fc, fr, cc, rr);
     Terrain_LoadCVXBGL(p);

@@ -18,3 +18,8 @@ EXPORTS
     G2D_LoadCockpitPanel                @21  NONAME
     G2D_DrawCockpitPanel                @22  NONAME
     G2D_MapClientToPanel                @23  NONAME
+    G2D_DrawGpsMap                      @24  NONAME
+    G2D_HitTestGps                      @25  NONAME
+    G2D_DrawAtcWindow                   @26  NONAME
+    G2D_DrawFlightSetup                 @27  NONAME
+    G2D_HitTestFlightSetup              @28  NONAME

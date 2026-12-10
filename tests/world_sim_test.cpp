@@ -69,6 +69,19 @@ static void test_terrain_and_sim1() {
         printf("[PASS] Real FSX APX53180.bgl parsed (%d Greek airports, LGAD + LGZA verified)\n", loaded);
     }
 
+    // LGAV (Athens) ground operations: parking spots, taxiways, and COM frequencies
+    const char* lgavBgl = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\FSX\\Scenery\\0602\\scenery\\APX54180.bgl";
+    if (GetFileAttributesA(lgavBgl) != INVALID_FILE_ATTRIBUTES) {
+        auto pLoadBgl  = resolve_ord<int(__cdecl*)(const char*)>(hTerrain, 23);
+        auto pTaxiCt   = resolve_ord<int32_t(__cdecl*)(void)>(hTerrain, 26);
+        auto pParkCt   = resolve_ord<int32_t(__cdecl*)(void)>(hTerrain, 44);
+        auto pComCt    = resolve_ord<int32_t(__cdecl*)(void)>(hTerrain, 61);
+        assert(pLoadBgl(lgavBgl) > 0);
+        assert(pParkCt() >= 50 && pTaxiCt() >= 500 && pComCt() > 0);
+        printf("[PASS] Real FSX LGAV APX54180.bgl ground ops verified (parking=%d, taxiways=%d, coms=%d)\n",
+               pParkCt(), pTaxiCt(), pComCt());
+    }
+
     const char* obxPath = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\FSX\\Scenery\\0602\\scenery\\OBX53180.bgl";
     if (GetFileAttributesA(obxPath) != INVALID_FILE_ATTRIBUTES) {
         auto pLoadObx = resolve_ord<int(__cdecl*)(const char*)>(hTerrain, 30);
@@ -142,8 +155,12 @@ static void test_terrain_and_sim1() {
         FSX_NavRadioState rx = {};
         assert(pCompNav(37.92013, 21.29265, 300.0, 112700.0f, 30.0f, 0, &rx) == 0);
         assert(rx.tuned == 1 && strcmp(rx.ident, "ARA") == 0 && rx.hasDme == 1 && rx.dmeNm > 5.0f && rx.dmeNm < 25.0f);
-        printf("[PASS] Real FSX NVX06020/APX53180 Navaids & COM verified (%d navaids, %d COMs, ARA DME=%.1fnm)\n",
-               nCnt, pComCt(), rx.dmeNm);
+
+        FSX_NavRadioState ilsRx = {};
+        assert(pCompNav(38.90, 20.68, 500.0, 110900.0f, 70.0f, 0, &ilsRx) == 0);
+        assert(ilsRx.tuned == 1 && strcmp(ilsRx.ident, "IPRV") == 0 && ilsRx.hasGs == 1 && ilsRx.hasDme == 1);
+        printf("[PASS] Real FSX NVX06020/APX53180 Navaids & COM verified (%d navaids, %d COMs, ARA DME=%.1fnm, IPRV GS=%.2f)\n",
+               nCnt, pComCt(), rx.dmeNm, ilsRx.gsDeflection);
     }
 
     auto pSimInit   = resolve_ord<int(__cdecl*)(void)>(hSim1, 1);
