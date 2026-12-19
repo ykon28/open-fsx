@@ -397,8 +397,9 @@ FGColumnVector3 FGPropeller::GetPFactor() const
   // These are moments in lbf per ft : the lever arm along Z generates a moment
   // along the pitch direction.
   double p_pitch = Thrust * Sense * (GetActingLocationZ() - GetLocationZ()) / 12.0;
-  // The lever arm along Y generates a moment along the yaw direction.
-  double p_yaw = Thrust * Sense * (GetActingLocationY() - GetLocationY()) / 12.0;
+  // The lever arm along Y generates a moment along the yaw direction (M = r x F => Mz = -dy * Thrust).
+  // GetActingLocationY() already includes Sense, so positive dy (right) with Sense=+1 yaws LEFT (< 0).
+  double p_yaw = -Thrust * (GetActingLocationY() - GetLocationY()) / 12.0;
 
   return FGColumnVector3(0.0, p_pitch, p_yaw);
 }

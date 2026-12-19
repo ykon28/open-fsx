@@ -297,9 +297,47 @@ static void test_weather_and_sound() {
     printf("[PASS] weather.dll + sound.dll verification\n");
 }
 
+static void test_europe_scenery_streaming() {
+    const char* fsxRoot = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\FSX";
+    if (GetFileAttributesA(fsxRoot) == INVALID_FILE_ATTRIBUTES) return;
+
+    HMODULE hTerrain = LoadLibraryA("terrain.dll");
+    assert(hTerrain != nullptr);
+    auto pInit   = resolve_ord<void(__cdecl*)(void)>(hTerrain, 1);
+    auto pDeinit = resolve_ord<void(__cdecl*)(void)>(hTerrain, 2);
+    auto pElev   = resolve_ord<int(__cdecl*)(double, double, double*)>(hTerrain, 10);
+    auto pTrqCt  = resolve_ord<int32_t(__cdecl*)(void)>(hTerrain, 40);
+    auto pLoadRg = resolve_ord<int(__cdecl*)(const char*, double, double)>(hTerrain, 46);
+    auto pFindAp = resolve_ord<int(__cdecl*)(const char*, const char*, void*)>(hTerrain, 47);
+    auto pVecCt  = resolve_ord<int32_t(__cdecl*)(void)>(hTerrain, 54);
+
+    pDeinit();
+    pInit();
+    struct ApStub { char icao[8]; char name[64]; double lat, lon; float alt; int32_t rwyCt; uint8_t pad[1024]; };
+    const struct { const char* icao; double lat, lon; } hubs[4] = {
+        {"EGLL", 51.4706, -0.4619},
+        {"LFPG", 49.0097,  2.5479},
+        {"EDDF", 50.0379,  8.5622},
+        {"LGAV", 37.9364, 23.9445},
+    };
+    for (int i = 0; i < 4; ++i) {
+        assert(pLoadRg(fsxRoot, hubs[i].lat, hubs[i].lon) == 0);
+        ApStub ap = {};
+        assert(pFindAp(fsxRoot, hubs[i].icao, &ap) == 0);
+        double alt = -9999.0;
+        assert(pElev(hubs[i].lat, hubs[i].lon, &alt) == 0 && alt > -50.0 && alt < 3000.0);
+    }
+    assert(pTrqCt() > 0 && pVecCt() > 0);
+    printf("[PASS] Europe-wide DEM + CVX + EURW/EURE + Airport streaming verified (TRQ1=%d, CVXVec=%d)\n",
+           pTrqCt(), pVecCt());
+    pDeinit();
+    FreeLibrary(hTerrain);
+}
+
 int main() {
     test_terrain_and_sim1();
     test_weather_and_sound();
+    test_europe_scenery_streaming();
     printf("All Stage 3 world/sim/weather/sound tests passed!\n");
     return 0;
 }

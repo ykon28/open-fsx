@@ -117,6 +117,11 @@ if(TARGET panels)
     add_dependencies(fsx_host_stub panels)
 endif()
 
+add_executable(fsx_aircraft_converter
+    tools/fsx_aircraft_converter.cpp
+)
+target_link_libraries(fsx_aircraft_converter PRIVATE urlmon)
+
 # 3. Verification & unit tests
 enable_testing()
 

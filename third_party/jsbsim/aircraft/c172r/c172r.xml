@@ -696,7 +696,7 @@
                     <property>metrics/Sw-sqft</property>
                     <property>metrics/bw-ft</property>
                     <property>fcs/left-aileron-pos-rad</property>
-                    <value>0.2300</value>
+                    <value>0.1150</value>
                 </product>
             </function>
             <function name="aero/coefficient/Cldr">

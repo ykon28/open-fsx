@@ -251,6 +251,12 @@ std::vector<TerrainCfgEntry>       g_terrainCfgList;
 std::unordered_map<std::string, size_t> g_terrainCfgByGuid; // 16-byte binary key -> index
 std::vector<TRQ1Tile>    g_trq1Tiles;
 std::mutex               g_trq1Mutex;
+struct BglExclusionRect {
+    double minLat, maxLat, minLon, maxLon;
+    uint32_t flags;
+};
+std::vector<BglExclusionRect>        g_bglExclusions;
+std::unordered_map<std::string, bool> g_loadedRegionFiles;
 
 void qid_to_bounds(uint32_t qid, int& outLevel, double& lat0, double& lat1, double& lon0, double& lon1) {
     int msb = 0;
@@ -1235,6 +1241,8 @@ void __cdecl Terrain_Deinit(void) {
     g_cvxAirportBgs.clear();
     g_cvxVectors.clear();
     g_loadedTrqPaths.clear();
+    g_loadedRegionFiles.clear();
+    g_bglExclusions.clear();
     g_baseLcLoaded = false;
     g_trq1Tiles.clear();
 }
@@ -1253,15 +1261,28 @@ int __cdecl Terrain_GetElevation(double latDeg, double lonDeg, double* outAltMet
             return 0;
         }
     }
-    if (!hasCvxFlatten) {
-        for (const auto& ap : g_airports) {
-            double dLat = (latDeg - ap.latDeg) * 111130.55;
-            double dLon = (lonDeg - ap.lonDeg) * 87800.0;
-            double dist = sqrt(dLat * dLat + dLon * dLon);
-            if (dist <= 2400.0) {
-                *outAltMeters = ap.altMeters;
+    // Also flatten terrain mesh vertices within ~320m of any airport runway so coarse terrain triangles never poke through runways/taxiways
+    for (const auto& ap : g_airports) {
+        double dLat = (latDeg - ap.latDeg) * 111130.55;
+        double dLon = (lonDeg - ap.lonDeg) * 111130.55 * cos(ap.latDeg * 0.017453292519943295);
+        if (dLat * dLat + dLon * dLon > 4500.0 * 4500.0) continue;
+        for (int r = 0; r < ap.runwayCount; ++r) {
+            double rLat = (latDeg - ap.runways[r].latDeg) * 111130.55;
+            double rLon = (lonDeg - ap.runways[r].lonDeg) * 111130.55 * cos(ap.runways[r].latDeg * 0.017453292519943295);
+            double rad = ap.runways[r].headingDeg * 0.017453292519943295;
+            double fx = sin(rad), fz = cos(rad);
+            double rx = cos(rad), rz = -sin(rad);
+            double along = fabs(rLon * fx + rLat * fz);
+            double across = fabs(rLon * rx + rLat * rz);
+            if (along <= ap.runways[r].lengthMeters * 0.5 + 320.0 &&
+                across <= ap.runways[r].widthMeters * 0.5 + 320.0) {
+                *outAltMeters = ap.runways[r].altMeters;
                 return 0;
             }
+        }
+        if (dLat * dLat + dLon * dLon <= 350.0 * 350.0) {
+            *outAltMeters = ap.altMeters;
+            return 0;
         }
     }
 
@@ -1628,6 +1649,27 @@ static int append_obx_objects_from_file(const char* obxPath, bool setLocalTexDir
                     if (mOff + mSz <= recSize && mSz >= 24) {
                         std::string gkey(reinterpret_cast<const char*>(&data[eOff]), 16);
                         g_localMdlBytes[gkey].assign(data.begin() + recOff + mOff, data.begin() + recOff + mOff + mSz);
+                    }
+                }
+            }
+            continue;
+        }
+        if (secType == 0x23) {
+            for (uint32_t s = 0; s < subCount; ++s) {
+                const size_t qh = subOff + s * 16;
+                if (qh + 16 > data.size()) break;
+                uint32_t recOff  = read_le<uint32_t>(&data[qh + 8]);
+                uint32_t recSize = read_le<uint32_t>(&data[qh + 12]);
+                if (recOff + recSize > data.size() || recSize < 20) continue;
+                for (size_t ep = recOff; ep + 20 <= recOff + recSize; ep += 20) {
+                    double mnLon = bgl_lon_to_deg(read_le<int32_t>(&data[ep + 0]));
+                    double mnLat = bgl_lat_to_deg(read_le<int32_t>(&data[ep + 4]));
+                    double mxLon = bgl_lon_to_deg(read_le<int32_t>(&data[ep + 8]));
+                    double mxLat = bgl_lat_to_deg(read_le<int32_t>(&data[ep + 12]));
+                    uint32_t exFlags = read_le<uint32_t>(&data[ep + 16]);
+                    if (mnLat >= -90.0 && mxLat <= 90.0 && mnLat < mxLat &&
+                        mnLon >= -180.0 && mxLon <= 180.0 && mnLon < mxLon) {
+                        g_bglExclusions.push_back({mnLat, mxLat, mnLon, mxLon, exFlags});
                     }
                 }
             }
@@ -2088,6 +2130,11 @@ int __cdecl Terrain_IsAutogenExcludedAt(double latDeg, double lonDeg) {
     for (const auto& ab : g_cvxAirportBgs) {
         if ((ab.flags & 2) == 0 || ab.lats.size() < 3) continue;
         if (point_in_poly_latlon(ab.lats, ab.lons, ab.minLat, ab.maxLat, ab.minLon, ab.maxLon, latDeg, lonDeg)) {
+            return 1;
+        }
+    }
+    for (const auto& ex : g_bglExclusions) {
+        if (latDeg >= ex.minLat && latDeg <= ex.maxLat && lonDeg >= ex.minLon && lonDeg <= ex.maxLon) {
             return 1;
         }
     }
@@ -2670,23 +2717,117 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
         g_baseLcLoaded = true;
     }
 
-    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\dem%02d%02d.bgl", fsxRoot, fc, fr, fc, fr);
-    Terrain_LoadTRQ1BGL(p);
+    auto loadOnce = [&](const char* path, auto fn) {
+        if (!path || !*path || g_loadedRegionFiles.count(path)) return;
+        g_loadedRegionFiles[path] = true;
+        fn(path);
+    };
 
-    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\APX%02d%02d0.bgl", fsxRoot, fc, fr, cc, rr);
-    Terrain_LoadBGLAirports(p);
+    // Border-aware QMID11 streaming: always load center cell, plus neighbor cells when within ~0.45 deg (~50 km) of a border
+    double cellLonMin = -180.0 + static_cast<double>(cc) * 3.75;
+    double cellLonMax = cellLonMin + 3.75;
+    double cellLatMax = 90.0 - static_cast<double>(rr) * 2.8125;
+    double cellLatMin = cellLatMax - 2.8125;
+    int drMin = (cellLatMax - latDeg < 0.45) ? -1 : 0;
+    int drMax = (latDeg - cellLatMin < 0.45) ?  1 : 0;
+    int dcMin = (lonDeg - cellLonMin < 0.45) ? -1 : 0;
+    int dcMax = (cellLonMax - lonDeg < 0.45) ?  1 : 0;
 
-    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\NVX%02d%02d0.bgl", fsxRoot, fc, fr, fc, fr);
-    Terrain_LoadNVXBGL(p);
+    for (int dr = drMin; dr <= drMax; ++dr) {
+        for (int dc = dcMin; dc <= dcMax; ++dc) {
+            double cLat = latDeg + static_cast<double>(dr) * 2.8125;
+            double cLon = lonDeg + static_cast<double>(dc) * 3.75;
+            if (cLat < -89.9 || cLat > 89.9) continue;
+            int nfc = 0, nfr = 0, ncc = 0, nrr = 0;
+            fsx_qmid_codes(cLat, cLon, nfc, nfr, ncc, nrr);
 
-    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\OBX%02d%02d0.bgl", fsxRoot, fc, fr, cc, rr);
-    Terrain_LoadOBXObjects(p);
+            _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\dem%02d%02d.bgl", fsxRoot, nfc, nfr, nfc, nfr);
+            loadOnce(p, [](const char* fp) { Terrain_LoadTRQ1BGL(fp); });
 
-    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\APX%02d%02d0.bgl", fsxRoot, fc, fr, cc, rr);
-    append_obx_objects_from_file(p, false);
+            _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\NVX%02d%02d0.bgl", fsxRoot, nfc, nfr, nfc, nfr);
+            loadOnce(p, [](const char* fp) { Terrain_LoadNVXBGL(fp); });
 
-    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\cvx%02d%02d.bgl", fsxRoot, fc, fr, cc, rr);
-    Terrain_LoadCVXBGL(p);
+            _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\APX%02d%02d0.bgl", fsxRoot, nfc, nfr, ncc, nrr);
+            loadOnce(p, [](const char* fp) {
+                Terrain_LoadBGLAirports(fp);
+                append_obx_objects_from_file(fp, false);
+            });
+
+            _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\OBX%02d%02d0.bgl", fsxRoot, nfc, nfr, ncc, nrr);
+            loadOnce(p, [](const char* fp) { Terrain_LoadOBXObjects(fp); });
+
+            _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\BRX%02d%02d0.bgl", fsxRoot, nfc, nfr, ncc, nrr);
+            loadOnce(p, [](const char* fp) { append_obx_objects_from_file(fp, false); });
+
+            _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\cvx%02d%02d.bgl", fsxRoot, nfc, nfr, ncc, nrr);
+            loadOnce(p, [](const char* fp) { Terrain_LoadCVXBGL(fp); });
+        }
+    }
+
+    // Europe-wide city/landmark packs (EURW & EURE), spatially filtered to ~1.2 deg around (latDeg, lonDeg)
+    if (latDeg >= 25.0 && latDeg <= 72.0 && lonDeg >= -30.0 && lonDeg <= 60.0) {
+        auto bglNearRegion = [&](const char* bglPath) -> bool {
+            FILE* bf = nullptr;
+            if (fopen_s(&bf, bglPath, "rb") != 0 || !bf) return false;
+            uint8_t hdr[56] = {};
+            if (fread(hdr, 1, sizeof(hdr), bf) != sizeof(hdr) ||
+                read_le<uint16_t>(&hdr[0]) != 0x0201 || read_le<uint16_t>(&hdr[2]) != 0x1992) {
+                fclose(bf);
+                return false;
+            }
+            uint32_t hdrSz = read_le<uint32_t>(&hdr[4]);
+            uint32_t secCt = read_le<uint32_t>(&hdr[0x14]);
+            bool isNear = false;
+            for (uint32_t si = 0; si < secCt && si < 16 && !isNear; ++si) {
+                uint8_t sh[20] = {};
+                if (_fseeki64(bf, static_cast<long long>(hdrSz) + static_cast<long long>(si) * 20, SEEK_SET) != 0) break;
+                if (fread(sh, 1, 20, bf) != 20) break;
+                uint32_t secType = read_le<uint32_t>(&sh[0]);
+                uint32_t subOff  = read_le<uint32_t>(&sh[12]);
+                if (secType == 0x25 || secType == 0x03) {
+                    uint8_t qh[16] = {};
+                    if (_fseeki64(bf, subOff, SEEK_SET) == 0 && fread(qh, 1, 16, bf) == 16) {
+                        uint32_t recOff  = read_le<uint32_t>(&qh[8]);
+                        uint32_t recSize = read_le<uint32_t>(&qh[12]);
+                        if (recSize >= 24 && _fseeki64(bf, recOff, SEEK_SET) == 0) {
+                            uint8_t rec[24] = {};
+                            if (fread(rec, 1, 24, bf) == 24) {
+                                int offLon = (secType == 0x25) ? 4 : 12;
+                                int offLat = (secType == 0x25) ? 8 : 16;
+                                double bLon = bgl_lon_to_deg(read_le<int32_t>(&rec[offLon]));
+                                double bLat = bgl_lat_to_deg(read_le<int32_t>(&rec[offLat]));
+                                if (fabs(bLat - latDeg) < 1.2 && fabs(bLon - lonDeg) < 1.5) isNear = true;
+                            }
+                        }
+                    }
+                }
+            }
+            fclose(bf);
+            return isNear;
+        };
+        auto loadRegionalPack = [&](const char* packName) {
+            char pat[MAX_PATH] = {};
+            _snprintf_s(pat, sizeof(pat), _TRUNCATE, "%s\\Scenery\\%s\\scenery\\*.bgl", fsxRoot, packName);
+            WIN32_FIND_DATAA fd = {};
+            HANDLE hFind = FindFirstFileA(pat, &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    char fp[MAX_PATH] = {};
+                    _snprintf_s(fp, sizeof(fp), _TRUNCATE, "%s\\Scenery\\%s\\scenery\\%s", fsxRoot, packName, fd.cFileName);
+                    if (!g_loadedRegionFiles.count(fp) && bglNearRegion(fp)) {
+                        loadOnce(fp, [](const char* bgl) {
+                            Terrain_LoadBGLAirports(bgl);
+                            append_obx_objects_from_file(bgl, true);
+                        });
+                    }
+                } while (FindNextFileA(hFind, &fd));
+                FindClose(hFind);
+            }
+        };
+        if (lonDeg < 22.5) loadRegionalPack("EURW");
+        if (lonDeg >= 15.0) loadRegionalPack("EURE");
+    }
     return 0;
 }
 

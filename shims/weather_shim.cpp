@@ -186,7 +186,7 @@ int __cdecl Weather_SetPreset(int presetIdx) {
         g_precipType = 2; g_precipIntensity = 0.80; g_turbulence = 0.30;
         break;
     default: // Clear Skies
-        g_seaLevel = {22.0, 1020.0, 180.0, 4.0, 32000.0};
+        g_seaLevel = {22.0, 1020.0, 0.0, 0.0, 32000.0};
         g_cloudCoverage = 0.04; g_cloudBaseM = 1800.0; g_cloudTopM = 2600.0;
         g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.0;
         break;

@@ -279,10 +279,15 @@ int __cdecl Sim1_Step(double dtSeconds) {
     g_fdm->SetPropertyValue("fcs/advance-cmd-norm", g_sysIn.propPitch);
     g_fdm->SetPropertyValue("fcs/throttle-cmd-norm", effThr);
     // JSBSim elevator convention: negative = pull back (nose up)
-    g_fdm->SetPropertyValue("fcs/elevator-cmd-norm", -g_controls.elevator);
+    g_fdm->SetPropertyValue("fcs/elevator-cmd-norm", -g_controls.elevator * g_params.elevatorEffectiveness);
     g_fdm->SetPropertyValue("fcs/pitch-trim-cmd-norm", -g_sysIn.trim);
-    g_fdm->SetPropertyValue("fcs/aileron-cmd-norm", g_controls.aileron);
-    g_fdm->SetPropertyValue("fcs/rudder-cmd-norm", g_controls.rudder + (g_onGround ? g_controls.aileron * 0.6 : 0.0));
+    g_fdm->SetPropertyValue("fcs/aileron-cmd-norm", g_controls.aileron * g_params.aileronEffectiveness);
+    // JSBSim yaw convention: positive rudder-cmd-norm yaws LEFT (Cn < 0),
+    // whereas positive steer-cmd-norm steers nosewheel RIGHT (SteerAngle > 0).
+    // FSX g_controls.rudder convention: negative = Left (Num0/LT), positive = Right (Enter/RT).
+    double yawCmd = g_controls.rudder * g_params.rudderEffectiveness + (g_onGround ? g_controls.aileron * 0.6 : 0.0);
+    g_fdm->SetPropertyValue("fcs/rudder-cmd-norm", -yawCmd);
+    g_fdm->SetPropertyValue("fcs/steer-cmd-norm", g_onGround ? yawCmd : 0.0);
     g_fdm->SetPropertyValue("fcs/flap-cmd-norm", g_flaps);
     g_fdm->SetPropertyValue("fcs/speedbrake-cmd-norm", g_sysIn.spoilers);
     g_fdm->SetPropertyValue("gear/gear-cmd-norm", g_sysOut.gearRetractable ? (g_sysIn.gearDownCmd ? 1.0 : 0.0) : 1.0);
@@ -542,7 +547,40 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
         g_sysOut.fuelRightGal = (rightCap > 0.0) ? rightCap : (totalCap - g_sysOut.fuelLeftGal);
     }
 
+    // Prefer a converted per-aircraft JSBSim model if present (except C172 which uses tuned c172r)
+    char convertedId[64] = {0};
     const char* targetModel = map_cfg_to_jsbsim_model(cfgPath, isJet, isGlider, engCount);
+    if (cfgPath) {
+        const char* p1 = strrchr(cfgPath, '\\');
+        const char* p2 = strrchr(cfgPath, '/');
+        const char* slash = (p1 && p2) ? (p1 > p2 ? p1 : p2) : (p1 ? p1 : p2);
+        if (slash && slash > cfgPath) {
+            const char* q = slash - 1;
+            while (q > cfgPath && *q != '\\' && *q != '/') --q;
+            if (*q == '\\' || *q == '/') ++q;
+            size_t len = static_cast<size_t>(slash - q);
+            size_t oi = 0;
+            for (size_t i = 0; i < len && oi + 1 < sizeof(convertedId); ++i) {
+                char c = q[i];
+                if (isalnum(static_cast<unsigned char>(c))) convertedId[oi++] = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                else if (c == '_' || c == '-') convertedId[oi++] = '_';
+            }
+            convertedId[oi] = '\0';
+            if (oi > 0 && strcmp(convertedId, "c172") != 0) {
+                char xmlCheck[512] = {0};
+#ifdef FSX_JSBSIM_ROOT
+                _snprintf_s(xmlCheck, sizeof(xmlCheck), _TRUNCATE, "%s/aircraft/%s/%s.xml", FSX_JSBSIM_ROOT, convertedId, convertedId);
+#else
+                _snprintf_s(xmlCheck, sizeof(xmlCheck), _TRUNCATE, "third_party/jsbsim/aircraft/%s/%s.xml", convertedId, convertedId);
+#endif
+                FILE* fx = nullptr;
+                if (fopen_s(&fx, xmlCheck, "rb") == 0 && fx) {
+                    fclose(fx);
+                    targetModel = convertedId;
+                }
+            }
+        }
+    }
     if (g_fdm && strcmp(g_jsbsimModel, targetModel) != 0) {
         auto* nextFdm = new JSBSim::FGFDMExec();
         nextFdm->SetDebugLevel(0);
