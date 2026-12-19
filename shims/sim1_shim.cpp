@@ -6,6 +6,10 @@
 #include "models/FGInertial.h"
 #include "models/FGPropulsion.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <ctype.h>
 #include <math.h>
 #include <mutex>
@@ -120,6 +124,35 @@ double g_wxWindSpeedKts = 0.0;
 double g_wxTurbulence = 0.0;
 double g_wxTimeAccum = 0.0;
 
+const char* resolve_jsbsim_root(char* buf, size_t bufSz) {
+    auto has_c172 = [](const char* root) -> bool {
+        char p[512] = {0};
+        _snprintf_s(p, sizeof(p), _TRUNCATE, "%s/aircraft/c172r/c172r.xml", root);
+        return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+    };
+    char modPath[512] = {0};
+    HMODULE hm = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&resolve_jsbsim_root), &hm);
+    if (GetModuleFileNameA(hm, modPath, sizeof(modPath)) > 0) {
+        char* sl = strrchr(modPath, '\\');
+        if (!sl) sl = strrchr(modPath, '/');
+        if (sl) {
+            *sl = '\0';
+            _snprintf_s(buf, bufSz, _TRUNCATE, "%s\\third_party\\jsbsim", modPath);
+            if (has_c172(buf)) return buf;
+        }
+    }
+    _snprintf_s(buf, bufSz, _TRUNCATE, "third_party/jsbsim");
+    if (has_c172(buf)) return buf;
+#ifdef FSX_JSBSIM_ROOT
+    _snprintf_s(buf, bufSz, _TRUNCATE, "%s", FSX_JSBSIM_ROOT);
+    return buf;
+#else
+    return buf;
+#endif
+}
+
 const char* map_cfg_to_jsbsim_model(const char* cfgPath, int isJet, int isGlider, int engineCount) {
     char low[512] = {};
     if (cfgPath) {
@@ -217,13 +250,11 @@ int __cdecl Sim1_Init(void) {
     g_initHdg = 360.0;
     g_initKts = 120.0;
 
+    char jsbRoot[512] = {0};
+    resolve_jsbsim_root(jsbRoot, sizeof(jsbRoot));
     g_fdm = new JSBSim::FGFDMExec();
     g_fdm->SetDebugLevel(0);
-#ifdef FSX_JSBSIM_ROOT
-    g_fdm->SetRootDir(SGPath(FSX_JSBSIM_ROOT));
-#else
-    g_fdm->SetRootDir(SGPath("third_party/jsbsim"));
-#endif
+    g_fdm->SetRootDir(SGPath(jsbRoot));
     g_fdm->SetAircraftPath(SGPath("aircraft"));
     g_fdm->SetEnginePath(SGPath("engine"));
     g_fdm->SetSystemsPath(SGPath("systems"));
@@ -567,12 +598,10 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
             }
             convertedId[oi] = '\0';
             if (oi > 0 && strcmp(convertedId, "c172") != 0) {
+                char jsbRoot[512] = {0};
+                resolve_jsbsim_root(jsbRoot, sizeof(jsbRoot));
                 char xmlCheck[512] = {0};
-#ifdef FSX_JSBSIM_ROOT
-                _snprintf_s(xmlCheck, sizeof(xmlCheck), _TRUNCATE, "%s/aircraft/%s/%s.xml", FSX_JSBSIM_ROOT, convertedId, convertedId);
-#else
-                _snprintf_s(xmlCheck, sizeof(xmlCheck), _TRUNCATE, "third_party/jsbsim/aircraft/%s/%s.xml", convertedId, convertedId);
-#endif
+                _snprintf_s(xmlCheck, sizeof(xmlCheck), _TRUNCATE, "%s/aircraft/%s/%s.xml", jsbRoot, convertedId, convertedId);
                 FILE* fx = nullptr;
                 if (fopen_s(&fx, xmlCheck, "rb") == 0 && fx) {
                     fclose(fx);
@@ -582,13 +611,11 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
         }
     }
     if (g_fdm && strcmp(g_jsbsimModel, targetModel) != 0) {
+        char jsbRoot[512] = {0};
+        resolve_jsbsim_root(jsbRoot, sizeof(jsbRoot));
         auto* nextFdm = new JSBSim::FGFDMExec();
         nextFdm->SetDebugLevel(0);
-#ifdef FSX_JSBSIM_ROOT
-        nextFdm->SetRootDir(SGPath(FSX_JSBSIM_ROOT));
-#else
-        nextFdm->SetRootDir(SGPath("third_party/jsbsim"));
-#endif
+        nextFdm->SetRootDir(SGPath(jsbRoot));
         nextFdm->SetAircraftPath(SGPath("aircraft"));
         nextFdm->SetEnginePath(SGPath("engine"));
         nextFdm->SetSystemsPath(SGPath("systems"));
