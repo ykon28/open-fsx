@@ -1,6 +1,7 @@
 // Clean-room Win32 host stub reconstructing fsx.exe (10.0.62615.0)
 // Decoupled from MFC80.DLL; supports --headless-ticks=N, --d3d11-frames=N, --vertical-slice=N, and interactive 3D flight.
 #include "shims/simconnect_server.h"
+#include "fsx_frame_stats.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <mmsystem.h>
@@ -58,8 +59,8 @@ struct FSX_BGLTaxiPath {
 struct FSX_BGLApron {
     float   altMeters;
     int32_t vertexCount;
-    double  latDeg[16];
-    double  lonDeg[16];
+    double  latDeg[128];
+    double  lonDeg[128];
 };
 
 struct FSX_BGLParking {
@@ -117,6 +118,23 @@ static int parse_flag_int(const char* cmdLine, const char* prefix, int defaultVa
     const char* val = p + strlen(prefix);
     if (*val >= '0' && *val <= '9') return atoi(val);
     return defaultVal;
+}
+
+static bool parse_flag_str(const char* cmdLine, const char* prefix, char* outBuf, size_t outSize) {
+    if (!cmdLine || !prefix || !outBuf || outSize == 0) return false;
+    const char* p = strstr(cmdLine, prefix);
+    if (!p) return false;
+    const char* val = p + strlen(prefix);
+    bool quoted = (*val == '"');
+    if (quoted) ++val;
+    size_t i = 0;
+    while (*val && i + 1 < outSize) {
+        if (quoted && *val == '"') break;
+        if (!quoted && (*val == ' ' || *val == '\t')) break;
+        outBuf[i++] = *val++;
+    }
+    outBuf[i] = '\0';
+    return (i > 0);
 }
 
 static DWORD __cdecl HostErrorCallback(UINT msgId, const char* detail, const char* title,
@@ -622,6 +640,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     if (verticalSliceFrames > 0) {
         d3d11Frames = verticalSliceFrames;
     }
+    int verifyRenderFrames = parse_flag_int(lpCmdLine, "--verify-render=", 8);
+    const bool verifyRender = (verifyRenderFrames > 0);
+    if (verifyRender && verifyRenderFrames > d3d11Frames) {
+        d3d11Frames = verifyRenderFrames;
+    }
+    char dumpFramePath[MAX_PATH] = {0};
+    const bool hasDumpFrame = parse_flag_str(lpCmdLine, "--dump-frame=", dumpFramePath, sizeof(dumpFramePath));
     const bool automatedD3D11 = (d3d11Frames > 0);
     if (automatedD3D11) {
         g_headlessMode = false;
@@ -826,6 +851,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     };
     using G2DDrawSetupFn  = int(__cdecl*)(const FSX_LauncherState*);
     using G2DHitSetupFn   = int(__cdecl*)(int, int, int*);
+    using G2DReqCapFn     = int(__cdecl*)(void);
+    using G2DGetStatsFn   = int(__cdecl*)(FSX_FrameStats*);
+    using G2DReqBmpFn     = int(__cdecl*)(const char*);
     using G3DInitFn       = int(__cdecl*)(void);
     using G3DDeinitFn     = void(__cdecl*)(void);
     using G3DRenderFn     = int(__cdecl*)(void);
@@ -956,6 +984,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG2dAtc    = reinterpret_cast<G2DDrawAtcFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(26))));
     auto pG2dDrawSetup = reinterpret_cast<G2DDrawSetupFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(27))));
     auto pG2dHitSetup  = reinterpret_cast<G2DHitSetupFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(28))));
+    auto pG2dReqCap    = reinterpret_cast<G2DReqCapFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(29))));
+    auto pG2dGetStats  = reinterpret_cast<G2DGetStatsFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(30))));
+    auto pG2dReqBmp    = reinterpret_cast<G2DReqBmpFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(31))));
 
     auto pG3dInit   = reinterpret_cast<G3DInitFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(1))));
     auto pG3dDeinit = reinterpret_cast<G3DDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(2))));
@@ -1168,13 +1199,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             for (int32_t i = 0; i < aprCt; ++i) {
                 FSX_BGLApron apr = {};
                 if (pTerrApr(i, &apr) == 0 && apr.vertexCount >= 3) {
-                    float xz[32];
-                    for (int32_t v = 0; v < apr.vertexCount; ++v) {
+                    float xz[256];
+                    int32_t vc = (apr.vertexCount <= 128) ? apr.vertexCount : 128;
+                    for (int32_t v = 0; v < vc; ++v) {
                         xz[v * 2]     = static_cast<float>((apr.lonDeg[v] - originLon) * mPerLon);
                         xz[v * 2 + 1] = static_cast<float>((apr.latDeg[v] - originLat) * 111130.55);
                     }
                     if (xz[0] * xz[0] + xz[1] * xz[1] < 60000.0f * 60000.0f) {
-                        pG3dAddApron(xz, apr.vertexCount, apr.altMeters);
+                        pG3dAddApron(xz, vc, apr.altMeters);
                     }
                 }
             }
@@ -3455,6 +3487,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             uiState.hudOn = showHud ? 1 : 0;
         }
         if (pG3dVcTel) pG3dVcTel(&gState);
+        const bool isFinalAutoFrame = automatedD3D11 && (renderedFrames + 1 == d3d11Frames);
+        if (verifyRender && isFinalAutoFrame && pG2dReqCap) {
+            pG2dReqCap();
+        }
+        if (hasDumpFrame && (isFinalAutoFrame || (!automatedD3D11 && renderedFrames == 2)) && pG2dReqBmp) {
+            pG2dReqBmp(dumpFramePath);
+        }
         if (pG2dBegin(0.16f, 0.34f, 0.58f, 1.0f) == 0 &&
             pG3dRender() == 0 &&
             (!showPanel2D || !pG2dDrawPn || pG2dDrawPn(&gState) == 0) &&
@@ -3472,6 +3511,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         if (automatedD3D11 && renderedFrames >= d3d11Frames) {
             running = false;
         }
+    }
+
+    int renderCheckFail = 0;
+    if (verifyRender) {
+        FSX_FrameStats fs = {};
+        const bool gotStats = (pG2dGetStats && pG2dGetStats(&fs) == 0);
+        const float skyGroundDelta = gotStats
+            ? (fabsf(fs.skyR - fs.groundR) + fabsf(fs.skyG - fs.groundG) + fabsf(fs.skyB - fs.groundB))
+            : 0.0f;
+        const bool pass = gotStats &&
+                          fs.sampledPixels > 0 &&
+                          fs.nonBlackFraction > 0.50f &&
+                          fs.distinctColors >= 16 &&
+                          skyGroundDelta > 0.05f &&
+                          fs.checksum != 0;
+        printf("[%s] %ux%u samples=%u nonBlack=%.3f distinct=%u mean=(%.3f,%.3f,%.3f) "
+               "sky=(%.3f,%.3f,%.3f) ground=(%.3f,%.3f,%.3f) skyGroundDelta=%.3f crc=%016llx\n",
+               pass ? "PASS" : "FAIL",
+               fs.width, fs.height, fs.sampledPixels, fs.nonBlackFraction, fs.distinctColors,
+               fs.meanR, fs.meanG, fs.meanB,
+               fs.skyR, fs.skyG, fs.skyB,
+               fs.groundR, fs.groundG, fs.groundB,
+               skyGroundDelta, static_cast<unsigned long long>(fs.checksum));
+        fflush(stdout);
+        if (!pass) renderCheckFail = 7;
     }
 
     if (hPhysThread) {
@@ -3500,5 +3564,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     FreeLibrary(hG2d);
     app->Shutdown();
     FreeLibrary(hApi);
-    return (automatedD3D11 && renderedFrames != d3d11Frames) ? 6 : 0;
+    if (automatedD3D11 && renderedFrames != d3d11Frames) return 6;
+    if (renderCheckFail != 0) return renderCheckFail;
+    return 0;
 }

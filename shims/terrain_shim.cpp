@@ -44,8 +44,8 @@ struct FSX_BGLTaxiPath {
 struct FSX_BGLApron {
     float   altMeters;
     int32_t vertexCount;
-    double  latDeg[16];
-    double  lonDeg[16];
+    double  latDeg[128];
+    double  lonDeg[128];
 };
 
 struct FSX_BGLParking {
@@ -1434,9 +1434,13 @@ int __cdecl Terrain_LoadBGLAirports(const char* bglPath) {
                                 const size_t pOff = sub + 8 + k * 20;
                                 uint16_t i0 = read_le<uint16_t>(&data[pOff]);
                                 uint16_t i1 = read_le<uint16_t>(&data[pOff + 2]);
-                                uint8_t pathType = data[pOff + 4];
+                                uint8_t pathType = data[pOff + 4] & 0x0Fu;
                                 float w     = read_le<float>(&data[pOff + 8]);
-                                if (pathType != 2 && i0 < taxiPts.size() && i1 < taxiPts.size() && w > 1.0f && w < 200.0f) {
+                                // Only render real paved TAXI paths (1). Skip RUNWAY (2),
+                                // PARKING (3), invisible routing PATH (4), CLOSED (5),
+                                // and VEHICLE service roads (6) so hub airports like EGLL
+                                // do not turn into a spiderweb of crossing asphalt/lines.
+                                if (pathType == 1 && i0 < taxiPts.size() && i1 < taxiPts.size() && w > 1.0f && w < 200.0f) {
                                     FSX_BGLTaxiPath tp = {};
                                     tp.startLatDeg = taxiPts[i0].lat;
                                     tp.startLonDeg = taxiPts[i0].lon;
@@ -1451,7 +1455,7 @@ int __cdecl Terrain_LoadBGLAirports(const char* bglPath) {
                             uint16_t vcnt = read_le<uint16_t>(&data[sub + 7]);
                             FSX_BGLApron apron = {};
                             apron.altMeters = ap.altMeters;
-                            apron.vertexCount = (vcnt <= 16) ? vcnt : 16;
+                            apron.vertexCount = (vcnt <= 128) ? vcnt : 128;
                             for (int32_t v = 0; v < apron.vertexCount && (9 + (v + 1) * 8) <= static_cast<int32_t>(ssize); ++v) {
                                 const size_t vOff = sub + 9 + v * 8;
                                 apron.lonDeg[v] = bgl_lon_to_deg(read_le<int32_t>(&data[vOff]));
@@ -1872,12 +1876,12 @@ int __cdecl Terrain_GetMDLByGUID(const char* fsxRoot, const uint8_t guid[16],
     if (fsxRoot && *fsxRoot && g_globalMdlIndexedRoot != fsxRoot) {
         g_globalMdlIndex.clear();
         char sDir[MAX_PATH] = {}, tDir[MAX_PATH] = {};
-        _snprintf_s(sDir, sizeof(sDir), _TRUNCATE, "%s\\Scenery\\Global\\scenery", fsxRoot);
-        _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Scenery\\Global\\Texture\\", fsxRoot);
-        index_mdl_bgls_in_dir(sDir, tDir);
-        _snprintf_s(sDir, sizeof(sDir), _TRUNCATE, "%s\\Scenery\\BASE\\scenery", fsxRoot);
-        _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Scenery\\BASE\\Texture\\", fsxRoot);
-        index_mdl_bgls_in_dir(sDir, tDir);
+        const char* const kLibPacks[] = { "Global", "BASE", "EURW", "EURE" };
+        for (const char* pack : kLibPacks) {
+            _snprintf_s(sDir, sizeof(sDir), _TRUNCATE, "%s\\Scenery\\%s\\scenery", fsxRoot, pack);
+            _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Scenery\\%s\\Texture\\", fsxRoot, pack);
+            index_mdl_bgls_in_dir(sDir, tDir);
+        }
         g_globalMdlIndexedRoot = fsxRoot;
     }
 

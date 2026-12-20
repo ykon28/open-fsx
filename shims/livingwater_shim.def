@@ -1,0 +1,16 @@
+; Ordinal-compatible module definition for clean-room livingwater.dll (sea state)
+; The shipped module exposes twelve ordinal-only exports (ordinals 1..12).
+LIBRARY livingwater
+EXPORTS
+    LW_Init             @1   NONAME
+    LW_Deinit           @2   NONAME
+    LW_SetWind          @3   NONAME
+    LW_Update           @4   NONAME
+    LW_GetSeaState      @5   NONAME
+    LW_SampleHeight     @6   NONAME
+    LW_SampleNormal     @7   NONAME
+    LW_SampleFoam       @8   NONAME
+    LW_SetQuality       @9   NONAME
+    LW_SetWaterLevel    @10  NONAME
+    LW_GetPeriod        @11  NONAME
+    LW_GetVersion       @12  NONAME

@@ -66,7 +66,11 @@ set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(BUILD_PYTHON_MODULE OFF CACHE BOOL "" FORCE)
 set(BUILD_JULIA_PACKAGE OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+# Skip JSBSim CPack/packaging (open-fsx only builds libJSBSim, and upstream
+# third_party/jsbsim/.gitignore excludes COPYING so fresh clones lack it).
+set(SKBUILD ON)
 add_subdirectory(third_party/jsbsim EXCLUDE_FROM_ALL)
+unset(SKBUILD)
 
 add_library(sim1 SHARED
     shims/sim1_shim.cpp
@@ -96,7 +100,115 @@ add_library(simprop SHARED
 set_target_properties(simprop PROPERTIES PREFIX "" OUTPUT_NAME "simprop")
 target_link_libraries(simprop PRIVATE ole32)
 
-set(P3D_SDK_ROOT "C:/Program Files (x86)/Lockheed Martin/Prepar3D SDK 1.4.4747.0" CACHE PATH "Path to Prepar3D 1.4 / FSX-compatible SDK")
+add_library(livingwater SHARED
+    shims/livingwater_shim.cpp
+    shims/livingwater_shim.def
+)
+set_target_properties(livingwater PROPERTIES PREFIX "" OUTPUT_NAME "livingwater")
+
+# ---------------------------------------------------------------------------
+# Optional FSX-compatible SDK (Prepar3D 1.4 SDK, or the FSX SDK shipped inside
+# the game install). Either one supplies gauges.h for panels.dll and
+# SimConnect.h for the clean-room x64 client. An explicit -DP3D_SDK_ROOT wins;
+# otherwise common install locations are probed so the project builds on any
+# machine without hand-editing paths.
+# ---------------------------------------------------------------------------
+set(P3D_SDK_ROOT "" CACHE PATH "Path to Prepar3D 1.4 / FSX-compatible SDK")
+set(FSX_INSTALL_ROOT "" CACHE PATH "FSX installation root used by data-driven tests")
+
+function(fsx_sdk_is_valid _dir _out)
+    if(EXISTS "${_dir}/SimObject Creation Kit/Panels and Gauges SDK/inc/gauges.h")
+        set(${_out} TRUE PARENT_SCOPE)
+    else()
+        set(${_out} FALSE PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(_fsx_sdk_candidates "")
+set(_steam_libraries "")
+foreach(_vdf "C:/Program Files (x86)/Steam/steamapps/libraryfolders.vdf")
+    if(EXISTS "${_vdf}")
+        file(STRINGS "${_vdf}" _lib_lines REGEX "\"path\"")
+        foreach(_line IN LISTS _lib_lines)
+            string(REGEX REPLACE "^.*\"path\"[ \t]+\"([^\"]+)\".*$" "\\1" _lib "${_line}")
+            string(REPLACE "\\\\" "/" _lib "${_lib}")
+            list(APPEND _steam_libraries "${_lib}")
+        endforeach()
+    endif()
+endforeach()
+
+if(DEFINED ENV{FSX_SDK_ROOT})
+    list(APPEND _fsx_sdk_candidates "$ENV{FSX_SDK_ROOT}")
+endif()
+if(DEFINED ENV{FSX_ROOT})
+    list(APPEND _fsx_sdk_candidates "$ENV{FSX_ROOT}/SDK")
+endif()
+
+set(FSX_SDK_SEARCH_DRIVES "C;D;E;F;G;H" CACHE STRING
+    "Drive letters probed for Prepar3D SDK / FSX installations")
+foreach(_drive IN LISTS FSX_SDK_SEARCH_DRIVES)
+    file(GLOB _p3d_dirs
+         "${_drive}:/Program Files (x86)/Lockheed Martin/Prepar3D SDK *"
+         "${_drive}:/Program Files/Lockheed Martin/Prepar3D SDK *")
+    list(APPEND _fsx_sdk_candidates ${_p3d_dirs})
+endforeach()
+
+list(APPEND _fsx_sdk_candidates
+    "C:/Program Files (x86)/Microsoft Games/Microsoft Flight Simulator X/SDK"
+    "C:/Program Files (x86)/Steam/steamapps/common/FSX/SDK"
+)
+foreach(_lib IN LISTS _steam_libraries)
+    list(APPEND _fsx_sdk_candidates "${_lib}/steamapps/common/FSX/SDK")
+endforeach()
+list(REMOVE_DUPLICATES _fsx_sdk_candidates)
+
+foreach(_cand IN LISTS _fsx_sdk_candidates)
+    fsx_sdk_is_valid("${_cand}" _cand_valid)
+    if(_cand_valid AND NOT P3D_SDK_ROOT)
+        set(P3D_SDK_ROOT "${_cand}" CACHE PATH "Path to Prepar3D 1.4 / FSX-compatible SDK" FORCE)
+        message(STATUS "FSX-compatible SDK: ${P3D_SDK_ROOT}")
+    endif()
+endforeach()
+
+# Detect the FSX game install independently of the SDK.
+function(fsx_root_is_valid _dir _out)
+    if(EXISTS "${_dir}/Scenery" AND EXISTS "${_dir}/SimObjects")
+        set(${_out} TRUE PARENT_SCOPE)
+    else()
+        set(${_out} FALSE PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(_fsx_root_candidates "")
+if(DEFINED ENV{FSX_ROOT})
+    list(APPEND _fsx_root_candidates "$ENV{FSX_ROOT}")
+endif()
+if(DEFINED ENV{FSX_SDK_ROOT})
+    get_filename_component(_env_root "$ENV{FSX_SDK_ROOT}" DIRECTORY)
+    list(APPEND _fsx_root_candidates "${_env_root}")
+endif()
+list(APPEND _fsx_root_candidates
+    "C:/Program Files (x86)/Microsoft Games/Microsoft Flight Simulator X"
+    "C:/Program Files (x86)/Steam/steamapps/common/FSX"
+)
+foreach(_lib IN LISTS _steam_libraries)
+    list(APPEND _fsx_root_candidates "${_lib}/steamapps/common/FSX")
+endforeach()
+foreach(_drive IN LISTS FSX_SDK_SEARCH_DRIVES)
+    list(APPEND _fsx_root_candidates
+         "${_drive}:/SteamLibrary/steamapps/common/FSX"
+         "${_drive}:/Steam/steamapps/common/FSX")
+endforeach()
+list(REMOVE_DUPLICATES _fsx_root_candidates)
+
+foreach(_cand IN LISTS _fsx_root_candidates)
+    fsx_root_is_valid("${_cand}" _root_valid)
+    if(_root_valid AND NOT FSX_INSTALL_ROOT)
+        set(FSX_INSTALL_ROOT "${_cand}" CACHE PATH "FSX installation root used by data-driven tests" FORCE)
+        message(STATUS "FSX installation root: ${FSX_INSTALL_ROOT}")
+    endif()
+endforeach()
+
 set(P3D_GAUGES_INC "${P3D_SDK_ROOT}/SimObject Creation Kit/Panels and Gauges SDK/inc")
 if(EXISTS "${P3D_GAUGES_INC}/gauges.h")
     add_library(panels SHARED
@@ -105,13 +217,19 @@ if(EXISTS "${P3D_GAUGES_INC}/gauges.h")
     )
     set_target_properties(panels PROPERTIES PREFIX "" OUTPUT_NAME "panels")
     target_include_directories(panels PRIVATE "${P3D_GAUGES_INC}")
+else()
+    message(STATUS "No FSX-compatible SDK found: panels.dll and its tests are skipped "
+                   "(pass -DP3D_SDK_ROOT=<path containing 'SimObject Creation Kit'>)")
 endif()
 
 # 2. Clean-room host stub executable
 add_executable(fsx_host_stub WIN32
     fsx_host_stub.cpp
+    fsx_addons.cpp
+    fsx_gauge_bridge.cpp
+    fsx_gauge_render.cpp
 )
-add_dependencies(fsx_host_stub API simscheduler g2d g3d terrain sim1 weather sound)
+add_dependencies(fsx_host_stub API simscheduler g2d g3d terrain sim1 weather sound livingwater)
 target_link_libraries(fsx_host_stub PRIVATE ws2_32)
 if(TARGET panels)
     add_dependencies(fsx_host_stub panels)
@@ -144,6 +262,9 @@ add_test(NAME g2d_simprop_test COMMAND g2d_simprop_test)
 
 add_test(NAME headless_tick_loop_test COMMAND fsx_host_stub --headless-ticks=10)
 add_test(NAME d3d11_render_loop_test COMMAND fsx_host_stub --d3d11-frames=5)
+# Reads the composited frame back and asserts sky/terrain contrast and content,
+# so a renderer that silently draws nothing cannot pass.
+add_test(NAME render_output_test COMMAND fsx_host_stub --verify-render=8)
 add_test(NAME vertical_slice_test COMMAND fsx_host_stub --vertical-slice=10)
 
 add_executable(world_sim_test
@@ -152,6 +273,30 @@ add_executable(world_sim_test
 add_dependencies(world_sim_test terrain sim1 weather sound)
         target_link_libraries(world_sim_test PRIVATE ws2_32)
 add_test(NAME world_sim_test COMMAND world_sim_test)
+if(FSX_INSTALL_ROOT)
+    set_tests_properties(world_sim_test PROPERTIES ENVIRONMENT "FSX_ROOT=${FSX_INSTALL_ROOT}")
+endif()
+
+add_library(addon_probe SHARED tests/addon_probe.cpp)
+set_target_properties(addon_probe PROPERTIES PREFIX "" OUTPUT_NAME "addon_probe")
+
+add_executable(addons_test
+    tests/addons_test.cpp
+    fsx_addons.cpp
+)
+target_compile_definitions(addons_test PRIVATE
+    ADDON_DLL_XML_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/dll.xml")
+add_dependencies(addons_test addon_probe)
+if(TARGET gauge_host32)
+    add_dependencies(addons_test gauge_host32)
+endif()
+add_test(NAME addons_test COMMAND addons_test)
+
+add_executable(livingwater_test
+    tests/livingwater_test.cpp
+)
+add_dependencies(livingwater_test livingwater)
+add_test(NAME livingwater_test COMMAND livingwater_test)
 
 if(TARGET panels)
     add_executable(panels_gauge_test
@@ -165,6 +310,18 @@ endif()
 set(P3D_SIMCONNECT_INC "${P3D_SDK_ROOT}/Core Utilities Kit/SimConnect SDK/Inc")
 set(P3D_SIMCONNECT_LIB "${P3D_SDK_ROOT}/Core Utilities Kit/SimConnect SDK/lib/SimConnect.lib")
 if(EXISTS "${P3D_SIMCONNECT_INC}/SimConnect.h")
+    # Prepar3D 1.4 declares SimConnect_InsertString with BYTE*/BYTE**, while
+    # the FSX SDK uses char*/void**. Detect the header style automatically.
+    file(STRINGS "${P3D_SIMCONNECT_INC}/SimConnect.h" _insertstring_byte_decl
+         REGEX "SimConnect_InsertString *\\( *BYTE")
+    if(_insertstring_byte_decl)
+        set(FSX_SIMCONNECT_INSERTSTRING_BYTE ON)
+        message(STATUS "SimConnect_InsertString uses BYTE* (Prepar3D-style header)")
+    else()
+        set(FSX_SIMCONNECT_INSERTSTRING_BYTE OFF)
+        message(STATUS "SimConnect_InsertString uses char*/void** (FSX-style header)")
+    endif()
+
     if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND EXISTS "${P3D_SIMCONNECT_LIB}")
         add_executable(simconnect_client_test
             tests/simconnect_client_test.cpp
@@ -172,16 +329,76 @@ if(EXISTS "${P3D_SIMCONNECT_INC}/SimConnect.h")
         set_property(TARGET simconnect_client_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
         target_include_directories(simconnect_client_test PRIVATE "${P3D_SIMCONNECT_INC}")
         target_link_libraries(simconnect_client_test PRIVATE "${P3D_SIMCONNECT_LIB}" ws2_32 legacy_stdio_definitions)
+        if(FSX_SIMCONNECT_INSERTSTRING_BYTE)
+            target_compile_definitions(simconnect_client_test PRIVATE FSX_SIMCONNECT_INSERTSTRING_BYTE=1)
+        endif()
         add_test(NAME simconnect_client_test COMMAND simconnect_client_test)
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
         add_library(simconnect STATIC
             shims/simconnect_shim.cpp
         )
         target_include_directories(simconnect PUBLIC "${P3D_SIMCONNECT_INC}")
+        if(FSX_SIMCONNECT_INSERTSTRING_BYTE)
+            target_compile_definitions(simconnect PUBLIC FSX_SIMCONNECT_INSERTSTRING_BYTE=1)
+        endif()
         add_executable(simconnect_client_test
             tests/simconnect_client_test.cpp
         )
         target_link_libraries(simconnect_client_test PRIVATE simconnect ws2_32)
         add_test(NAME simconnect_client_test COMMAND simconnect_client_test)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# 32-bit legacy gauge surrogate (x64 host cannot load PE32 .gau images).
+# Always builds gauge32_probe.dll when vcvars32.bat is available; builds
+# gauge_host32.exe and legacy_gauge.dll when gauges.h is also present.
+# ---------------------------------------------------------------------------
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    find_program(VSWHERE_EXE vswhere
+        HINTS "C:/Program Files (x86)/Microsoft Visual Studio/Installer")
+    set(VCVARS32 "")
+    if(VSWHERE_EXE)
+        execute_process(
+            COMMAND "${VSWHERE_EXE}" -latest -products * -property installationPath
+            OUTPUT_VARIABLE _vs_install_path
+            OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(_vs_install_path AND EXISTS "${_vs_install_path}/VC/Auxiliary/Build/vcvars32.bat")
+            set(VCVARS32 "${_vs_install_path}/VC/Auxiliary/Build/vcvars32.bat")
+        endif()
+    endif()
+    if(NOT VCVARS32 AND EXISTS "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars32.bat")
+        set(VCVARS32 "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars32.bat")
+    endif()
+
+    if(VCVARS32)
+        if(EXISTS "${P3D_GAUGES_INC}/gauges.h")
+            set(GAUGES_SDK_INC "${P3D_GAUGES_INC}")
+        elseif(FSX_INSTALL_ROOT AND EXISTS "${FSX_INSTALL_ROOT}/SDK/SimObject Creation Kit/Panels and Gauges SDK/inc/gauges.h")
+            set(GAUGES_SDK_INC "${FSX_INSTALL_ROOT}/SDK/SimObject Creation Kit/Panels and Gauges SDK/inc")
+        else()
+            set(GAUGES_SDK_INC "")
+        endif()
+        set(GAUGE32_BIN "${CMAKE_BINARY_DIR}/bin")
+        set(GAUGE32_SCRIPT "${CMAKE_BINARY_DIR}/build_gauge32.bat")
+        file(WRITE "${GAUGE32_SCRIPT}"
+            "@echo off\r\n"
+            "call \"${VCVARS32}\" >nul\r\n"
+            "cl /nologo /EHsc /O2 /LD /Fe:\"${GAUGE32_BIN}/gauge32_probe.dll\" /Fo:\"${CMAKE_BINARY_DIR}/gauge32_probe.obj\" \"${CMAKE_SOURCE_DIR}/tools/gauge32_probe.cpp\"\r\n"
+            "if errorlevel 1 exit /b %errorlevel%\r\n")
+        if(GAUGES_SDK_INC)
+            message(STATUS "32-bit gauge surrogate SDK headers: ${GAUGES_SDK_INC}")
+            file(APPEND "${GAUGE32_SCRIPT}"
+                "cl /nologo /EHsc /O2 /I \"${GAUGES_SDK_INC}\" /Fe:\"${GAUGE32_BIN}/gauge_host32.exe\" /Fo:\"${CMAKE_BINARY_DIR}/gauge_host32.obj\" \"${CMAKE_SOURCE_DIR}/tools/gauge_host32.cpp\" user32.lib gdi32.lib\r\n"
+                "if errorlevel 1 exit /b %errorlevel%\r\n"
+                "cl /nologo /EHsc /O2 /LD /I \"${GAUGES_SDK_INC}\" /Fe:\"${GAUGE32_BIN}/legacy_gauge.dll\" /Fo:\"${CMAKE_BINARY_DIR}/legacy_gauge.obj\" \"${CMAKE_SOURCE_DIR}/tools/legacy_gauge.cpp\" user32.lib gdi32.lib\r\n"
+                "if errorlevel 1 exit /b %errorlevel%\r\n")
+        else()
+            message(STATUS "No gauges.h found: building gauge32_probe.dll only (gauge_host32.exe/legacy_gauge.dll require an FSX-compatible SDK)")
+        endif()
+        add_custom_target(gauge_host32 ALL
+            COMMAND cmd /c "${GAUGE32_SCRIPT}"
+            COMMENT "Building 32-bit gauge surrogate")
+        add_dependencies(fsx_host_stub gauge_host32)
     endif()
 endif()

@@ -99,8 +99,13 @@ static void test_server_and_multiplayer_loopback() {
 
 int main() {
     // 1. Verify SimConnect_InsertString helper links and executes from SimConnect.lib
+#if defined(FSX_SIMCONNECT_INSERTSTRING_BYTE) && FSX_SIMCONNECT_INSERTSTRING_BYTE
     BYTE buf[64] = {};
     BYTE* pEnd = nullptr;
+#else
+    char buf[64] = {};
+    void* pEnd = nullptr;
+#endif
     DWORD cbStringV = 0;
     HRESULT hr = SimConnect_InsertString(buf, sizeof(buf), &pEnd, &cbStringV, "FSX_TEST");
     assert(SUCCEEDED(hr));

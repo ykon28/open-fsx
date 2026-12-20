@@ -303,11 +303,19 @@ const char* kCleanRoomHlsl2 = R"(
         blueDom = (vecMask - 0.5f) * 2.0f;
     }
     float shoreZone = saturate(1.0f - abs(blueDom) * 2.2f);
+    if (terrainRect.w > 0.5f) {
+        // Prevent CVX water mask / animated surf from climbing steep coastal cliffs.
+        shoreZone *= 1.0f - smoothstep(2.0f, 8.0f, input.worldPos.y);
+    }
     float cNoise = (noise2D(input.worldPos.xz * 0.0065f) - 0.5f) * 0.14f
                  + (noise2D(input.worldPos.xz * 0.0220f) - 0.5f) * 0.05f;
     float bluePerturbed = blueDom + cNoise * shoreZone;
     float aaWidth = max(fwidth(bluePerturbed) * 2.0f, 0.045f);
     float waterMask = smoothstep(-aaWidth, aaWidth, bluePerturbed);
+    if (terrainRect.w > 0.5f) {
+        // Keep sea water clamped near sea level (fixes water climbing mountains/cliffs).
+        waterMask *= 1.0f - smoothstep(1.2f, 5.5f, input.worldPos.y);
+    }
 
     float4 texCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
     if (texFlags.x > 0.5f && waterMask < 0.999f) {
@@ -2582,10 +2590,20 @@ static void build_autogen_into(float centerX, float centerZ,
                 return terrain_height(wx, wz);
             };
             auto isExcluded = [&](float wx, float wz, float minAlt) -> float {
-                if (g_pTerrExclAgn) {
-                    double ptLat = g_originLat + static_cast<double>(wz) / 111130.55;
-                    double ptLon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
-                    if (g_pTerrExclAgn(ptLat, ptLon) != 0) return -1.0f;
+                double ptLat = g_originLat + static_cast<double>(wz) / 111130.55;
+                double ptLon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
+                if (g_pTerrExclAgn && g_pTerrExclAgn(ptLat, ptLon) != 0) return -1.0f;
+                // Keep autogen trees & buildings out of CVX ocean/lake water polygons.
+                if (g_pTerrIsWater) {
+                    const double dLatM = 18.0 / 111130.55;
+                    const double dLonM = 18.0 / metersPerDegLon;
+                    if (g_pTerrIsWater(ptLat, ptLon) ||
+                        g_pTerrIsWater(ptLat + dLatM, ptLon) ||
+                        g_pTerrIsWater(ptLat - dLatM, ptLon) ||
+                        g_pTerrIsWater(ptLat, ptLon + dLonM) ||
+                        g_pTerrIsWater(ptLat, ptLon - dLonM)) {
+                        return -1.0f;
+                    }
                 }
                 if (is_inside_airport_bg(apBgSnap, wx, wz, apMinX, apMaxX, apMinZ, apMaxZ)) return -1.0f;
                 float h = sampleRenderMeshY(wx, wz);
@@ -2904,33 +2922,27 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
         } else {
             fillWmRows(0, wmN);
         }
-        // Smooth binary CVX water mask (2-pass separable 5-tap blur) to remove 75m texel stairsteps
+        // Smooth binary CVX water mask (1-pass separable 3-tap blur) to remove stairsteps
+        // without bleeding ocean water hundreds of meters onto steep coastal cliffs.
         std::vector<uint8_t> wmTmp(static_cast<size_t>(wmN * wmN));
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int py = 0; py < wmN; ++py) {
-                const uint8_t* srcRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
-                uint8_t* dstRow = &wmTmp[static_cast<size_t>(py * wmN)];
-                for (int px = 0; px < wmN; ++px) {
-                    int sum = 0;
-                    for (int k = -2; k <= 2; ++k) {
-                        int sx = px + k;
-                        if (sx < 0) sx = 0; else if (sx >= wmN) sx = wmN - 1;
-                        sum += srcRow[sx];
-                    }
-                    dstRow[px] = static_cast<uint8_t>(sum / 5);
-                }
+        for (int py = 0; py < wmN; ++py) {
+            const uint8_t* srcRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
+            uint8_t* dstRow = &wmTmp[static_cast<size_t>(py * wmN)];
+            for (int px = 0; px < wmN; ++px) {
+                int sx0 = (px > 0) ? (px - 1) : 0;
+                int sx2 = (px + 1 < wmN) ? (px + 1) : (wmN - 1);
+                dstRow[px] = static_cast<uint8_t>((srcRow[sx0] + srcRow[px] + srcRow[sx2]) / 3);
             }
-            for (int py = 0; py < wmN; ++py) {
-                uint8_t* dstRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
-                for (int px = 0; px < wmN; ++px) {
-                    int sum = 0;
-                    for (int k = -2; k <= 2; ++k) {
-                        int sy = py + k;
-                        if (sy < 0) sy = 0; else if (sy >= wmN) sy = wmN - 1;
-                        sum += wmTmp[static_cast<size_t>(sy * wmN + px)];
-                    }
-                    dstRow[px] = static_cast<uint8_t>(sum / 5);
-                }
+        }
+        for (int py = 0; py < wmN; ++py) {
+            int sy0 = (py > 0) ? (py - 1) : 0;
+            int sy2 = (py + 1 < wmN) ? (py + 1) : (wmN - 1);
+            uint8_t* dstRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
+            for (int px = 0; px < wmN; ++px) {
+                dstRow[px] = static_cast<uint8_t>(
+                    (wmTmp[static_cast<size_t>(sy0 * wmN + px)] +
+                     wmTmp[static_cast<size_t>(py * wmN + px)] +
+                     wmTmp[static_cast<size_t>(sy2 * wmN + px)]) / 3);
             }
         }
         res.hasWaterMask = true;
@@ -3110,13 +3122,15 @@ static void pushLightBeacon(std::vector<VertexPosColor>& dst, float x, float y, 
 }
 
 void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMeters, float widthMeters) {
-    if (g_taxiSurfVerts.size() + 6 > kMaxRunwayVerts || g_taxiMarkVerts.size() + 6 > kMaxRunwayVerts) return;
+    constexpr int kCapSegs = 10;
+    const size_t needSurf = 6 + static_cast<size_t>(kCapSegs) * 6;
+    if (g_taxiSurfVerts.size() + needSurf > kMaxRunwayVerts || g_taxiMarkVerts.size() + 6 > kMaxRunwayVerts) return;
     float dx = x1 - x0, dz = z1 - z0;
     float len = sqrtf(dx * dx + dz * dz);
     if (len < 0.5f) return;
     float nx = -dz / len, nz = dx / len;
     float hw = widthMeters * 0.5f;
-    // Layering: Terrain/ApBg < Taxiway (+0.26m) < Apron (+0.32m) < TaxiMark (+0.38m) < Runway (+0.40m)
+    // Layering: Terrain/ApBg < Taxiway (+0.26m) < Apron (+0.32m) < TaxiMark (+0.34m) < Runway (+0.40m)
     float y = altMeters + 0.26f;
 
     auto pushSeg = [&](std::vector<VertexPosColor>& dst, float halfW, float yOff, float r, float g, float b, float u0, float u1, float vScale) {
@@ -3128,9 +3142,23 @@ void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMet
         dst.push_back(p0); dst.push_back(p2); dst.push_back(p1);
         dst.push_back(p0); dst.push_back(p3); dst.push_back(p2);
     };
+    auto pushCap = [&](float cx, float cz) {
+        VertexPosColor center = {cx, y, cz, 0.85f, 0.85f, 0.85f, 1.0f, 0.5f, 0.5f};
+        for (int s = 0; s < kCapSegs; ++s) {
+            float a0 = static_cast<float>(s) * (6.2831853f / kCapSegs);
+            float a1 = static_cast<float>(s + 1) * (6.2831853f / kCapSegs);
+            VertexPosColor p0 = {cx + cosf(a0) * hw, y, cz + sinf(a0) * hw, 0.85f, 0.85f, 0.85f, 1.0f, 0.5f + 0.4f * cosf(a0), 0.5f + 0.4f * sinf(a0)};
+            VertexPosColor p1 = {cx + cosf(a1) * hw, y, cz + sinf(a1) * hw, 0.85f, 0.85f, 0.85f, 1.0f, 0.5f + 0.4f * cosf(a1), 0.5f + 0.4f * sinf(a1)};
+            g_taxiSurfVerts.push_back(center);
+            g_taxiSurfVerts.push_back(p1);
+            g_taxiSurfVerts.push_back(p0);
+        }
+    };
     pushSeg(g_taxiSurfVerts, hw, 0.0f, 0.85f, 0.85f, 0.85f, 0.0f, 1.0f, 16.0f);
-    // Real FSX taxiway_marks.dds yellow centerline with black border (U = 0.025..0.075), above aprons
-    pushSeg(g_taxiMarkVerts, 0.65f, 0.12f, 1.0f, 1.0f, 1.0f, 0.025f, 0.075f, 12.0f);
+    pushCap(x0, z0);
+    pushCap(x1, z1);
+    // Subtle FSX yellow centerline (0.44m wide), kept safely below runway height (+0.40m).
+    pushSeg(g_taxiMarkVerts, 0.22f, 0.08f, 0.88f, 0.86f, 0.78f, 0.025f, 0.075f, 12.0f);
     // Blue taxiway edge lights every ~50m
     int nLights = static_cast<int>(len / 50.0f);
     if (nLights > 24) nLights = 24;
@@ -3151,7 +3179,14 @@ void __cdecl G3D_AddApronPolygon(const float* xzPairs, int count, float altMeter
     struct P2 { float x, z; };
     std::vector<P2> poly;
     poly.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) poly.push_back({xzPairs[i * 2], xzPairs[i * 2 + 1]});
+    for (int i = 0; i < count; ++i) {
+        P2 np = {xzPairs[i * 2], xzPairs[i * 2 + 1]};
+        if (!poly.empty()) {
+            float dx = np.x - poly.back().x, dz = np.z - poly.back().z;
+            if (dx * dx + dz * dz < 0.25f) continue;
+        }
+        poly.push_back(np);
+    }
     while (poly.size() > 3) {
         float dx = poly.back().x - poly.front().x, dz = poly.back().z - poly.front().z;
         if (dx * dx + dz * dz < 0.25f) poly.pop_back();
@@ -3696,38 +3731,11 @@ void __cdecl G3D_AddWindsock(float wx, float wy, float wz, float poleHeight, flo
 }
 
 void __cdecl G3D_AddShorelineSegment(float x0, float z0, float x1, float z1, float altMeters, float widthMeters) {
-    (void)altMeters;
-    float dx = x1 - x0, dz = z1 - z0;
-    float len = sqrtf(dx * dx + dz * dz);
-    if (len < 1.0f) return;
-    if (terrain_height(x0, z0) <= 1.2f && terrain_height(x1, z1) <= 1.2f) return;
-    int steps = static_cast<int>(ceilf(len / 80.0f));
-    if (steps < 1) steps = 1;
-    if (steps > 32) steps = 32;
-    if (g_roadSurfVerts.size() + static_cast<size_t>(steps) * 6 > kMaxRunwayVerts) return;
-
-    float nx = -dz / len * (widthMeters * 0.5f);
-    float nz =  dx / len * (widthMeters * 0.5f);
-    float stepLen = len / static_cast<float>(steps);
-
-    for (int s = 0; s < steps; ++s) {
-        float t0 = static_cast<float>(s) / static_cast<float>(steps);
-        float t1 = static_cast<float>(s + 1) / static_cast<float>(steps);
-        float ax = x0 + dx * t0, az = z0 + dz * t0;
-        float bx = x0 + dx * t1, bz = z0 + dz * t1;
-        float ya = terrain_height(ax, az) + 1.25f;
-        float yb = terrain_height(bx, bz) + 1.25f;
-        float v0 = (static_cast<float>(s) * stepLen) / 16.0f;
-        float v1 = (static_cast<float>(s + 1) * stepLen) / 16.0f;
-
-        VertexPosColor p0 = {ax - nx, ya, az - nz, 0.90f, 0.90f, 0.90f, 1.0f, 0.0f, v0};
-        VertexPosColor p1 = {ax + nx, ya, az + nz, 0.90f, 0.90f, 0.90f, 1.0f, 1.0f, v0};
-        VertexPosColor p2 = {bx + nx, yb, bz + nz, 0.90f, 0.90f, 0.90f, 1.0f, 1.0f, v1};
-        VertexPosColor p3 = {bx - nx, yb, bz - nz, 0.90f, 0.90f, 0.90f, 1.0f, 0.0f, v1};
-        g_roadSurfVerts.push_back(p0); g_roadSurfVerts.push_back(p2); g_roadSurfVerts.push_back(p1);
-        g_roadSurfVerts.push_back(p0); g_roadSurfVerts.push_back(p3); g_roadSurfVerts.push_back(p2);
-    }
-    g_runwayDirty = true;
+    // Coastlines and animated surf are already shaded directly in PS_Main from the
+    // CVX water mask. Drawing rigid 18m terrain-hugging vector strips here creates
+    // visible pale ribbons zig-zagging up steep coastal cliffs (e.g. LGZA Zakynthos).
+    (void)x0; (void)z0; (void)x1; (void)z1; (void)altMeters; (void)widthMeters;
+    return;
 }
 
 void __cdecl G3D_SetAircraftPose(float x, float y, float z, float pitchDeg, float bankDeg, float headingDeg) {
@@ -4861,10 +4869,10 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                     }
                                     if (mi.a > 0.01f && mi.a < 0.99f) {
                                         // Tinted translucent glass (e.g. C172 windshield & windows)
-                                        cr = (mi.r * 1.8f > 0.25f) ? mi.r * 1.8f : 0.25f;
-                                        cg = (mi.g * 1.8f > 0.40f) ? mi.g * 1.8f : 0.40f;
-                                        cb = (mi.b * 1.8f > 0.45f) ? mi.b * 1.8f : 0.45f;
-                                        ca = mi.a;
+                                        cr = (mi.r * 1.25f > 0.14f) ? mi.r * 1.25f : 0.14f;
+                                        cg = (mi.g * 1.25f > 0.20f) ? mi.g * 1.25f : 0.20f;
+                                        cb = (mi.b * 1.25f > 0.24f) ? mi.b * 1.25f : 0.24f;
+                                        ca = mi.a * 0.55f;
                                         partAlpha = true;
                                     } else if (!isStaticScenery && (mi.tidx == 5 || mi.tidx == 8)) {
                                         partAlpha = true;

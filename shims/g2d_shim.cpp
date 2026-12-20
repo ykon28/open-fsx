@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <vector>
 #include "fsx_gauge_res.h"
+#include "../fsx_frame_stats.h"
 
 namespace {
 
@@ -154,6 +155,21 @@ float4 PS_PanelTex(PS_IN input) : SV_TARGET {
 }
 )";
 
+const char* kTextHlsl = R"(
+Texture2D g_font : register(t0);
+SamplerState g_fs : register(s0);
+struct VSI { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR; };
+struct PSI { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR; };
+PSI VS_Text(VSI i) { PSI o; o.pos = float4(i.pos, 0.0f, 1.0f); o.uv = i.uv; o.col = i.col; return o; }
+float4 PS_Text(PSI i) : SV_TARGET {
+    float4 t = g_font.Sample(g_fs, i.uv);
+    // Glyph coverage lives in the RGB luminance; tint by the vertex colour.
+    float a = saturate(dot(t.rgb, float3(0.3333f, 0.3333f, 0.3333f)) * 1.5f);
+    // Premultiplied so the ONE/INV_SRC_ALPHA blend composites correctly.
+    return float4(i.col.rgb * i.col.a * a, i.col.a * a);
+}
+)";
+
 const char* kSgssaaHlsl = R"(
 Texture2DMS<float4, 4> g_msaaTex : register(t0);
 struct PS_RESOLVE_IN {
@@ -178,6 +194,7 @@ float4 PS_Resolve(PS_RESOLVE_IN i) : SV_TARGET {
 
 constexpr UINT kMaxHudVertices = 16384;
 constexpr UINT kMaxPanelTriVertices = 24576;
+constexpr UINT kTextMaxVerts = 8192;
 
 void push_line(std::vector<HudVertex>& v, float x0, float y0, float x1, float y1,
                float r, float g, float b, float a) {
@@ -423,6 +440,7 @@ public:
     // Slot 15 (+0x3c): Shutdown()
     virtual void __stdcall Shutdown() {
         releaseResolveResources();
+        releaseFontResources();
         releasePanelResources();
         releaseHudResources();
         releaseRenderTargets();
@@ -657,7 +675,545 @@ public:
                 m_context->PSSetShaderResources(0, 1, &nullSrv);
             }
         }
+        // Capture the composited back buffer before Present() discards it.
+        if (m_captureRequested) {
+            m_statsValid = (CaptureFrameStats(&m_frameStats) == 0);
+            m_captureRequested = false;
+        }
+        if (m_bmpPath[0] != '\0') {
+            SaveFrameBMP(m_bmpPath);
+            m_bmpPath[0] = '\0';
+        }
         return SUCCEEDED(m_swapChain->Present(syncInterval, 0)) ? 0 : -1;
+    }
+
+    // Copy the composited render target into a tightly packed top-down RGBA8
+    // buffer. Shared by statistics capture and BMP dumping so both read exactly
+    // the same pixels.
+    bool ReadBackPixels(std::vector<uint8_t>& rgba, uint32_t& outW, uint32_t& outH) {
+        if (!m_context || !m_device || !m_rtv) return false;
+        ID3D11Resource* res = nullptr;
+        m_rtv->GetResource(&res);
+        if (!res) return false;
+
+        ID3D11Texture2D* tex = nullptr;
+        HRESULT hr = res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+        res->Release();
+        if (FAILED(hr) || !tex) return false;
+
+        D3D11_TEXTURE2D_DESC desc = {};
+        tex->GetDesc(&desc);
+        if (desc.Width == 0 || desc.Height == 0) { tex->Release(); return false; }
+
+        D3D11_TEXTURE2D_DESC sd = desc;
+        sd.Usage              = D3D11_USAGE_STAGING;
+        sd.BindFlags          = 0;
+        sd.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
+        sd.MiscFlags          = 0;
+        sd.SampleDesc.Count   = 1;
+        sd.SampleDesc.Quality = 0;
+
+        ID3D11Texture2D* staging = nullptr;
+        hr = m_device->CreateTexture2D(&sd, nullptr, &staging);
+        if (FAILED(hr) || !staging) { tex->Release(); return false; }
+
+        m_context->CopyResource(staging, tex);
+        tex->Release();
+
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        hr = m_context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr)) { staging->Release(); return false; }
+
+        const bool bgr = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                          desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        const uint32_t w = desc.Width, h = desc.Height;
+        rgba.resize(size_t(w) * size_t(h) * 4u);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+            uint8_t* dst = rgba.data() + size_t(y) * size_t(w) * 4u;
+            if (!bgr) {
+                memcpy(dst, src, size_t(w) * 4u);
+            } else {
+                for (uint32_t x = 0; x < w; ++x) {
+                    dst[x * 4 + 0] = src[x * 4 + 2];
+                    dst[x * 4 + 1] = src[x * 4 + 1];
+                    dst[x * 4 + 2] = src[x * 4 + 0];
+                    dst[x * 4 + 3] = src[x * 4 + 3];
+                }
+            }
+        }
+        m_context->Unmap(staging, 0);
+        staging->Release();
+        outW = w;
+        outH = h;
+        return true;
+    }
+
+    int CaptureFrameStats(FSX_FrameStats* out) {
+        if (!out) return -1;
+        std::vector<uint8_t> px;
+        uint32_t w = 0, h = 0;
+        if (!ReadBackPixels(px, w, h)) return -1;
+
+        const uint32_t stepX = (w > 600) ? (w / 600) : 1;
+        const uint32_t stepY = (h > 400) ? (h / 400) : 1;
+
+        std::vector<uint8_t> seen(32768, 0); // 5:5:5 quantized color buckets
+        uint64_t sumR = 0, sumG = 0, sumB = 0, samples = 0, nonBlack = 0;
+        uint64_t skyR = 0, skyG = 0, skyB = 0, skyN = 0;
+        uint64_t gndR = 0, gndG = 0, gndB = 0, gndN = 0;
+        uint32_t distinct = 0;
+        uint64_t hash = 1469598103934665603ULL; // FNV-1a offset basis
+        const uint32_t skyEnd = h / 5;
+        const uint32_t gndStart = (h * 3) / 5;
+
+        for (uint32_t y = 0; y < h; y += stepY) {
+            const uint8_t* row = px.data() + size_t(y) * size_t(w) * 4u;
+            for (uint32_t x = 0; x < w; x += stepX) {
+                const uint8_t* p = row + size_t(x) * 4u;
+                const uint8_t r = p[0], g = p[1], b = p[2];
+
+                sumR += r; sumG += g; sumB += b; ++samples;
+                if (r > 8 || g > 8 || b > 8) ++nonBlack;
+                if (y < skyEnd)         { skyR += r; skyG += g; skyB += b; ++skyN; }
+                else if (y >= gndStart) { gndR += r; gndG += g; gndB += b; ++gndN; }
+
+                const uint32_t bucket = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+                if (!seen[bucket]) { seen[bucket] = 1; ++distinct; }
+
+                hash ^= r; hash *= 1099511628211ULL;
+                hash ^= g; hash *= 1099511628211ULL;
+                hash ^= b; hash *= 1099511628211ULL;
+            }
+        }
+
+        if (samples == 0) return -1;
+        out->width            = w;
+        out->height           = h;
+        out->sampledPixels    = static_cast<uint32_t>(samples);
+        out->distinctColors   = distinct;
+        out->meanR            = static_cast<float>(double(sumR) / double(samples) / 255.0);
+        out->meanG            = static_cast<float>(double(sumG) / double(samples) / 255.0);
+        out->meanB            = static_cast<float>(double(sumB) / double(samples) / 255.0);
+        out->skyR             = skyN ? static_cast<float>(double(skyR) / double(skyN) / 255.0) : 0.0f;
+        out->skyG             = skyN ? static_cast<float>(double(skyG) / double(skyN) / 255.0) : 0.0f;
+        out->skyB             = skyN ? static_cast<float>(double(skyB) / double(skyN) / 255.0) : 0.0f;
+        out->groundR          = gndN ? static_cast<float>(double(gndR) / double(gndN) / 255.0) : 0.0f;
+        out->groundG          = gndN ? static_cast<float>(double(gndG) / double(gndN) / 255.0) : 0.0f;
+        out->groundB          = gndN ? static_cast<float>(double(gndB) / double(gndN) / 255.0) : 0.0f;
+        out->nonBlackFraction = static_cast<float>(double(nonBlack) / double(samples));
+        out->checksum         = hash;
+        return 0;
+    }
+
+    int SaveFrameBMP(const char* path) {
+        if (!path || !path[0]) return -1;
+        std::vector<uint8_t> px;
+        uint32_t w = 0, h = 0;
+        if (!ReadBackPixels(px, w, h)) return -1;
+
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "wb") != 0 || !f) return -1;
+
+        const uint32_t rowBytes = w * 3u;
+        const uint32_t pad = (4u - (rowBytes & 3u)) & 3u;
+        const uint32_t imageSize = (rowBytes + pad) * h;
+        const uint32_t fileSize = 14u + 40u + imageSize;
+
+        auto put32 = [](uint8_t* d, uint32_t v) {
+            d[0] = uint8_t(v & 0xff); d[1] = uint8_t((v >> 8) & 0xff);
+            d[2] = uint8_t((v >> 16) & 0xff); d[3] = uint8_t((v >> 24) & 0xff);
+        };
+        uint8_t header[54] = {'B', 'M'};
+        put32(header + 2, fileSize);
+        put32(header + 10, 54u);            // pixel data offset
+        put32(header + 14, 40u);            // DIB header size
+        put32(header + 18, w);
+        put32(header + 22, h);
+        header[26] = 1;                     // planes
+        header[28] = 24;                    // bits per pixel
+        put32(header + 34, imageSize);
+        fwrite(header, 1, sizeof(header), f);
+
+        std::vector<uint8_t> row(size_t(rowBytes) + pad, 0);
+        for (int32_t y = static_cast<int32_t>(h) - 1; y >= 0; --y) {
+            const uint8_t* src = px.data() + size_t(y) * size_t(w) * 4u;
+            for (uint32_t x = 0; x < w; ++x) {
+                row[x * 3 + 0] = src[x * 4 + 2];
+                row[x * 3 + 1] = src[x * 4 + 1];
+                row[x * 3 + 2] = src[x * 4 + 0];
+            }
+            fwrite(row.data(), 1, row.size(), f);
+        }
+        fclose(f);
+        return 0;
+    }
+
+    int RequestFrameCapture() { m_captureRequested = true; m_statsValid = false; return 0; }
+    int RequestFrameBMP(const char* path) {
+        if (!path || !path[0]) return -1;
+        strncpy_s(m_bmpPath, sizeof(m_bmpPath), path, _TRUNCATE);
+        return 0;
+    }
+    int GetFrameStats(FSX_FrameStats* out) const {
+        if (!out || !m_statsValid) return -1;
+        *out = m_frameStats;
+        return 0;
+    }
+
+    // Composite a CPU-side top-down BGRA8 canvas (e.g. from the 32-bit gauge
+    // surrogate) at pixel rect (x, y, w, h) onto the active render target.
+    int initFontResources() {
+        if (m_fontReady) return 0;
+        const int kCols = 16, kRows = 8, kCellW = 32, kCellH = 40;
+        const int atlasW = kCols * kCellW, atlasH = kRows * kCellH;
+
+        HDC screen = CreateCompatibleDC(nullptr);
+        if (!screen) return -1;
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = atlasW;
+        bi.bmiHeader.biHeight = -atlasH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp || !bits) { DeleteDC(screen); return -1; }
+        HGDIOBJ oldBmp = SelectObject(screen, bmp);
+        memset(bits, 0, static_cast<size_t>(atlasW) * atlasH * 4);
+
+        const char* faceName = "Consolas";
+        char fontPath[MAX_PATH] = {};
+        bool haveFsxFont = false;
+        DWORD rn = GetEnvironmentVariableA("FSX_ROOT", fontPath, sizeof(fontPath));
+        if (rn > 0 && rn < sizeof(fontPath)) {
+            char fullFont[MAX_PATH] = {};
+            _snprintf_s(fullFont, sizeof(fullFont), _TRUNCATE, "%s\\fonts\\trebucbd.ttf", fontPath);
+            haveFsxFont = AddFontResourceExA(fullFont, FR_PRIVATE, 0) > 0;
+        }
+        if (haveFsxFont) faceName = "Trebuchet MS";
+        HFONT font = CreateFontA(-28, 0, 0, 0, haveFsxFont ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, faceName);
+        HGDIOBJ oldFont = SelectObject(screen, font);
+        SetBkMode(screen, TRANSPARENT);
+        SetTextColor(screen, RGB(255, 255, 255));
+        for (int i = 0; i < 95; ++i) {
+            const int col = i % kCols, row = i / kCols;
+            const char ch = static_cast<char>(32 + i);
+            TextOutA(screen, col * kCellW + 2, row * kCellH + 3, &ch, 1);
+        }
+        SIZE sz = {};
+        GetTextExtentPoint32A(screen, "M", 1, &sz);
+        m_fontAdvancePx = (sz.cx > 0) ? static_cast<float>(sz.cx) : 16.0f;
+        m_fontPxHeight = 28.0f;
+        m_fontCellW = kCellW;
+        m_fontCellH = kCellH;
+        m_fontAtlasW = atlasW;
+        m_fontAtlasH = atlasH;
+
+        uint8_t* px = static_cast<uint8_t*>(bits);
+        for (int i = 0; i < atlasW * atlasH; ++i) px[i * 4 + 3] = 255;
+
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = atlasW; td.Height = atlasH; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init = {bits, static_cast<UINT>(atlasW * 4), 0};
+        ID3D11Texture2D* tex = nullptr;
+        HRESULT hr = m_device->CreateTexture2D(&td, &init, &tex);
+        if (SUCCEEDED(hr) && tex) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+            sd.Format = td.Format;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            hr = m_device->CreateShaderResourceView(tex, &sd, &m_fontSrv);
+            tex->Release();
+        }
+        SelectObject(screen, oldFont);
+        SelectObject(screen, oldBmp);
+        DeleteObject(font);
+        DeleteObject(bmp);
+        DeleteDC(screen);
+        if (FAILED(hr) || !m_fontSrv) return -1;
+
+        D3D11_BUFFER_DESC vbd = {};
+        vbd.ByteWidth = kTextMaxVerts * sizeof(PanelTexVertex);
+        vbd.Usage = D3D11_USAGE_DYNAMIC;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(m_device->CreateBuffer(&vbd, nullptr, &m_textVb))) return -1;
+
+        D3D11_SAMPLER_DESC smp = {};
+        smp.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        smp.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        smp.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        smp.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
+        smp.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(m_device->CreateSamplerState(&smp, &m_textSamp))) return -1;
+
+        D3D11_BLEND_DESC tbd = {};
+        tbd.RenderTarget[0].BlendEnable = TRUE;
+        tbd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        tbd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        tbd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        tbd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        tbd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        tbd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        tbd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(m_device->CreateBlendState(&tbd, &m_textBlend))) return -1;
+
+        ID3DBlob* vsb = nullptr; ID3DBlob* psb = nullptr; ID3DBlob* errb = nullptr;
+        if (FAILED(D3DCompile(kTextHlsl, strlen(kTextHlsl), "fsx_text.hlsl", nullptr, nullptr,
+                              "VS_Text", "vs_4_0", 0, 0, &vsb, &errb))) {
+            if (errb) errb->Release();
+            return -1;
+        }
+        if (errb) { errb->Release(); errb = nullptr; }
+        if (FAILED(D3DCompile(kTextHlsl, strlen(kTextHlsl), "fsx_text.hlsl", nullptr, nullptr,
+                              "PS_Text", "ps_4_0", 0, 0, &psb, &errb))) {
+            if (errb) errb->Release();
+            vsb->Release();
+            return -1;
+        }
+        if (errb) { errb->Release(); errb = nullptr; }
+        HRESULT thr = m_device->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &m_textVs);
+        if (SUCCEEDED(thr)) thr = m_device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &m_textPs);
+        const D3D11_INPUT_ELEMENT_DESC tdesc[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0,  8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        if (SUCCEEDED(thr)) {
+            thr = m_device->CreateInputLayout(tdesc, 3, vsb->GetBufferPointer(), vsb->GetBufferSize(), &m_textLayout);
+        }
+        vsb->Release(); psb->Release();
+        if (FAILED(thr) || !m_textVs || !m_textPs || !m_textLayout) return -1;
+        m_fontReady = true;
+        return 0;
+    }
+
+    void releaseFontResources() {
+        m_fontReady = false;
+        if (m_overlayVb)  { m_overlayVb->Release();  m_overlayVb = nullptr; }
+        if (m_textVb)     { m_textVb->Release();     m_textVb = nullptr; }
+        if (m_fontSrv)    { m_fontSrv->Release();    m_fontSrv = nullptr; }
+        if (m_textSamp)   { m_textSamp->Release();   m_textSamp = nullptr; }
+        if (m_textBlend)  { m_textBlend->Release();  m_textBlend = nullptr; }
+        if (m_textVs)     { m_textVs->Release();     m_textVs = nullptr; }
+        if (m_textPs)     { m_textPs->Release();     m_textPs = nullptr; }
+        if (m_textLayout) { m_textLayout->Release(); m_textLayout = nullptr; }
+    }
+
+    int DrawOverlayText(float px, float py, const char* text, float sizePx,
+                        float r, float g, float b, float a) {
+        if (!m_initialized || !m_context || !text || !text[0]) return -1;
+        if (!m_panelReady && initPanelResources() != 0) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+        if (!m_fontReady && initFontResources() != 0) return -1;
+        if (m_width == 0 || m_height == 0) return -1;
+        if (sizePx < 4.0f) sizePx = 4.0f;
+        if (sizePx > 160.0f) sizePx = 160.0f;
+
+        const float scale = sizePx / m_fontPxHeight;
+        const float adv = m_fontAdvancePx * scale;
+        auto toNdcX = [&](float x) { return (x / static_cast<float>(m_width)) * 2.0f - 1.0f; };
+        auto toNdcY = [&](float y) { return 1.0f - (y / static_cast<float>(m_height)) * 2.0f; };
+
+        std::vector<PanelTexVertex> verts;
+        verts.reserve(strlen(text) * 6);
+        float cx = px;
+        for (const char* c = text; *c; ++c) {
+            const unsigned ch = static_cast<unsigned char>(*c);
+            if (ch < 32 || ch > 126) { cx += adv; continue; }
+            const int idx = static_cast<int>(ch) - 32;
+            const int col = idx % 16, row = idx / 16;
+            const float u0 = (col * m_fontCellW + 2.0f) / m_fontAtlasW;
+            const float v0 = (row * m_fontCellH + 3.0f) / m_fontAtlasH;
+            const float u1 = (col * m_fontCellW + 2.0f + m_fontAdvancePx) / m_fontAtlasW;
+            const float v1 = (row * m_fontCellH + 3.0f + m_fontPxHeight) / m_fontAtlasH;
+            const float x0 = toNdcX(cx), x1 = toNdcX(cx + adv);
+            const float y0 = toNdcY(py), y1 = toNdcY(py + sizePx);
+            verts.push_back({x0, y0, u0, v0, r, g, b, a});
+            verts.push_back({x1, y0, u1, v0, r, g, b, a});
+            verts.push_back({x1, y1, u1, v1, r, g, b, a});
+            verts.push_back({x0, y0, u0, v0, r, g, b, a});
+            verts.push_back({x1, y1, u1, v1, r, g, b, a});
+            verts.push_back({x0, y1, u0, v1, r, g, b, a});
+            cx += adv;
+        }
+        if (verts.empty()) return 0;
+        if (verts.size() > kTextMaxVerts) verts.resize(kTextMaxVerts);
+
+        D3D11_MAPPED_SUBRESOURCE map = {};
+        if (FAILED(m_context->Map(m_textVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) return -1;
+        memcpy(map.pData, verts.data(), verts.size() * sizeof(PanelTexVertex));
+        m_context->Unmap(m_textVb, 0);
+
+        const float blendFactor[4] = {0, 0, 0, 0};
+        UINT stride = sizeof(PanelTexVertex), offset = 0;
+        if (m_panelRs) m_context->RSSetState(m_panelRs);
+        m_context->IASetInputLayout(m_textLayout);
+        m_context->IASetVertexBuffers(0, 1, &m_textVb, &stride, &offset);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->OMSetDepthStencilState(m_hudDs, 0);
+        m_context->OMSetBlendState(m_textBlend, blendFactor, 0xffffffff);
+        m_context->VSSetShader(m_textVs, nullptr, 0);
+        m_context->PSSetShader(m_textPs, nullptr, 0);
+        m_context->PSSetShaderResources(0, 1, &m_fontSrv);
+        m_context->PSSetSamplers(0, 1, &m_textSamp);
+        m_context->Draw(static_cast<UINT>(verts.size()), 0);
+        m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        return 0;
+    }
+
+    float MeasureOverlayText(const char* text, float sizePx) {
+        if (!text || !text[0]) return 0.0f;
+        if (!m_fontReady && m_initialized && initFontResources() != 0) return 0.0f;
+        const float scale = sizePx / m_fontPxHeight;
+        return static_cast<float>(strlen(text)) * m_fontAdvancePx * scale;
+    }
+
+    int drawOverlayPrims(const std::vector<HudVertex>& verts) {
+        if (verts.empty() || !m_context) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+        const size_t maxVerts = 16384;
+        if (!m_overlayVb) {
+            D3D11_BUFFER_DESC bd = {};
+            bd.ByteWidth = static_cast<UINT>(maxVerts * sizeof(HudVertex));
+            bd.Usage = D3D11_USAGE_DYNAMIC;
+            bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(m_device->CreateBuffer(&bd, nullptr, &m_overlayVb))) return -1;
+        }
+        const size_t n = (verts.size() < maxVerts) ? verts.size() : maxVerts;
+        D3D11_MAPPED_SUBRESOURCE map = {};
+        if (FAILED(m_context->Map(m_overlayVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) return -1;
+        memcpy(map.pData, verts.data(), n * sizeof(HudVertex));
+        m_context->Unmap(m_overlayVb, 0);
+
+        const float blendFactor[4] = {0, 0, 0, 0};
+        UINT stride = sizeof(HudVertex), offset = 0;
+        m_context->IASetInputLayout(m_hudLayout);
+        m_context->IASetVertexBuffers(0, 1, &m_overlayVb, &stride, &offset);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->OMSetDepthStencilState(m_hudDs, 0);
+        m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+        m_context->VSSetShader(m_hudVs, nullptr, 0);
+        m_context->PSSetShader(m_hudPs, nullptr, 0);
+        m_context->Draw(static_cast<UINT>(n), 0);
+        m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        return 0;
+    }
+
+    int DrawLine2D(float x0, float y0, float x1, float y1, float width,
+                   float r, float g, float b, float a) {
+        if (!m_initialized || m_width == 0) return -1;
+        const float dx = x1 - x0, dy = y1 - y0;
+        const float len = sqrtf(dx * dx + dy * dy);
+        if (len < 0.01f) return 0;
+        const float nx = -dy / len * (width * 0.5f);
+        const float ny = dx / len * (width * 0.5f);
+        auto px = [&](float x) { return (x / static_cast<float>(m_width)) * 2.0f - 1.0f; };
+        auto py = [&](float y) { return 1.0f - (y / static_cast<float>(m_height)) * 2.0f; };
+        std::vector<HudVertex> v;
+        v.reserve(12);
+        HudVertex a0 = {px(x0 - nx), py(y0 - ny), r, g, b, a};
+        HudVertex a1 = {px(x1 - nx), py(y1 - ny), r, g, b, a};
+        HudVertex a2 = {px(x1 + nx), py(y1 + ny), r, g, b, a};
+        HudVertex a3 = {px(x0 + nx), py(y0 + ny), r, g, b, a};
+        v.push_back(a0); v.push_back(a1); v.push_back(a2);
+        v.push_back(a0); v.push_back(a2); v.push_back(a3);
+        v.push_back(a0); v.push_back(a2); v.push_back(a1);
+        v.push_back(a0); v.push_back(a3); v.push_back(a2);
+        return drawOverlayPrims(v);
+    }
+
+    int DrawRect2D(float x, float y, float w, float h,
+                   float r, float g, float b, float a) {
+        if (!m_initialized || m_width == 0) return -1;
+        auto px = [&](float v) { return (v / static_cast<float>(m_width)) * 2.0f - 1.0f; };
+        auto py = [&](float v) { return 1.0f - (v / static_cast<float>(m_height)) * 2.0f; };
+        std::vector<HudVertex> v;
+        v.reserve(12);
+        const float x0 = px(x), x1 = px(x + w), y0 = py(y), y1 = py(y + h);
+        HudVertex a0 = {x0, y0, r, g, b, a};
+        HudVertex a1 = {x1, y0, r, g, b, a};
+        HudVertex a2 = {x1, y1, r, g, b, a};
+        HudVertex a3 = {x0, y1, r, g, b, a};
+        v.push_back(a0); v.push_back(a1); v.push_back(a2);
+        v.push_back(a0); v.push_back(a2); v.push_back(a3);
+        v.push_back(a0); v.push_back(a2); v.push_back(a1);
+        v.push_back(a0); v.push_back(a3); v.push_back(a2);
+        return drawOverlayPrims(v);
+    }
+
+    int BlitBGRA(float x, float y, float w, float h, const void* px, int sw, int sh) {
+        if (!m_initialized || !m_device || !m_context || !m_rtv || !px || sw <= 0 || sh <= 0) return -1;
+        if (!m_hudReady && initHudResources() != 0) return -1;
+        if (!m_panelReady && initPanelResources() != 0) return -1;
+        if (!m_panelTexVb || !m_panelTexVs || !m_panelTexPs || m_width == 0 || m_height == 0) return -1;
+
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = static_cast<UINT>(sw);
+        td.Height = static_cast<UINT>(sh);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init = {};
+        init.pSysMem = px;
+        init.SysMemPitch = static_cast<UINT>(sw) * 4u;
+
+        ID3D11Texture2D* tex = nullptr;
+        if (FAILED(m_device->CreateTexture2D(&td, &init, &tex)) || !tex) return -1;
+        ID3D11ShaderResourceView* srv = nullptr;
+        HRESULT hr = m_device->CreateShaderResourceView(tex, nullptr, &srv);
+        tex->Release();
+        if (FAILED(hr) || !srv) return -1;
+
+        const float x0 = (x / static_cast<float>(m_width)) * 2.0f - 1.0f;
+        const float x1 = ((x + w) / static_cast<float>(m_width)) * 2.0f - 1.0f;
+        const float y0 = 1.0f - (y / static_cast<float>(m_height)) * 2.0f;
+        const float y1 = 1.0f - ((y + h) / static_cast<float>(m_height)) * 2.0f;
+        PanelTexVertex q[6] = {
+            {x0, y0, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+            {x1, y0, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+            {x1, y1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+            {x0, y0, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+            {x1, y1, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+            {x0, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        };
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(m_context->Map(m_panelTexVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            memcpy(mapped.pData, q, sizeof(q));
+            m_context->Unmap(m_panelTexVb, 0);
+            UINT stride = sizeof(PanelTexVertex), offset = 0;
+            const float blendFactor[4] = {0, 0, 0, 0};
+            if (m_panelRs) m_context->RSSetState(m_panelRs);
+            m_context->IASetInputLayout(m_panelTexLayout);
+            m_context->IASetVertexBuffers(0, 1, &m_panelTexVb, &stride, &offset);
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->OMSetDepthStencilState(m_hudDs, 0);
+            m_context->OMSetBlendState(m_hudBlend, blendFactor, 0xffffffff);
+            m_context->VSSetShader(m_panelTexVs, nullptr, 0);
+            m_context->PSSetShader(m_panelTexPs, nullptr, 0);
+            m_context->PSSetShaderResources(0, 1, &srv);
+            m_context->PSSetSamplers(0, 1, &m_panelSamp);
+            m_context->Draw(6, 0);
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            m_context->PSSetShaderResources(0, 1, &nullSrv);
+            m_context->OMSetBlendState(nullptr, blendFactor, 0xffffffff);
+        }
+        srv->Release();
+        return 0;
     }
 
     ID3D11Device*        GetD3D11Device() const { return m_device; }
@@ -1986,6 +2542,25 @@ private:
     bool                    m_hudReady     = false;
     bool                    m_panelReady   = false;
     bool                    m_resolveReady = false;
+    bool                    m_captureRequested = false;
+    bool                    m_statsValid   = false;
+    FSX_FrameStats          m_frameStats   = {};
+    char                    m_bmpPath[MAX_PATH] = {};
+    ID3D11Buffer*           m_overlayVb    = nullptr;
+    ID3D11Buffer*           m_textVb       = nullptr;
+    ID3D11ShaderResourceView* m_fontSrv    = nullptr;
+    ID3D11SamplerState*     m_textSamp     = nullptr;
+    ID3D11BlendState*       m_textBlend    = nullptr;
+    ID3D11VertexShader*     m_textVs       = nullptr;
+    ID3D11PixelShader*      m_textPs       = nullptr;
+    ID3D11InputLayout*      m_textLayout   = nullptr;
+    bool                    m_fontReady    = false;
+    float                   m_fontAdvancePx = 16.0f;
+    float                   m_fontPxHeight  = 28.0f;
+    int                     m_fontCellW    = 32;
+    int                     m_fontCellH    = 40;
+    int                     m_fontAtlasW   = 512;
+    int                     m_fontAtlasH   = 320;
 };
 
 CGraphicsDeviceD3D11* g_device = nullptr;
@@ -2080,6 +2655,41 @@ int __cdecl G2D_DrawFlightSetup(const FSX_LauncherState* ui) {
 
 int __cdecl G2D_HitTestFlightSetup(int clientX, int clientY, int* outAction) {
     return g_device ? g_device->HitTestFlightSetup(clientX, clientY, outAction) : 0;
+}
+
+int __cdecl G2D_RequestFrameCapture(void) {
+    return g_device ? g_device->RequestFrameCapture() : -1;
+}
+
+int __cdecl G2D_GetFrameStats(FSX_FrameStats* outStats) {
+    return g_device ? g_device->GetFrameStats(outStats) : -1;
+}
+
+int __cdecl G2D_RequestFrameBMP(const char* path) {
+    return g_device ? g_device->RequestFrameBMP(path) : -1;
+}
+
+int __cdecl G2D_BlitBGRA(float x, float y, float w, float h, const void* px, int sw, int sh) {
+    return g_device ? g_device->BlitBGRA(x, y, w, h, px, sw, sh) : -1;
+}
+
+int __cdecl G2D_DrawText(float px, float py, const char* text, float sizePx,
+                         float r, float g, float b, float a) {
+    return g_device ? g_device->DrawOverlayText(px, py, text, sizePx, r, g, b, a) : -1;
+}
+
+float __cdecl G2D_MeasureText(const char* text, float sizePx) {
+    return g_device ? g_device->MeasureOverlayText(text, sizePx) : 0.0f;
+}
+
+int __cdecl G2D_DrawLine2D(float x0, float y0, float x1, float y1, float width,
+                           float r, float g, float b, float a) {
+    return g_device ? g_device->DrawLine2D(x0, y0, x1, y1, width, r, g, b, a) : -1;
+}
+
+int __cdecl G2D_DrawRect2D(float x, float y, float w, float h,
+                           float r, float g, float b, float a) {
+    return g_device ? g_device->DrawRect2D(x, y, w, h, r, g, b, a) : -1;
 }
 
 } // extern "C"

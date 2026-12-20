@@ -23,3 +23,11 @@ EXPORTS
     G2D_DrawAtcWindow                   @26  NONAME
     G2D_DrawFlightSetup                 @27  NONAME
     G2D_HitTestFlightSetup              @28  NONAME
+    G2D_RequestFrameCapture             @29  NONAME
+    G2D_GetFrameStats                   @30  NONAME
+    G2D_RequestFrameBMP                 @31  NONAME
+    G2D_BlitBGRA                        @32  NONAME
+    G2D_DrawText                        @33  NONAME
+    G2D_MeasureText                     @34  NONAME
+    G2D_DrawLine2D                      @35  NONAME
+    G2D_DrawRect2D                      @36  NONAME

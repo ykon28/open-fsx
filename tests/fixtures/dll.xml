@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="Windows-1252"?>
+<SimBase.Document Type="Launch" version="1,0">
+  <Descr>Add-on loader fixture: one loadable x64 module and one bad entry.</Descr>
+  <Filename>dll.xml</Filename>
+  <Launch.Addon>
+    <Name>Addon Probe</Name>
+    <Disabled>False</Disabled>
+    <Path>addon_probe.dll</Path>
+    <DllStartName>DllStart</DllStartName>
+    <DllStopName>DllStop</DllStopName>
+    <ManualLoad>False</ManualLoad>
+  </Launch.Addon>
+  <Launch.Addon>
+    <Name>Not A Module</Name>
+    <Disabled>False</Disabled>
+    <Path>not_a_module.txt</Path>
+    <DllStartName>DllStart</DllStartName>
+  </Launch.Addon>
+</SimBase.Document>

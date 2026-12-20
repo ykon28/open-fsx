@@ -153,6 +153,7 @@ SIMCONNECTAPI SimConnect_GetLastSentPacketID(HANDLE hSimConnect, DWORD* pdwError
     return S_OK;
 }
 
+#if defined(FSX_SIMCONNECT_INSERTSTRING_BYTE) && FSX_SIMCONNECT_INSERTSTRING_BYTE
 SIMCONNECTAPI SimConnect_InsertString(BYTE* pDest, DWORD cbDest, BYTE** ppEnd,
                                       DWORD* pcbStringV, const char* pSource) {
     if (!pDest || !pSource || cbDest == 0) return E_INVALIDARG;
@@ -163,6 +164,18 @@ SIMCONNECTAPI SimConnect_InsertString(BYTE* pDest, DWORD cbDest, BYTE** ppEnd,
     if (pcbStringV) *pcbStringV = static_cast<DWORD>(len);
     return S_OK;
 }
+#else
+SIMCONNECTAPI SimConnect_InsertString(char* pDest, DWORD cbDest, void** ppEnd,
+                                      DWORD* pcbStringV, const char* pSource) {
+    if (!pDest || !pSource || cbDest == 0) return E_INVALIDARG;
+    const size_t len = strlen(pSource) + 1;
+    if (len > cbDest) return E_FAIL;
+    memcpy(pDest, pSource, len);
+    if (ppEnd) *ppEnd = pDest + len;
+    if (pcbStringV) *pcbStringV = static_cast<DWORD>(len);
+    return S_OK;
+}
+#endif
 
 SIMCONNECTAPI SimConnect_RetrieveString(SIMCONNECT_RECV* pData, DWORD cbData, void* pStringV,
                                         char** pszString, DWORD* pcbString) {
