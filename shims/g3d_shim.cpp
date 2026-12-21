@@ -159,6 +159,44 @@ float4 PS_Main(PS_IN input) : SV_TARGET {
     float nightFactor = 1.0f - dayFactor;
     float duskFactor = saturate(1.0f - abs(sun.y - 0.02f) * 6.0f);
 
+    if (texFlags.w > 6.5f) {
+        // Animated flowing river / stream water with soft feathered banks,
+        // Fresnel sky reflection, and downstream flow ripples.
+        float u = input.uv.x;
+        float bankDist = min(u, 1.0f - u);
+        float edgeAlpha = smoothstep(0.0f, 0.20f, bankDist);
+        float centerMask = smoothstep(0.05f, 0.42f, bankDist);
+
+        float t = camPos.w;
+        float2 flowUV1 = float2(wPos.x * 0.045f, wPos.z * 0.045f) + float2(0.0f, -t * 0.14f);
+        float2 flowUV2 = float2(wPos.x * 0.095f + 3.1f, wPos.z * 0.095f - 1.7f) + float2(t * 0.04f, -t * 0.22f);
+        float n1 = noise2D(flowUV1);
+        float n2 = noise2D(flowUV2);
+        float ripple = (n1 * 0.6f + n2 * 0.4f) - 0.5f;
+
+        // Perturbed upward water normal for subtle Fresnel & sun glint
+        float3 wn = normalize(float3(ripple * 0.24f, 1.0f, (n2 - 0.5f) * 0.24f));
+        float ndotv = saturate(dot(wn, -viewDir));
+        float fresnel = 0.08f + 0.72f * pow(max(1.0f - ndotv, 0.0f), 3.5f);
+
+        float3 skyZenith  = lerp(float3(0.02f, 0.03f, 0.06f), float3(0.18f, 0.36f, 0.64f), dayFactor);
+        float3 skyHorizon = lerp(float3(0.05f, 0.06f, 0.09f), float3(0.60f, 0.72f, 0.85f), dayFactor);
+        skyHorizon = lerp(skyHorizon, float3(0.90f, 0.58f, 0.38f), duskFactor * 0.45f);
+        float3 reflDir = reflect(viewDir, wn);
+        float3 skyRefl = lerp(skyHorizon, skyZenith, pow(max(saturate(reflDir.y), 1e-4f), 0.7f));
+
+        float3 shallowCol = float3(0.16f, 0.30f, 0.32f) * lerp(0.14f, 1.0f, dayFactor);
+        float3 deepCol    = float3(0.06f, 0.19f, 0.31f) * lerp(0.12f, 1.0f, dayFactor);
+        float3 baseCol    = lerp(shallowCol, deepCol, centerMask);
+
+        float3 halfV = normalize(sun - viewDir);
+        float spec = pow(max(saturate(dot(wn, halfV)), 1e-4f), 90.0f) * dayFactor * 0.65f;
+        float foam = smoothstep(0.24f, 0.38f, ripple) * (1.0f - centerMask * 0.5f) * 0.18f * dayFactor;
+
+        float3 waterCol = lerp(baseCol, skyRefl, fresnel * 0.65f) + float3(1.0f, 0.96f, 0.88f) * spec + float3(0.75f, 0.84f, 0.90f) * foam;
+        waterCol = lerp(waterCol, fogColor.rgb, input.fog);
+        return float4(waterCol, edgeAlpha * (0.72f + 0.24f * centerMask));
+    }
     if (texFlags.w > 5.5f) {
         // FSX RainA.bmp / SnowA.bmp scrolling precipitation cylinder
         float2 puv = float2(input.uv.x, input.uv.y - camPos.w * texFlags.y);
@@ -863,6 +901,7 @@ constexpr UINT              kMaxAgnBldgVerts = 1572864;
 std::unordered_map<std::string, std::vector<VertexPosColor>> g_vecStrips;
 ID3D11Buffer*                g_vecVb = nullptr;
 std::vector<AgnTexBucketGpu> g_vecDrawList;
+std::vector<bool>            g_vecIsWater;
 bool                         g_vecDirty = false;
 constexpr UINT               kMaxVecVerts = 524288;
 
@@ -3385,43 +3424,134 @@ void __cdecl G3D_AddAirportBackground(const float* xzPairs, int count, float alt
 
 void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMeters, const char* texName, float yBias) {
     if (!xzPairs || ptCount < 2 || widthMeters <= 0.1f) return;
-    std::string tkey = (texName && *texName) ? ("Scenery\\World\\Texture\\" + std::string(texName)) : "Scenery\\World\\Texture\\hiway_2_lane_asphalt_su.bmp";
+    std::string rawTex = (texName && *texName) ? std::string(texName) : std::string();
+    std::string lowTex = rawTex;
+    for (char& ch : lowTex) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+    const bool isRiver = (lowTex.find("river") != std::string::npos ||
+                          lowTex.find("stream") != std::string::npos ||
+                          lowTex.find("water") != std::string::npos);
+
+    std::string tkey = isRiver
+        ? "__river_water__"
+        : (!rawTex.empty() ? ("Scenery\\World\\Texture\\" + rawTex)
+                           : "Scenery\\World\\Texture\\hiway_2_lane_asphalt_su.bmp");
     auto& dst = g_vecStrips[tkey];
-    float halfW = widthMeters * 0.5f;
-    float bias = (yBias > 0.01f) ? yBias : 0.28f;
-    float accDist = 0.0f;
 
-    for (int i = 0; i + 1 < ptCount; ++i) {
-        float x0 = xzPairs[i * 2], z0 = xzPairs[i * 2 + 1];
-        float x1 = xzPairs[(i + 1) * 2], z1 = xzPairs[(i + 1) * 2 + 1];
-        float dx = x1 - x0, dz = z1 - z0;
-        float len = sqrtf(dx * dx + dz * dz);
-        if (len < 0.5f) continue;
+    float useWidth = isRiver ? ((widthMeters * 1.15f > 16.0f) ? widthMeters * 1.15f : 16.0f) : widthMeters;
+    float halfW = useWidth * 0.5f;
+    float bias = isRiver ? 0.16f : ((yBias > 0.01f) ? (yBias + 0.22f) : 0.45f);
 
-        float nx = (-dz / len) * halfW;
-        float nz = ( dx / len) * halfW;
-        int steps = static_cast<int>(ceilf(len / 45.0f));
-        if (steps < 1) steps = 1; else if (steps > 32) steps = 32;
-        float segStep = len / static_cast<float>(steps);
-
-        for (int s = 0; s < steps; ++s) {
-            if (dst.size() + 6 > kMaxVecVerts) break;
-            float t0 = static_cast<float>(s) / static_cast<float>(steps);
-            float t1 = static_cast<float>(s + 1) / static_cast<float>(steps);
-            float ax = x0 + dx * t0, az = z0 + dz * t0;
-            float bx = x0 + dx * t1, bz = z0 + dz * t1;
-            float ya = terrain_height(ax, az) + bias;
-            float yb = terrain_height(bx, bz) + bias;
-            float v0 = (accDist + static_cast<float>(s) * segStep) / widthMeters;
-            float v1 = (accDist + static_cast<float>(s + 1) * segStep) / widthMeters;
-            VertexPosColor p0 = {ax - nx, ya, az - nz, 0.96f, 0.96f, 0.96f, 1.0f, 0.0f, v0, 0,0,0,0};
-            VertexPosColor p1 = {ax + nx, ya, az + nz, 0.96f, 0.96f, 0.96f, 1.0f, 1.0f, v0, 0,0,0,0};
-            VertexPosColor p2 = {bx + nx, yb, bz + nz, 0.96f, 0.96f, 0.96f, 1.0f, 1.0f, v1, 0,0,0,0};
-            VertexPosColor p3 = {bx - nx, yb, bz - nz, 0.96f, 0.96f, 0.96f, 1.0f, 0.0f, v1, 0,0,0,0};
-            dst.push_back(p0); dst.push_back(p2); dst.push_back(p1);
-            dst.push_back(p0); dst.push_back(p3); dst.push_back(p2);
+    struct P2 { float x, z; };
+    std::vector<P2> pts;
+    pts.reserve(static_cast<size_t>(ptCount));
+    for (int i = 0; i < ptCount; ++i) {
+        P2 p = {xzPairs[i * 2], xzPairs[i * 2 + 1]};
+        if (!pts.empty()) {
+            float dx = p.x - pts.back().x, dz = p.z - pts.back().z;
+            if (dx * dx + dz * dz < 1.0f) continue;
         }
-        accDist += len;
+        pts.push_back(p);
+    }
+    if (pts.size() < 2) return;
+
+    // Smooth sharp bends on rivers with 2 passes of Chaikin corner-cutting (endpoints pinned).
+    if (isRiver && pts.size() >= 3) {
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<P2> sm;
+            sm.reserve(pts.size() * 2);
+            sm.push_back(pts.front());
+            for (size_t i = 0; i + 1 < pts.size(); ++i) {
+                P2 a = pts[i], b = pts[i + 1];
+                sm.push_back({a.x * 0.75f + b.x * 0.25f, a.z * 0.75f + b.z * 0.25f});
+                sm.push_back({a.x * 0.25f + b.x * 0.75f, a.z * 0.25f + b.z * 0.75f});
+            }
+            sm.push_back(pts.back());
+            pts.swap(sm);
+        }
+    }
+
+    // Subdivide long spans so ribbons hug terrain smoothly without floating or sinking.
+    std::vector<P2> sub;
+    sub.reserve(pts.size() * 2);
+    sub.push_back(pts.front());
+    const float maxSeg = isRiver ? 35.0f : 45.0f;
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        P2 a = pts[i], b = pts[i + 1];
+        float dx = b.x - a.x, dz = b.z - a.z;
+        float len = sqrtf(dx * dx + dz * dz);
+        int steps = static_cast<int>(ceilf(len / maxSeg));
+        if (steps < 1) steps = 1; else if (steps > 24) steps = 24;
+        for (int s = 1; s <= steps; ++s) {
+            float t = static_cast<float>(s) / static_cast<float>(steps);
+            sub.push_back({a.x + dx * t, a.z + dz * t});
+        }
+    }
+    if (sub.size() < 2) return;
+
+    // Build continuous mitered ribbon (zero cracks/notches at bends!).
+    const size_t n = sub.size();
+    std::vector<float> yVals(n);
+    std::vector<float> cumDist(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        yVals[i] = terrain_height(sub[i].x, sub[i].z) + bias;
+        if (i > 0) {
+            float dx = sub[i].x - sub[i - 1].x, dz = sub[i].z - sub[i - 1].z;
+            cumDist[i] = cumDist[i - 1] + sqrtf(dx * dx + dz * dz);
+        }
+    }
+    if (isRiver && n >= 3) {
+        std::vector<float> ys = yVals;
+        for (size_t i = 1; i + 1 < n; ++i) {
+            ys[i] = yVals[i - 1] * 0.25f + yVals[i] * 0.50f + yVals[i + 1] * 0.25f;
+        }
+        yVals.swap(ys);
+    }
+
+    std::vector<P2> leftEdge(n), rightEdge(n);
+    for (size_t i = 0; i < n; ++i) {
+        float nx0 = 0.0f, nz0 = 0.0f, nx1 = 0.0f, nz1 = 0.0f;
+        bool has0 = false, has1 = false;
+        if (i > 0) {
+            float dx = sub[i].x - sub[i - 1].x, dz = sub[i].z - sub[i - 1].z;
+            float l = sqrtf(dx * dx + dz * dz);
+            if (l > 1e-3f) { nx0 = -dz / l; nz0 = dx / l; has0 = true; }
+        }
+        if (i + 1 < n) {
+            float dx = sub[i + 1].x - sub[i].x, dz = sub[i + 1].z - sub[i].z;
+            float l = sqrtf(dx * dx + dz * dz);
+            if (l > 1e-3f) { nx1 = -dz / l; nz1 = dx / l; has1 = true; }
+        }
+        float mx = 0.0f, mz = 1.0f;
+        float miterLen = halfW;
+        if (has0 && has1) {
+            mx = nx0 + nx1;
+            mz = nz0 + nz1;
+            float ml = sqrtf(mx * mx + mz * mz);
+            if (ml > 1e-3f) {
+                mx /= ml; mz /= ml;
+                float denom = mx * nx1 + mz * nz1;
+                if (denom < 0.5f) denom = 0.5f;
+                miterLen = halfW / denom;
+                if (miterLen > halfW * 2.0f) miterLen = halfW * 2.0f;
+            } else {
+                mx = nx1; mz = nz1;
+            }
+        } else if (has0) { mx = nx0; mz = nz0; }
+        else if (has1)   { mx = nx1; mz = nz1; }
+        leftEdge[i]  = {sub[i].x - mx * miterLen, sub[i].z - mz * miterLen};
+        rightEdge[i] = {sub[i].x + mx * miterLen, sub[i].z + mz * miterLen};
+    }
+
+    for (size_t i = 0; i + 1 < n; ++i) {
+        if (dst.size() + 6 > kMaxVecVerts) break;
+        float v0 = cumDist[i] / useWidth;
+        float v1 = cumDist[i + 1] / useWidth;
+        VertexPosColor p0 = {leftEdge[i].x,      yVals[i],     leftEdge[i].z,      0.96f, 0.96f, 0.96f, 1.0f, 0.0f, v0, 0,0,0,0};
+        VertexPosColor p1 = {rightEdge[i].x,     yVals[i],     rightEdge[i].z,     0.96f, 0.96f, 0.96f, 1.0f, 1.0f, v0, 0,0,0,0};
+        VertexPosColor p2 = {rightEdge[i + 1].x, yVals[i + 1], rightEdge[i + 1].z, 0.96f, 0.96f, 0.96f, 1.0f, 1.0f, v1, 0,0,0,0};
+        VertexPosColor p3 = {leftEdge[i + 1].x,  yVals[i + 1], leftEdge[i + 1].z,  0.96f, 0.96f, 0.96f, 1.0f, 0.0f, v1, 0,0,0,0};
+        dst.push_back(p0); dst.push_back(p2); dst.push_back(p1);
+        dst.push_back(p0); dst.push_back(p3); dst.push_back(p2);
     }
     g_vecDirty = true;
 }
@@ -5389,10 +5519,11 @@ int __cdecl G3D_RenderFrame(void) {
         if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
     }
 
-    // Bucket 0c: FSX CVX Vector Roads, Highways, Railroads & Streams
+    // Bucket 0c: FSX CVX Vector Roads, Highways, Railroads & Animated Streams
     if (!g_vecStrips.empty() && g_vecVb) {
         if (g_vecDirty) {
             g_vecDrawList.clear();
+            g_vecIsWater.clear();
             std::vector<VertexPosColor> flatVec;
             for (const auto& kv : g_vecStrips) {
                 if (kv.second.empty()) continue;
@@ -5402,9 +5533,11 @@ int __cdecl G3D_RenderFrame(void) {
                 if (take > avail) take = avail;
                 if (take == 0) break;
                 flatVec.insert(flatVec.end(), kv.second.begin(), kv.second.begin() + take);
-                ID3D11ShaderResourceView* srv = load_scenery_tex_cached(kv.first.c_str(), nullptr);
-                if (!srv) srv = g_roadTexSrv;
+                bool isRiver = (kv.first == "__river_water__");
+                ID3D11ShaderResourceView* srv = isRiver ? nullptr : load_scenery_tex_cached(kv.first.c_str(), nullptr);
+                if (!isRiver && !srv) srv = g_roadTexSrv;
                 g_vecDrawList.push_back({srv, startV, take});
+                g_vecIsWater.push_back(isRiver);
             }
             if (!flatVec.empty()) {
                 D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -5416,14 +5549,34 @@ int __cdecl G3D_RenderFrame(void) {
             g_vecDirty = false;
         }
         if (!g_vecDrawList.empty()) {
-            if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
             g_ctx->IASetVertexBuffers(0, 1, &g_vecVb, &stride, &offset);
-            for (const auto& b : g_vecDrawList) {
-                fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
-                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
-                if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
-                g_ctx->Draw(b.vertexCount, b.startVertex);
-                ++g_bucketDraws[BUCKET_TERRAIN];
+            // Pass 0: rivers/streams first (lower height & depth-write OFF).
+            // Pass 1: roads/railroads on top with stronger depth bias so crossings never flicker.
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool wantRiver = (pass == 0);
+                if (wantRiver) {
+                    if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
+                    if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                    if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+                } else {
+                    if (g_rsRunway) g_ctx->RSSetState(g_rsRunway);
+                }
+                for (size_t bi = 0; bi < g_vecDrawList.size(); ++bi) {
+                    const bool isRiver = (bi < g_vecIsWater.size() && g_vecIsWater[bi]);
+                    if (isRiver != wantRiver) continue;
+                    const auto& b = g_vecDrawList[bi];
+                    fc.texFlags = wantRiver
+                        ? XMFLOAT4(0.0f, 0.0f, 0.0f, 7.0f)
+                        : XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                    if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                    g_ctx->Draw(b.vertexCount, b.startVertex);
+                    ++g_bucketDraws[BUCKET_TERRAIN];
+                }
+                if (wantRiver) {
+                    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                    if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+                }
             }
         }
     }
@@ -6220,7 +6373,12 @@ int __cdecl G3D_RenderFrame(void) {
             evalVcNode(evalVcNode, 0, XMMatrixIdentity());
         }
 
-        XMMATRIX projVc = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, 16.0f / 9.0f, 0.05f, 25.0f);
+        // Camera-relative VC rendering eliminates 32-bit float jitter/shaking when
+        // the aircraft is far from the world origin (avoids translating +X and back -X).
+        XMMATRIX mdlRotOnly = XMMatrixRotationRollPitchYaw(-g_mdlPitch * kDegToRad, g_mdlHeading * kDegToRad, -g_mdlBank * kDegToRad);
+        XMVECTOR vcEyeLocal = XMVector3TransformNormal(XMVectorSet(g_vcEyeX, g_vcEyeY, g_vcEyeZ, 1.0f), mdlRotOnly);
+        XMMATRIX viewVc     = XMMatrixLookToLH(vcEyeLocal, fwd, up);
+        XMMATRIX projVc     = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, 16.0f / 9.0f, 0.05f, 25.0f);
         g_ctx->IASetInputLayout(g_layout);
         g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g_ctx->VSSetShader(g_vs, nullptr, 0);
@@ -6248,8 +6406,8 @@ int __cdecl G3D_RenderFrame(void) {
                     }
                     if (!show) continue;
                     XMMATRIX nm = (b.nodeIdx < g_vcNodeMats.size()) ? g_vcNodeMats[b.nodeIdx] : XMMatrixIdentity();
-                    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(nm * mdlWorld * view * projVc));
-                    XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(nm * mdlWorld));
+                    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(nm * mdlRotOnly * viewVc * projVc));
+                    XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(nm * mdlRotOnly));
                     fc.fogColor.w = 1e9f;
                     fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
