@@ -106,6 +106,12 @@ add_library(livingwater SHARED
 )
 set_target_properties(livingwater PROPERTIES PREFIX "" OUTPUT_NAME "livingwater")
 
+add_library(visualfx SHARED
+    shims/visualfx_shim.cpp
+    shims/visualfx_shim.def
+)
+set_target_properties(visualfx PROPERTIES PREFIX "" OUTPUT_NAME "visualfx")
+
 # ---------------------------------------------------------------------------
 # Optional FSX-compatible SDK (Prepar3D 1.4 SDK, or the FSX SDK shipped inside
 # the game install). Either one supplies gauges.h for panels.dll and
@@ -229,7 +235,7 @@ add_executable(fsx_host_stub WIN32
     fsx_gauge_bridge.cpp
     fsx_gauge_render.cpp
 )
-add_dependencies(fsx_host_stub API simscheduler g2d g3d terrain sim1 weather sound livingwater)
+add_dependencies(fsx_host_stub API simscheduler g2d g3d terrain sim1 weather sound livingwater visualfx)
 target_link_libraries(fsx_host_stub PRIVATE ws2_32)
 if(TARGET panels)
     add_dependencies(fsx_host_stub panels)
@@ -297,6 +303,12 @@ add_executable(livingwater_test
 )
 add_dependencies(livingwater_test livingwater)
 add_test(NAME livingwater_test COMMAND livingwater_test)
+
+add_executable(visualfx_test
+    tests/visualfx_test.cpp
+)
+add_dependencies(visualfx_test visualfx)
+add_test(NAME visualfx_test COMMAND visualfx_test)
 
 if(TARGET panels)
     add_executable(panels_gauge_test
@@ -400,5 +412,15 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             COMMAND cmd /c "${GAUGE32_SCRIPT}"
             COMMENT "Building 32-bit gauge surrogate")
         add_dependencies(fsx_host_stub gauge_host32)
+
+        if(GAUGES_SDK_INC)
+            add_executable(gauge_bridge_test
+                tests/gauge_bridge_test.cpp
+                fsx_gauge_bridge.cpp
+                fsx_gauge_render.cpp
+            )
+            add_dependencies(gauge_bridge_test gauge_host32)
+            add_test(NAME gauge_bridge_test COMMAND gauge_bridge_test)
+        endif()
     endif()
 endif()

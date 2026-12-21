@@ -1605,7 +1605,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 if (!ac.panelDayPath[0] || GetFileAttributesA(ac.panelDayPath) == INVALID_FILE_ATTRIBUTES) {
                     fsx_path(ac.panelDayPath, sizeof(ac.panelDayPath), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background.bmp");
                 }
-                fsx_path(ac.panelNightPath, sizeof(ac.panelNightPath), "SimObjects\\Airplanes\\C172\\panel\\cessna_172_background_night.bmp");
+                char pNightFile[128] = {};
+                if (!readIniVal(pCfg, "Window00", "file_1024_night", pNightFile, sizeof(pNightFile))) {
+                    readIniVal(pCfg, "Window00", "file_night", pNightFile, sizeof(pNightFile));
+                }
+                if (pNightFile[0]) {
+                    _snprintf_s(ac.panelNightPath, sizeof(ac.panelNightPath), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s\\panel\\%s", g_fsxRoot, fd.cFileName, pNightFile);
+                } else if (pFile[0]) {
+                    // Try <stem>_night<ext> next to the aircraft's own day panel bitmap.
+                    const char* dot = strrchr(pFile, '.');
+                    if (dot && dot != pFile) {
+                        size_t stemLen = static_cast<size_t>(dot - pFile);
+                        char nn[160] = {};
+                        _snprintf_s(nn, sizeof(nn), _TRUNCATE, "%.*s_night%s",
+                                    static_cast<int>(stemLen), pFile, dot);
+                        _snprintf_s(ac.panelNightPath, sizeof(ac.panelNightPath), _TRUNCATE,
+                                    "%s\\SimObjects\\Airplanes\\%s\\panel\\%s", g_fsxRoot, fd.cFileName, nn);
+                    }
+                }
+                if (!ac.panelNightPath[0] || GetFileAttributesA(ac.panelNightPath) == INVALID_FILE_ATTRIBUTES) {
+                    // Never swap another aircraft's cockpit to a C172 night panel; fall back to its own day panel.
+                    _snprintf_s(ac.panelNightPath, sizeof(ac.panelNightPath), _TRUNCATE, "%s", ac.panelDayPath);
+                }
                 if (GetFileAttributesA(ac.extMdlPath) != INVALID_FILE_ATTRIBUTES) {
                     aircraftList.push_back(ac);
                 }

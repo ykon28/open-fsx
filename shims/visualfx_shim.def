@@ -1,0 +1,10 @@
+; Ordinal-compatible module definition for clean-room visualfx.dll (particles)
+LIBRARY visualfx
+EXPORTS
+    VFX_Init            @1   NONAME
+    VFX_Deinit          @2   NONAME
+    VFX_Spawn           @3   NONAME
+    VFX_Emit            @4   NONAME
+    VFX_Tick            @5   NONAME
+    VFX_Count           @6   NONAME
+    VFX_Get             @7   NONAME

@@ -1876,11 +1876,31 @@ int __cdecl Terrain_GetMDLByGUID(const char* fsxRoot, const uint8_t guid[16],
     if (fsxRoot && *fsxRoot && g_globalMdlIndexedRoot != fsxRoot) {
         g_globalMdlIndex.clear();
         char sDir[MAX_PATH] = {}, tDir[MAX_PATH] = {};
-        const char* const kLibPacks[] = { "Global", "BASE", "EURW", "EURE" };
+        const char* const kLibPacks[] = {
+            "Global", "BASE",
+            "EURW", "EURE",
+            "NAMW", "NAMC", "NAME",
+            "ASIA", "OCEN", "AFRI", "SAME", "AUST"
+        };
         for (const char* pack : kLibPacks) {
             _snprintf_s(sDir, sizeof(sDir), _TRUNCATE, "%s\\Scenery\\%s\\scenery", fsxRoot, pack);
             _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Scenery\\%s\\Texture\\", fsxRoot, pack);
             index_mdl_bgls_in_dir(sDir, tDir);
+        }
+        // Dynamically index every hero city pack (Berlin, LasVegas, Rio, StMaarten, Istanbul, etc.)
+        char citiesGlob[MAX_PATH] = {};
+        _snprintf_s(citiesGlob, sizeof(citiesGlob), _TRUNCATE, "%s\\Scenery\\Cities\\*", fsxRoot);
+        WIN32_FIND_DATAA cfd = {};
+        HANDLE hCities = FindFirstFileA(citiesGlob, &cfd);
+        if (hCities != INVALID_HANDLE_VALUE) {
+            do {
+                if ((cfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+                if (cfd.cFileName[0] == '.') continue;
+                _snprintf_s(sDir, sizeof(sDir), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\scenery", fsxRoot, cfd.cFileName);
+                _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\Texture\\", fsxRoot, cfd.cFileName);
+                index_mdl_bgls_in_dir(sDir, tDir);
+            } while (FindNextFileA(hCities, &cfd));
+            FindClose(hCities);
         }
         g_globalMdlIndexedRoot = fsxRoot;
     }

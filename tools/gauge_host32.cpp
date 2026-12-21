@@ -12,6 +12,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "gauges.h"
 
 namespace {
@@ -37,7 +43,226 @@ struct GaugeCanvasBlock {
     // BGRA pixels follow this header.
 };
 
-PANELS g_panels;          // ABI-exact by construction (SDK layout)
+struct NamedVarEntry {
+    std::string name;
+    FLOAT64 value = 0.0;
+};
+
+std::vector<NamedVarEntry> g_namedVars;
+std::map<std::string, ID> g_namedVarIndex;
+std::set<UINT32> g_visiblePanels;
+std::map<std::string, IPanelCCallback*> g_cCallbacks;
+std::map<std::string, FLAGS32> g_gaugeFlags;
+std::vector<std::pair<GAUGE_KEY_EVENT_HANDLER, PVOID>> g_keyHandlers;
+double g_liveValue = 0.0;
+
+void FSAPI gh_nop(void) {}
+
+BOOL FSAPI gh_is_panel_window_visible_ident(UINT32 panel_id) {
+    return g_visiblePanels.count(panel_id) ? TRUE : FALSE;
+}
+
+BOOL FSAPI gh_panel_window_open_ident(UINT32 panel_id) {
+    g_visiblePanels.insert(panel_id);
+    return TRUE;
+}
+
+BOOL FSAPI gh_panel_window_close_ident(UINT32 panel_id) {
+    g_visiblePanels.erase(panel_id);
+    return TRUE;
+}
+
+BOOL FSAPI gh_panel_window_toggle(UINT32 panel_id) {
+    if (g_visiblePanels.count(panel_id)) {
+        g_visiblePanels.erase(panel_id);
+        return FALSE;
+    }
+    g_visiblePanels.insert(panel_id);
+    return TRUE;
+}
+
+ERR FSAPI gh_trigger_key_event(ID32 event_id, UINT32 value) {
+    for (const auto& h : g_keyHandlers) {
+        if (h.first) h.first(event_id, value, h.second);
+    }
+    return 0;
+}
+
+void FSAPI gh_send_key_event(ID32 event_id, UINT32 value) {
+    gh_trigger_key_event(event_id, value);
+}
+
+void FSAPI gh_register_key_event_handler(GAUGE_KEY_EVENT_HANDLER handler, PVOID userdata) {
+    if (!handler) return;
+    g_keyHandlers.emplace_back(handler, userdata);
+}
+
+void FSAPI gh_unregister_key_event_handler(GAUGE_KEY_EVENT_HANDLER handler, PVOID userdata) {
+    for (auto it = g_keyHandlers.begin(); it != g_keyHandlers.end();) {
+        if (it->first == handler && it->second == userdata) it = g_keyHandlers.erase(it);
+        else ++it;
+    }
+}
+
+ID FSAPI gh_check_named_variable(PCSTRINGZ name) {
+    if (!name) return -1;
+    auto it = g_namedVarIndex.find(name);
+    return (it != g_namedVarIndex.end()) ? it->second : -1;
+}
+
+ID FSAPI gh_register_named_variable(PCSTRINGZ name) {
+    if (!name) return -1;
+    auto it = g_namedVarIndex.find(name);
+    if (it != g_namedVarIndex.end()) return it->second;
+    ID id = static_cast<ID>(g_namedVars.size());
+    g_namedVars.push_back(NamedVarEntry{name, 0.0});
+    g_namedVarIndex[name] = id;
+    return id;
+}
+
+FLOAT64 FSAPI gh_get_named_variable_value(ID id) {
+    if (id < 0 || static_cast<size_t>(id) >= g_namedVars.size()) return 0.0;
+    return g_namedVars[static_cast<size_t>(id)].value;
+}
+
+FLOAT64 FSAPI gh_get_named_variable_typed_value(ID id, ENUM units) {
+    (void)units;
+    return gh_get_named_variable_value(id);
+}
+
+void FSAPI gh_set_named_variable_value(ID id, FLOAT64 value) {
+    if (id < 0 || static_cast<size_t>(id) >= g_namedVars.size()) return;
+    g_namedVars[static_cast<size_t>(id)].value = value;
+}
+
+void FSAPI gh_set_named_variable_typed_value(ID id, FLOAT64 value, ENUM units) {
+    (void)units;
+    gh_set_named_variable_value(id, value);
+}
+
+PCSTRINGZ FSAPI gh_get_name_of_named_variable(ID id) {
+    if (id < 0 || static_cast<size_t>(id) >= g_namedVars.size()) return nullptr;
+    return g_namedVars[static_cast<size_t>(id)].name.c_str();
+}
+
+void FSAPI gh_unregister_all_named_vars(void) {
+    g_namedVars.clear();
+    g_namedVarIndex.clear();
+}
+
+void FSAPI gh_set_gauge_flags(PCSTRINGZ name, FLAGS32 newflags) {
+    if (name) g_gaugeFlags[name] = newflags;
+}
+
+FLAGS32 FSAPI gh_get_gauge_flags(PCSTRINGZ name) {
+    if (!name) return 0;
+    auto it = g_gaugeFlags.find(name);
+    return (it != g_gaugeFlags.end()) ? it->second : 0;
+}
+
+ENUM FSAPI gh_get_units_enum(PCSTRINGZ unitname) {
+    if (!unitname) return 0;
+    if (_stricmp(unitname, "knots") == 0) return 1;
+    if (_stricmp(unitname, "feet") == 0) return 2;
+    if (_stricmp(unitname, "rpm") == 0) return 3;
+    if (_stricmp(unitname, "degrees") == 0) return 4;
+    if (_stricmp(unitname, "number") == 0) return 5;
+    if (_stricmp(unitname, "percent") == 0) return 6;
+    if (_stricmp(unitname, "bool") == 0) return 7;
+    return 0;
+}
+
+ENUM FSAPI gh_get_aircraft_var_enum(PCSTRINGZ simvar) {
+    if (!simvar) return 0;
+    if (_stricmp(simvar, "AIRSPEED INDICATED") == 0) return 1;
+    if (_stricmp(simvar, "INDICATED ALTITUDE") == 0) return 2;
+    if (_stricmp(simvar, "PLANE HEADING DEGREES MAGNETIC") == 0) return 3;
+    if (_stricmp(simvar, "GENERAL ENG RPM") == 0) return 4;
+    return 0;
+}
+
+FLOAT64 FSAPI gh_aircraft_varget(ENUM simvar, ENUM units, SINT32 index) {
+    (void)units; (void)index;
+    switch (simvar) {
+    case 1:  return g_liveValue * 160.0;
+    case 2:  return g_liveValue * 10000.0;
+    case 3:  return g_liveValue * 360.0;
+    case 4:  return g_liveValue * 2700.0;
+    default: return 0.0;
+    }
+}
+
+BOOL FSAPI gh_panel_register_c_callback(PCSTRINGZ name, IPanelCCallback* pcallback) {
+    if (!name) return FALSE;
+    g_cCallbacks[name] = pcallback;
+    return TRUE;
+}
+
+IPanelCCallback* FSAPI gh_panel_get_registered_c_callback(PCSTRINGZ name) {
+    if (!name) return nullptr;
+    auto it = g_cCallbacks.find(name);
+    return (it != g_cCallbacks.end()) ? it->second : nullptr;
+}
+
+bool FSAPI gh_is_master(void) {
+    return true;
+}
+
+PANELS g_panels = {
+    0,                                      // ModuleID
+    gh_nop,                                 // ModuleInit
+    gh_nop,                                 // ModuleDeinit
+    0,                                      // ModuleFlags
+    0,                                      // ModulePriority
+    FS9LINK_VERSION,                        // ModuleVersion
+    nullptr, nullptr, nullptr, nullptr, nullptr, // reserved1..5
+    gh_is_panel_window_visible_ident,       // is_panel_window_visible_ident
+    nullptr,                                // tooltip_units_getset
+    nullptr, nullptr, nullptr, nullptr, nullptr, // reserved7..11
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, // reserved12..17
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, // element_list_*
+    nullptr, nullptr, nullptr,              // mouse_list_*
+    gh_panel_window_toggle,                 // panel_window_toggle
+    gh_trigger_key_event,                   // trigger_key_event
+    nullptr, nullptr, nullptr, nullptr, nullptr, // var_by_name / module_var
+    gh_unregister_all_named_vars,           // unregister_all_named_vars
+    nullptr, nullptr,                       // reserved18..19
+    gh_panel_window_close_ident,            // panel_window_close_ident
+    gh_panel_window_open_ident,             // panel_window_open_ident
+    nullptr, nullptr,                       // toggle_hud_*
+    nullptr, nullptr,                       // radio_stack_*
+    gh_check_named_variable,                // check_named_variable
+    gh_register_named_variable,             // register_named_variable
+    gh_get_named_variable_value,            // get_named_variable_value
+    gh_get_named_variable_typed_value,      // get_named_variable_typed_value
+    gh_set_named_variable_value,            // set_named_variable_value
+    gh_set_named_variable_typed_value,      // set_named_variable_typed_value
+    nullptr, nullptr,                       // reserved26..27
+    gh_get_name_of_named_variable,          // get_name_of_named_variable
+    nullptr,                                // reserved29
+    nullptr,                                // panel_resource_string_get
+    nullptr,                                // panel_window_toggle_menu_id
+    nullptr, nullptr,                       // reserved30..31
+    nullptr,                                // element_use_color
+    gh_set_gauge_flags,                     // set_gauge_flags
+    gh_get_gauge_flags,                     // get_gauge_flags
+    nullptr,                                // gauge_calculator_code_precompile
+    nullptr,                                // execute_calculator_code
+    nullptr,                                // format_calculator_string
+    nullptr, nullptr,                       // reserved32..33
+    gh_get_units_enum,                      // get_units_enum
+    gh_get_aircraft_var_enum,               // get_aircraft_var_enum
+    gh_aircraft_varget,                     // aircraft_varget
+    gh_panel_register_c_callback,           // panel_register_c_callback
+    gh_panel_get_registered_c_callback,     // panel_get_registered_c_callback
+    nullptr,                                // panel_get_aircraft_c_callback
+    gh_send_key_event,                      // send_key_event
+    gh_register_key_event_handler,          // register_key_event_handler
+    gh_unregister_key_event_handler,        // unregister_key_event_handler
+    nullptr, nullptr,                       // reserved34..35
+    nullptr,                                // process_shared_event_out
+    gh_is_master                            // is_master
+};
 
 // Counts the image's PE export directory so the report reflects the file.
 bool readExportCount(const char* path, int* count) {
@@ -232,6 +457,7 @@ int main(int argc, char** argv) {
     LONG lastAck = block->ackSeq;
     while (block->quit == 0) {
         if (block->seq != lastAck) {
+            g_liveValue = block->value;
             if (block->legacyDispatch && g_gaugeCount > 0) {
                 for (int i = 0; i < g_gaugeCount; ++i) {
                     GAUGEHDR* g = g_gauges[i].header;

@@ -732,6 +732,7 @@ constexpr UINT              kMaxApBgVerts = 16384;
 
 float g_mdlX = 0.0f, g_mdlY = 18.5f, g_mdlZ = 0.0f;
 float g_mdlMinY = -1.35f;
+float g_mdlRadius = 5.5f;
 float g_mdlPitch = 0.0f, g_mdlBank = 0.0f, g_mdlHeading = 0.0f;
 bool  g_chaseCam = true;
 int   g_cockpitMode = 0; // 0 = Chase, 1 = 3D Virtual Cockpit, 2 = 2D Cockpit
@@ -903,6 +904,12 @@ ID3D11Buffer*                g_vecVb = nullptr;
 std::vector<AgnTexBucketGpu> g_vecDrawList;
 std::vector<bool>            g_vecIsWater;
 bool                         g_vecDirty = false;
+struct RiverSeg {
+    float x0, z0, x1, z1, pad;
+    float minX, maxX, minZ, maxZ;
+};
+std::mutex                   g_riverSegMtx;
+std::vector<RiverSeg>        g_riverSegs;
 constexpr UINT               kMaxVecVerts = 524288;
 
 struct ChunkBuildResult {
@@ -1490,17 +1497,22 @@ int __cdecl G3D_Init(void) {
 
     {
         D3D11_TEXTURE2D_DESC wmd = {};
-        wmd.Width = 512;
-        wmd.Height = 512;
-        wmd.MipLevels = 1;
+        wmd.Width = 1024;
+        wmd.Height = 1024;
+        wmd.MipLevels = 0; // Full mipmap chain for clean distant coastlines
         wmd.ArraySize = 1;
         wmd.Format = DXGI_FORMAT_R8_UNORM;
         wmd.SampleDesc.Count = 1;
-        wmd.Usage = D3D11_USAGE_DYNAMIC;
-        wmd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        wmd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        wmd.Usage = D3D11_USAGE_DEFAULT;
+        wmd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        wmd.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         if (SUCCEEDED(g_dev->CreateTexture2D(&wmd, nullptr, &g_waterMaskTex)) && g_waterMaskTex) {
-            g_dev->CreateShaderResourceView(g_waterMaskTex, nullptr, &g_waterMaskSrv);
+            D3D11_SHADER_RESOURCE_VIEW_DESC wsd = {};
+            wsd.Format = wmd.Format;
+            wsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            wsd.Texture2D.MipLevels = static_cast<UINT>(-1);
+            wsd.Texture2D.MostDetailedMip = 0;
+            g_dev->CreateShaderResourceView(g_waterMaskTex, &wsd, &g_waterMaskSrv);
         }
     }
 
@@ -1705,6 +1717,10 @@ void __cdecl G3D_Deinit(void) {
     g_pTerrExclAgn = nullptr;
     g_pTerrRegClass = nullptr;
     g_vecStrips.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_riverSegMtx);
+        g_riverSegs.clear();
+    }
     g_vecDrawList.clear();
     g_agnTreeDrawList.clear();
     g_agnBldgDrawList.clear();
@@ -2438,7 +2454,12 @@ static void build_autogen_into(float centerX, float centerZ,
         float fx = (len > 1e-4f) ? (dirX / len) : 1.0f;
         float fz = (len > 1e-4f) ? (dirY / len) : 0.0f;
         float rx = -fz, rz = fx;
-        float hw = bw * 0.5f, hd = bd * 0.5f;
+        // Slight per-building horizontal inset prevents coplanar side-wall z-fighting
+        // between abutting/overlapping GBLR row-house and apartment footprints.
+        float insetW = 0.15f + static_cast<float>((bseed >> 18) & 0x1Fu) * 0.01f;
+        float insetD = 0.15f + static_cast<float>((bseed >> 23) & 0x1Fu) * 0.01f;
+        float hw = (bw * 0.5f - insetW > 1.0f) ? (bw * 0.5f - insetW) : (bw * 0.5f);
+        float hd = (bd * 0.5f - insetD > 1.0f) ? (bd * 0.5f - insetD) : (bd * 0.5f);
         float bx[4] = {wx - rx * hw - fx * hd, wx + rx * hw - fx * hd, wx + rx * hw + fx * hd, wx - rx * hw + fx * hd};
         float bz[4] = {wz - rz * hw - fz * hd, wz + rz * hw - fz * hd, wz + rz * hw + fz * hd, wz - rz * hw + fz * hd};
 
@@ -2476,6 +2497,9 @@ static void build_autogen_into(float centerX, float centerZ,
             }
         }
         float tone = 0.90f + static_cast<float>((bseed >> 4) % 10u) * 0.01f;
+        // Per-building height micro-jitter prevents coplanar roof z-fighting when
+        // neighbouring/overlapping GBLR footprints share the same nominal storey height.
+        bh += static_cast<float>((bseed >> 12) & 0x3Fu) * 0.015f;
         float wyBase = wy - 1.2f;
         float bhFull = bh + 1.2f;
 
@@ -2511,16 +2535,17 @@ static void build_autogen_into(float centerX, float centerZ,
                 if (sy < 0.5f) sy = 0.5f; else if (sy > 2.0f) sy = 2.0f;
                 std::string texRel = roofTex.empty() ? std::string("Texture\\roof_Europe_Mediterranean_East.dds") : ("Texture\\" + roofTex);
                 emitCpuMesh(bldgMap, totalBldgVerts, kMaxAgnBldgVerts, texRel, rMesh,
-                            wx, wy + bh - rMesh.minY * sy, wz, fx, fz, sx, sy, sz, uOff, vOff, false);
+                            wx, wy + bh + 0.18f - rMesh.minY * sy, wz, fx, fz, sx, sy, sz, uOff, vOff, false);
                 return;
             }
         }
         // Fallback pitched/flat roof cap
         auto& rDst = bldgMap["Texture\\roof_Europe_Mediterranean_East.dds"];
-        VertexPosColor t0 = {bx[0], wy + bh, bz[0], 0.90f, 0.85f, 0.80f, 1.0f, 0.0f, 0.0f, 0,0,0,0};
-        VertexPosColor t1 = {bx[1], wy + bh, bz[1], 0.90f, 0.85f, 0.80f, 1.0f, 0.25f, 0.0f, 0,0,0,0};
-        VertexPosColor t2 = {bx[2], wy + bh, bz[2], 0.90f, 0.85f, 0.80f, 1.0f, 0.25f, 0.25f, 0,0,0,0};
-        VertexPosColor t3 = {bx[3], wy + bh, bz[3], 0.90f, 0.85f, 0.80f, 1.0f, 0.0f, 0.25f, 0,0,0,0};
+        const float rY = wy + bh + 0.18f;
+        VertexPosColor t0 = {bx[0], rY, bz[0], 0.90f, 0.85f, 0.80f, 1.0f, 0.0f, 0.0f, 0,0,0,0};
+        VertexPosColor t1 = {bx[1], rY, bz[1], 0.90f, 0.85f, 0.80f, 1.0f, 0.25f, 0.0f, 0,0,0,0};
+        VertexPosColor t2 = {bx[2], rY, bz[2], 0.90f, 0.85f, 0.80f, 1.0f, 0.25f, 0.25f, 0,0,0,0};
+        VertexPosColor t3 = {bx[3], rY, bz[3], 0.90f, 0.85f, 0.80f, 1.0f, 0.0f, 0.25f, 0,0,0,0};
         rDst.push_back(t0); rDst.push_back(t1); rDst.push_back(t2);
         rDst.push_back(t0); rDst.push_back(t2); rDst.push_back(t3);
         totalBldgVerts += 6;
@@ -2628,10 +2653,31 @@ static void build_autogen_into(float centerX, float centerZ,
                 }
                 return terrain_height(wx, wz);
             };
+            // Snapshot river segments once for fast lock-free exclusion of trees & houses.
+            std::vector<RiverSeg> riverSnap;
+            {
+                std::lock_guard<std::mutex> lk(g_riverSegMtx);
+                riverSnap = g_riverSegs;
+            }
+            auto isOnRiver = [&](float wx, float wz) -> bool {
+                for (const auto& s : riverSnap) {
+                    if (wx < s.minX || wx > s.maxX || wz < s.minZ || wz > s.maxZ) continue;
+                    float dx = s.x1 - s.x0, dz = s.z1 - s.z0;
+                    float lenSq = dx * dx + dz * dz;
+                    float t = (lenSq > 1e-4f) ? (((wx - s.x0) * dx + (wz - s.z0) * dz) / lenSq) : 0.0f;
+                    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+                    float px = s.x0 + dx * t - wx;
+                    float pz = s.z0 + dz * t - wz;
+                    if (px * px + pz * pz <= s.pad * s.pad) return true;
+                }
+                return false;
+            };
             auto isExcluded = [&](float wx, float wz, float minAlt) -> float {
                 double ptLat = g_originLat + static_cast<double>(wz) / 111130.55;
                 double ptLon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
                 if (g_pTerrExclAgn && g_pTerrExclAgn(ptLat, ptLon) != 0) return -1.0f;
+                // Keep autogen trees & buildings off CVX rivers/streams.
+                if (isOnRiver(wx, wz)) return -1.0f;
                 // Keep autogen trees & buildings out of CVX ocean/lake water polygons.
                 if (g_pTerrIsWater) {
                     const double dLatM = 18.0 / 111130.55;
@@ -2935,7 +2981,7 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
 
     res.hasWaterMask = false;
     if (g_pTerrIsWater) {
-        const int wmN = 512;
+        const int wmN = 1024;
         res.waterMaskBuf.resize(static_cast<size_t>(wmN * wmN));
         const float texStep = totalSpan / static_cast<float>(wmN);
         auto fillWmRows = [&](int y0, int y1) {
@@ -3056,16 +3102,10 @@ static void apply_chunk_result(ChunkBuildResult& res) {
     g_terrainBaseZ = res.baseZ;
     g_terrainInvSpan = 1.0f / res.totalSpan;
     g_hasWaterMask = false;
-    if (res.hasWaterMask && g_waterMaskTex && res.waterMaskBuf.size() == 512u * 512u) {
-        D3D11_MAPPED_SUBRESOURCE wmMap = {};
-        if (SUCCEEDED(g_ctx->Map(g_waterMaskTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &wmMap))) {
-            auto* dst = static_cast<uint8_t*>(wmMap.pData);
-            for (int py = 0; py < 512; ++py) {
-                memcpy(dst + py * wmMap.RowPitch, &res.waterMaskBuf[static_cast<size_t>(py * 512)], 512);
-            }
-            g_ctx->Unmap(g_waterMaskTex, 0);
-            g_hasWaterMask = true;
-        }
+    if (res.hasWaterMask && g_waterMaskTex && g_waterMaskSrv && res.waterMaskBuf.size() == 1024u * 1024u) {
+        g_ctx->UpdateSubresource(g_waterMaskTex, 0, nullptr, res.waterMaskBuf.data(), 1024u, 0);
+        g_ctx->GenerateMips(g_waterMaskSrv);
+        g_hasWaterMask = true;
     }
 
     static std::vector<uint32_t> s_sortedIndices;
@@ -3308,6 +3348,10 @@ void __cdecl G3D_ClearRunways(void) {
     g_apBgBatches.clear();
     g_apBgDirty = true;
     g_vecStrips.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_riverSegMtx);
+        g_riverSegs.clear();
+    }
     g_vecDrawList.clear();
     g_vecDirty = true;
 }
@@ -3542,6 +3586,21 @@ void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMe
         rightEdge[i] = {sub[i].x + mx * miterLen, sub[i].z + mz * miterLen};
     }
 
+    if (isRiver) {
+        const float pad = halfW + 10.0f;
+        std::lock_guard<std::mutex> lk(g_riverSegMtx);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            float x0 = sub[i].x, z0 = sub[i].z;
+            float x1 = sub[i + 1].x, z1 = sub[i + 1].z;
+            RiverSeg rs = {};
+            rs.x0 = x0; rs.z0 = z0; rs.x1 = x1; rs.z1 = z1; rs.pad = pad;
+            rs.minX = ((x0 < x1) ? x0 : x1) - pad;
+            rs.maxX = ((x0 > x1) ? x0 : x1) + pad;
+            rs.minZ = ((z0 < z1) ? z0 : z1) - pad;
+            rs.maxZ = ((z0 > z1) ? z0 : z1) + pad;
+            g_riverSegs.push_back(rs);
+        }
+    }
     for (size_t i = 0; i + 1 < n; ++i) {
         if (dst.size() + 6 > kMaxVecVerts) break;
         float v0 = cumDist[i] / useWidth;
@@ -4623,7 +4682,8 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 std::vector<MdlAnimStream>& outStreams,
                                 std::vector<XMMATRIX>& outNodeMats,
                                 std::vector<VertexPosColor>* outCpuVerts = nullptr,
-                                std::vector<uint32_t>* outCpuIndices = nullptr) {
+                                std::vector<uint32_t>* outCpuIndices = nullptr,
+                                float* outRadius = nullptr) {
     if (!g_g3dReady || !g_dev || !rawPtr || rawBytes < 24) return -1;
     if (memcmp(rawPtr, "RIFF", 4) != 0 || memcmp(rawPtr + 8, "MDLX", 4) != 0) return -1;
 
@@ -4631,6 +4691,7 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
     std::vector<uint32_t> mdlIndices;
     std::vector<MdlPartBatch> newBatches;
     float mdlMinY = 1e9f;
+    float mdlMaxAbs = 0.0f;
     if (!isStaticScenery) {
         for (auto* srv : outSrvs) if (srv) srv->Release();
     }
@@ -5041,6 +5102,11 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                     XMFLOAT3 pfWorld;
                                     XMStoreFloat3(&pfWorld, pWorld);
                                     if (pfWorld.y < mdlMinY) mdlMinY = pfWorld.y;
+                                    {
+                                        float ax = fabsf(pfWorld.x), az = fabsf(pfWorld.z);
+                                        if (ax > mdlMaxAbs) mdlMaxAbs = ax;
+                                        if (az > mdlMaxAbs) mdlMaxAbs = az;
+                                    }
                                     float vx = rv.x, vy = rv.y, vz = rv.z;
                                     float nx = rv.nx, ny = rv.ny, nz = rv.nz;
                                     if (isStaticScenery) {
@@ -5106,6 +5172,7 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
     if (outCpuVerts) *outCpuVerts = std::move(mdlVerts);
     if (outCpuIndices) *outCpuIndices = std::move(mdlIndices);
     if (outMinY && mdlMinY < 1e8f) *outMinY = mdlMinY;
+    if (outRadius && mdlMaxAbs > 0.5f) *outRadius = mdlMaxAbs;
     return static_cast<int>(*outIdxCount / 3);
 }
 
@@ -5123,7 +5190,8 @@ int __cdecl G3D_LoadAircraftMDL(const char* mdlPath) {
     if (s1 != std::string::npos) { size_t s2 = mp.find_last_of("\\/", s1 - 1); if (s2 != std::string::npos) texDir = mp.substr(0, s2 + 1) + "texture\\"; }
     return load_mdl_from_buffer(data.data(), data.size(), texDir.c_str(), false,
                                 &g_mdlVb, &g_mdlIb, &g_mdlIdxCount, &g_mdlMinY,
-                                g_mdlSrvs, g_mdlBatches, g_mdlScen, g_mdlBaseTrans, g_mdlStreams, g_mdlNodeMats);
+                                g_mdlSrvs, g_mdlBatches, g_mdlScen, g_mdlBaseTrans, g_mdlStreams, g_mdlNodeMats,
+                                nullptr, nullptr, &g_mdlRadius);
 }
 
 int __cdecl G3D_LoadCockpitMDL(const char* mdlPath) {
@@ -5352,11 +5420,15 @@ int __cdecl G3D_RenderFrame(void) {
                                                        (g_mdlHeading + g_camYawOffsetDeg) * kDegToRad, 0.0f);
         XMVECTOR chaseFwd = XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), chaseRot);
         XMVECTOR planePos = XMVectorSet(g_mdlX, mdlDrawY, g_mdlZ, 1.0f);
-        eye = planePos - chaseFwd * 15.0f + XMVectorSet(0.0f, 4.0f, 0.0f, 0.0f);
+        float chaseDist = g_mdlRadius * 2.6f;
+        if (chaseDist < 15.0f) chaseDist = 15.0f;
+        if (chaseDist > 110.0f) chaseDist = 110.0f;
+        float chaseUp = chaseDist * 0.26f;
+        eye = planePos - chaseFwd * chaseDist + XMVectorSet(0.0f, chaseUp, 0.0f, 0.0f);
         if (fabsf(g_camYawOffsetDeg) > 0.1f || fabsf(g_camPitchOffsetDeg) > 0.1f) {
-            fwd = XMVector3Normalize(planePos + XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f) - eye);
+            fwd = XMVector3Normalize(planePos + XMVectorSet(0.0f, chaseUp * 0.25f, 0.0f, 0.0f) - eye);
         } else {
-            fwd = XMVector3Normalize(planePos + chaseFwd * 20.0f - eye);
+            fwd = XMVector3Normalize(planePos + chaseFwd * (chaseDist * 1.33f) - eye);
         }
         up  = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
     } else if (g_cockpitMode == 1) {
