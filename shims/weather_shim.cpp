@@ -159,36 +159,58 @@ int __cdecl Weather_GetSkyState(FSX_SkyState* outSky) {
 }
 
 int __cdecl Weather_SetPreset(int presetIdx) {
-    switch (presetIdx % 6) {
-    case 0: // Fair Weather
-        g_seaLevel = {18.0, 1015.0, 220.0, 8.0, 24000.0};
-        g_cloudCoverage = 0.35; g_cloudBaseM = 1500.0; g_cloudTopM = 2600.0;
-        g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.05;
-        break;
-    case 1: // Scattered Cumulus
-        g_seaLevel = {21.0, 1013.2, 260.0, 12.0, 20000.0};
-        g_cloudCoverage = 0.50; g_cloudBaseM = 1200.0; g_cloudTopM = 2400.0;
-        g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.15;
-        break;
-    case 2: // Broken Overcast
-        g_seaLevel = {13.0, 1006.0, 300.0, 16.0, 11000.0};
-        g_cloudCoverage = 0.82; g_cloudBaseM = 900.0; g_cloudTopM = 2100.0;
-        g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.25;
-        break;
-    case 3: // Storm / Rain
-        g_seaLevel = {11.0, 996.0, 240.0, 24.0, 5500.0};
-        g_cloudCoverage = 0.94; g_cloudBaseM = 650.0; g_cloudTopM = 2400.0;
-        g_precipType = 1; g_precipIntensity = 0.85; g_turbulence = 0.60;
-        break;
-    case 4: // Winter Snow
-        g_seaLevel = {-2.0, 1004.0, 020.0, 14.0, 4800.0};
-        g_cloudCoverage = 0.88; g_cloudBaseM = 700.0; g_cloudTopM = 2000.0;
-        g_precipType = 2; g_precipIntensity = 0.80; g_turbulence = 0.30;
-        break;
-    default: // Clear Skies
-        g_seaLevel = {22.0, 1020.0, 0.0, 0.0, 32000.0};
-        g_cloudCoverage = 0.04; g_cloudBaseM = 1800.0; g_cloudTopM = 2600.0;
+    // Exact 10 original FSX weather themes (order matches FSX Weather dialog; values from Weather\themes\*.WTB)
+    switch (((presetIdx % 10) + 10) % 10) {
+    case 0: // Clear Skies (clears all weather)
+        g_seaLevel = {15.0, 1013.2, 0.0, 0.0, 32186.9};
+        g_cloudCoverage = 0.00; g_cloudBaseM = 1800.0; g_cloudTopM = 2400.0;
         g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.0;
+        break;
+    case 1: // Building Storms (bldstorm.WTB: 5/5kt@228, upper 16/28kt@235, 32.2km vis, 1300-3300m + cirrus 9000-9250m)
+        g_seaLevel = {26.0, 1009.0, 228.0, 5.0, 32186.9};
+        g_cloudCoverage = 0.62; g_cloudBaseM = 1300.0; g_cloudTopM = 3300.0;
+        g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.22;
+        break;
+    case 2: // Cold Fronts (cfronts.WTB: 10kt@301, 80km vis, 1000-2000m + cirrus 10000-10541m)
+        g_seaLevel = {14.0, 1006.0, 301.0, 10.0, 32186.9};
+        g_cloudCoverage = 0.56; g_cloudBaseM = 1000.0; g_cloudTopM = 2000.0;
+        g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.20;
+        break;
+    case 3: // Fair Weather (fair.WTB: calm, unlimited vis, 1750-2050m cumulus humilis + cirrus 12000-12250m)
+        g_seaLevel = {15.0, 1013.2, 0.0, 0.0, 32186.9};
+        g_cloudCoverage = 0.35; g_cloudBaseM = 1750.0; g_cloudTopM = 2050.0;
+        g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.03;
+        break;
+    case 4: // Fogged In (foggedin.WTB: calm@180, 4828m vis / 400m fog layer, 1010.3 hPa)
+        g_seaLevel = {8.0, 1010.3, 180.0, 0.0, 4828.0};
+        g_cloudCoverage = 0.90; g_cloudBaseM = 400.0; g_cloudTopM = 2400.0;
+        g_precipType = 0; g_precipIntensity = 0.0; g_turbulence = 0.02;
+        break;
+    case 5: // Gray and Rainy (grayrain.WTB: 5/6kt@247, 16093m vis, 250-750m overcast + light/mod rain)
+        g_seaLevel = {11.0, 1004.0, 247.0, 5.0, 16093.4};
+        g_cloudCoverage = 0.92; g_cloudBaseM = 250.0; g_cloudTopM = 750.0;
+        g_precipType = 1; g_precipIntensity = 0.50; g_turbulence = 0.12;
+        break;
+    case 6: // Heavy Snows (whiteout.WTB: 12/15kt@46, -6C, 1550m vis, 1000-2829m heavy snow)
+        g_seaLevel = {-6.0, 998.0, 46.0, 12.0, 1550.0};
+        g_cloudCoverage = 0.96; g_cloudBaseM = 1000.0; g_cloudTopM = 2829.0;
+        g_precipType = 2; g_precipIntensity = 0.95; g_turbulence = 0.40;
+        break;
+    case 7: // Major Thunderstorm (tstorm.WTB: 18/28kt@325, 989.2 hPa, 500-4500m cumulonimbus + heavy rain)
+        g_seaLevel = {14.0, 989.2, 325.0, 18.0, 5500.0};
+        g_cloudCoverage = 0.95; g_cloudBaseM = 500.0; g_cloudTopM = 4500.0;
+        g_precipType = 1; g_precipIntensity = 0.95; g_turbulence = 0.72;
+        break;
+    case 8: // Stormy Weather (stormy.WTB: 15/18kt@49, 16093m vis, 250-1750m + 2000-3200m + rain)
+        g_seaLevel = {10.0, 996.0, 49.0, 15.0, 12000.0};
+        g_cloudCoverage = 0.86; g_cloudBaseM = 250.0; g_cloudTopM = 1750.0;
+        g_precipType = 1; g_precipIntensity = 0.70; g_turbulence = 0.45;
+        break;
+    case 9: // Winter Wonderland (wwonder.WTB: 5kt@195, -3C, 32.2km vis, 500-1700m broken + light snow flurries)
+    default:
+        g_seaLevel = {-3.0, 1012.0, 195.0, 5.0, 32186.9};
+        g_cloudCoverage = 0.68; g_cloudBaseM = 500.0; g_cloudTopM = 1700.0;
+        g_precipType = 2; g_precipIntensity = 0.35; g_turbulence = 0.08;
         break;
     }
     return 0;

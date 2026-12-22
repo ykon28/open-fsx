@@ -114,13 +114,22 @@ float noise3D(float3 p) {
 }
 float cloudDensity(float3 pos, float coverage, float timeSec, float baseY, float thickY, float2 windVec) {
     float h = saturate((pos.y - baseY) / max(thickY, 200.0f));
-    float hShape = smoothstep(0.0f, 0.18f, h) * smoothstep(1.0f, 0.30f, h);
+    float isTall = saturate((thickY - 1400.0f) / 1400.0f);
+    // Tall convective clouds ("Building Storms"): flatter condensation base + taller billowing tops
+    float baseRamp = lerp(0.18f, 0.08f, isTall);
+    float topRamp  = lerp(0.30f, 0.22f, isTall);
+    float hShape = smoothstep(0.0f, baseRamp, h) * smoothstep(1.0f, topRamp, h);
     if (hShape < 0.01f) return 0.0f;
-    float3 p = pos * 0.00052f + float3(timeSec * windVec.x, 0.0f, timeSec * windVec.y);
-    float f = 0.55f * noise3D(p)
-            + 0.30f * noise3D(p * 2.13f + float3(3.1f, 1.7f, 5.2f))
-            + 0.15f * noise3D(p * 4.47f + float3(7.4f, 2.3f, 1.9f));
-    float thresh = lerp(0.68f, 0.30f, saturate(coverage));
+    float scale = lerp(0.00052f, 0.00040f, isTall);
+    float3 p = pos * scale + float3(timeSec * windVec.x, 0.0f, timeSec * windVec.y);
+    float macro = noise3D(p * 0.65f);
+    float f = 0.52f * noise3D(p)
+            + 0.31f * noise3D(p * 2.13f + float3(3.1f, 1.7f, 5.2f))
+            + 0.17f * noise3D(p * 4.47f + float3(7.4f, 2.3f, 1.9f));
+    f = lerp(f, f * 0.68f + macro * 0.38f, isTall);
+    // Taper anvil/cauliflower domes slightly narrower with height while keeping clear blue gaps
+    float covEff = saturate(coverage - isTall * 0.06f);
+    float thresh = lerp(0.68f, 0.30f, covEff) + isTall * h * 0.16f;
     float d = saturate((f - thresh) / max(1.0f - thresh, 0.05f));
     return d * hShape;
 }
@@ -159,6 +168,14 @@ float4 PS_Main(PS_IN input) : SV_TARGET {
     float nightFactor = 1.0f - dayFactor;
     float duskFactor = saturate(1.0f - abs(sun.y - 0.02f) * 6.0f);
 
+    if (texFlags.w > 7.5f) {
+        // Authentic FSX SwarmCloud40.fx pixel shader (1:1 port)
+        float4 cColor = input.col * g_tex.Sample(g_clampSamp, input.uv);
+        if (cColor.a < 0.01f) discard;
+        float3 col = cColor.rgb * lerp(float3(0.055f, 0.070f, 0.110f), float3(1.0f, 1.0f, 1.0f), dayFactor);
+        col = lerp(col, fogColor.rgb, input.fog * 0.55f);
+        return float4(col, cColor.a);
+    }
     if (texFlags.w > 6.5f) {
         // Animated flowing river / stream water with soft feathered banks,
         // Fresnel sky reflection, and downstream flow ripples.
@@ -202,7 +219,8 @@ float4 PS_Main(PS_IN input) : SV_TARGET {
         float2 puv = float2(input.uv.x, input.uv.y - camPos.w * texFlags.y);
         float4 pcol = g_tex.Sample(g_samp, puv);
         float lum = dot(pcol.rgb, float3(0.30f, 0.59f, 0.11f));
-        float a = saturate((lum - 0.05f) * 1.35f) * pcol.a * texFlags.z * input.col.a;
+        // Only draw crisp falling streaks/flakes (suppress milky RainA.bmp background haze)
+        float a = smoothstep(0.28f, 0.85f, lum) * pcol.a * texFlags.z * input.col.a * input.blendW.x * 0.75f;
         if (a < 0.01f) discard;
         return float4(pcol.rgb * input.col.rgb, a);
     }
@@ -249,6 +267,39 @@ float4 PS_Main(PS_IN input) : SV_TARGET {
         float sunGlow = (pow(sunCos, 12.0f) * 0.35f + pow(sunCos, 256.0f) * 1.4f) * sunVis;
         float3 sunCol = lerp(float3(1.0f, 0.55f, 0.25f), float3(1.0f, 0.92f, 0.76f), saturate(sun.y * 4.0f));
         skyGrad += sunCol * sunGlow;
+        if (abs(texFlags.z) > 0.01f && elev > 0.03f && dayFactor > 0.05f) {
+            // Crisp high-altitude feathery cirrus (fibratus/uncinus streaks + real FSX cirrus_*.bmp)
+            float2 cPlanar = viewDir.xz / max(viewDir.y + 0.16f, 0.16f);
+            float2 cDrift = float2(camPos.w * 0.0022f, camPos.w * 0.0008f);
+            float wisp = 0.0f;
+            float3 cirCol = lerp(float3(0.96f, 0.98f, 1.00f), float3(1.00f, 0.78f, 0.58f), duskFactor * 0.55f);
+            // High-frequency directional filament detail so streaks stay fibrous & crisp (not dissolved)
+            float2 fp = float2(cPlanar.x * 1.1f + cPlanar.y * 0.5f, cPlanar.y * 4.8f - cPlanar.x * 0.9f) + cDrift * 1.2f;
+            float fWarp = noise2D(fp * 0.35f) * 0.95f;
+            float filament = noise2D(fp * 1.6f + float2(fWarp, -fWarp * 0.3f)) * 0.60f
+                           + noise2D(fp * 3.8f + float2(2.7f + fWarp, 5.1f)) * 0.40f;
+            if (texFlags.z > 0.0f) {
+                float2 cuv1 = cPlanar * 0.14f + cDrift;
+                float4 ct1 = g_tex1.Sample(g_samp, cuv1);
+                // One crisp cirrus texture per weather case, masked sparsely so blue sky dominates
+                float a1 = smoothstep(0.03f, 0.38f, ct1.a);
+                float sparseMask = smoothstep(0.46f, 0.78f, noise2D(cPlanar * 0.28f + cDrift * 0.4f));
+                wisp = saturate(a1 * sparseMask * (0.85f + 0.25f * filament));
+                cirCol = lerp(max(ct1.rgb, float3(0.95f, 0.97f, 1.00f)), float3(1.00f, 0.78f, 0.58f), duskFactor * 0.55f);
+            } else {
+                // Anisotropic domain-warped cirrus fibratus streaks (fallback when FSX BMP absent)
+                float2 sp = float2(cPlanar.x * 0.65f + cPlanar.y * 0.35f, cPlanar.y * 3.4f - cPlanar.x * 0.65f) + cDrift;
+                float warp1 = noise2D(sp * 0.42f) * 1.15f;
+                float warp2 = noise2D(sp * 0.95f + float2(warp1, 2.3f)) * 0.45f;
+                float s1 = noise2D(sp * 0.85f + float2(warp1 + warp2, -warp1 * 0.35f));
+                float s2 = noise2D(sp * 2.40f + float2(3.7f + warp2, 1.9f + warp1));
+                float s3 = noise2D(sp * 5.20f + float2(8.3f, 2.1f + warp2));
+                float macro = smoothstep(0.38f, 0.78f, noise2D(cPlanar * 0.55f + cDrift));
+                wisp = smoothstep(0.46f, 0.82f, s1 * 0.44f + s2 * 0.34f + s3 * 0.22f) * (0.35f + 0.65f * macro);
+            }
+            float cirFade = smoothstep(0.03f, 0.15f, elev);
+            skyGrad = lerp(skyGrad, cirCol, saturate(wisp * cirFade * abs(texFlags.z) * dayFactor));
+        }
         if (texFlags.y > 0.01f) {
             float3 ovcSky = lerp(horizonCol, horizonCol * 0.84f, pow(elev, 0.65f));
             skyGrad = lerp(skyGrad, ovcSky, saturate(texFlags.y));
@@ -306,9 +357,12 @@ const char* kCleanRoomHlsl2 = R"(
 
         float3 accumCol = float3(0.0f, 0.0f, 0.0f);
         float transmittance = 1.0f;
-        float3 ambientCol = lerp(float3(0.03f, 0.04f, 0.07f), lerp(float3(0.45f, 0.54f, 0.68f), fogColor.rgb, 0.35f) * (1.0f - stormDark * 0.42f), dayFactor);
-        float3 sunLitBase = lerp(float3(0.95f, 0.58f, 0.35f), float3(1.00f, 0.97f, 0.92f), 1.0f - duskFactor * 0.75f) * (1.0f - stormDark * 0.35f);
-        float3 sunLitCol  = lerp(float3(0.06f, 0.08f, 0.12f), sunLitBase * (0.90f + 0.25f * saturate(sun.y)), dayFactor);
+        float isTall = saturate((thickY - 1400.0f) / 1400.0f);
+        float3 slateBase  = float3(0.60f, 0.66f, 0.76f);
+        float3 ambDay     = lerp(lerp(float3(0.45f, 0.54f, 0.68f), slateBase, isTall * 0.75f), fogColor.rgb, 0.30f) * (1.0f - stormDark * 0.42f);
+        float3 ambientCol = lerp(float3(0.03f, 0.04f, 0.07f), ambDay, dayFactor);
+        float3 sunLitBase = lerp(float3(0.95f, 0.58f, 0.35f), float3(1.00f, 0.99f, 0.97f), 1.0f - duskFactor * 0.75f) * (1.0f - stormDark * 0.35f);
+        float3 sunLitCol  = lerp(float3(0.06f, 0.08f, 0.12f), sunLitBase * (0.94f + 0.22f * saturate(sun.y)), dayFactor);
 
         [loop]
         for (int s = 0; s < kSteps; ++s) {
@@ -527,8 +581,15 @@ ID3D11Buffer*             g_navLightVb     = nullptr;
 ID3D11ShaderResourceView* g_treeTexSrv  = nullptr;
 ID3D11ShaderResourceView* g_skyTexSrv   = nullptr;
 ID3D11ShaderResourceView* g_cloudTexSrv    = nullptr;
+ID3D11ShaderResourceView* g_cloudTex2Srv   = nullptr;
 ID3D11ShaderResourceView* g_cumulusFewSrv  = nullptr;
 ID3D11ShaderResourceView* g_cumulusScatSrv = nullptr;
+ID3D11ShaderResourceView* g_cumulusBknSrv  = nullptr;
+ID3D11ShaderResourceView* g_cbScatSrv      = nullptr;
+ID3D11ShaderResourceView* g_cirrusScatSrv  = nullptr; // cirrus_few02.bmp
+ID3D11ShaderResourceView* g_cirrusBknSrv   = nullptr; // cirrus_few.bmp
+ID3D11ShaderResourceView* g_cirrusVar1Srv  = nullptr; // cirrus_few01.bmp
+ID3D11ShaderResourceView* g_cirrusVar3Srv  = nullptr; // cirrus_few03.bmp
 ID3D11ShaderResourceView* g_ovcTexSrv      = nullptr;
 ID3D11ShaderResourceView* g_ovcAboveTexSrv = nullptr;
 ID3D11ShaderResourceView* g_stormTexSrv    = nullptr;
@@ -551,6 +612,29 @@ ID3D11DepthStencilState*  g_dsCloud     = nullptr;
 ID3D11RasterizerState*    g_rsCloud     = nullptr;
 ID3D11Buffer*             g_skyVb       = nullptr;
 ID3D11Buffer*             g_cloudVb     = nullptr;
+ID3D11Buffer*             g_cldVb       = nullptr;
+
+struct FsxCldColorLevel {
+    float heightPct;
+    float r, g, b, a;
+};
+struct FsxCldSprite {
+    float    x, y, z;
+    uint16_t groupId;
+    float    w, h;
+    float    u0, v0, u1, v1;
+};
+struct FsxCldGroup {
+    std::vector<FsxCldColorLevel> levels;
+    std::vector<FsxCldSprite>     sprites;
+    std::vector<XMFLOAT3>         groupCenters;
+    float minY = 0.0f;
+    float maxY = 100.0f;
+    bool  useTex02 = false;
+};
+std::vector<FsxCldGroup> g_cldHumilis;
+std::vector<FsxCldGroup> g_cldMediocris;
+std::vector<FsxCldGroup> g_cldCongestus;
 ID3D11Buffer*             g_ovcVb       = nullptr;
 ID3D11Buffer*             g_ovcPuffVb   = nullptr;
 ID3D11Buffer*             g_precipVb    = nullptr;
@@ -1548,8 +1632,100 @@ int __cdecl G3D_Init(void) {
     if (!g_treeTexSrv) g_treeTexSrv = load_fsx_rel_srv("Scenery\\Global\\Texture\\veg_acacia1.dds");
     g_skyTexSrv      = load_fsx_rel_srv("Texture\\sky_afternoon_0.bmp");
     g_cloudTexSrv    = load_fsx_rel_srv("Texture\\cumulus01.bmp");
+    g_cloudTex2Srv   = load_fsx_rel_srv("Texture\\cumulus02.bmp");
     g_cumulusFewSrv  = load_fsx_rel_srv("Texture\\cumulus_few.bmp");
+
+    auto loadFsxCld = [&](const char* relName, FsxCldGroup& out) -> bool {
+        char path[MAX_PATH] = {};
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\Weather\\clouds\\%s", get_fsx_root(), relName);
+        FILE* fp = nullptr;
+        if (fopen_s(&fp, path, "rb") != 0 || !fp) return false;
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz < 66) { fclose(fp); return false; }
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        fread(buf.data(), 1, buf.size(), fp);
+        fclose(fp);
+        uint32_t ver = 0, count = 0;
+        memcpy(&ver, buf.data(), 4);
+        memcpy(&count, buf.data() + 4, 4);
+        if (ver != 0x238cu || count == 0 || count > 2000) return false;
+        if (static_cast<size_t>(sz) < 66 + static_cast<size_t>(count) * 44) return false;
+        char texName[15] = {};
+        memcpy(texName, buf.data() + 8, 14);
+        out.useTex02 = (_stricmp(texName, "Cumulus02.bmp") == 0);
+        uint32_t numLevels = 0;
+        memcpy(&numLevels, buf.data() + 22, 4);
+        if (numLevels > 5) numLevels = 5;
+        out.levels.clear();
+        for (uint32_t i = 0; i < numLevels; ++i) {
+            size_t lo = 26 + i * 8;
+            float hp = 0.0f;
+            memcpy(&hp, buf.data() + lo, 4);
+            uint8_t b = buf[lo + 4], g = buf[lo + 5], r = buf[lo + 6], a = buf[lo + 7];
+            out.levels.push_back({hp, r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f});
+        }
+        out.sprites.clear();
+        out.sprites.reserve(count);
+        out.minY = 1e9f; out.maxY = -1e9f;
+        uint16_t maxGid = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            size_t so = 66 + static_cast<size_t>(i) * 44;
+            FsxCldSprite sp = {};
+            memcpy(&sp.x, buf.data() + so, 4);
+            memcpy(&sp.y, buf.data() + so + 4, 4);
+            memcpy(&sp.z, buf.data() + so + 8, 4);
+            uint16_t w16 = 0, h16 = 0;
+            memcpy(&sp.groupId, buf.data() + so + 12, 2);
+            memcpy(&w16, buf.data() + so + 16, 2);
+            memcpy(&h16, buf.data() + so + 18, 2);
+            sp.w = static_cast<float>(w16);
+            sp.h = static_cast<float>(h16);
+            memcpy(&sp.u0, buf.data() + so + 28, 4);
+            memcpy(&sp.v0, buf.data() + so + 32, 4);
+            memcpy(&sp.u1, buf.data() + so + 36, 4);
+            memcpy(&sp.v1, buf.data() + so + 40, 4);
+            if (sp.y < out.minY) out.minY = sp.y;
+            if (sp.y > out.maxY) out.maxY = sp.y;
+            if (sp.groupId > maxGid) maxGid = sp.groupId;
+            out.sprites.push_back(sp);
+        }
+        if (out.maxY <= out.minY + 1.0f) out.maxY = out.minY + 100.0f;
+        std::vector<uint32_t> gcnt(static_cast<size_t>(maxGid) + 1, 0);
+        out.groupCenters.assign(static_cast<size_t>(maxGid) + 1, XMFLOAT3(0, 0, 0));
+        for (const auto& sp : out.sprites) {
+            out.groupCenters[sp.groupId].x += sp.x;
+            out.groupCenters[sp.groupId].y += sp.y;
+            out.groupCenters[sp.groupId].z += sp.z;
+            gcnt[sp.groupId]++;
+        }
+        for (size_t g = 0; g < out.groupCenters.size(); ++g) {
+            if (gcnt[g] > 0) {
+                float inv = 1.0f / static_cast<float>(gcnt[g]);
+                out.groupCenters[g].x *= inv;
+                out.groupCenters[g].y *= inv;
+                out.groupCenters[g].z *= inv;
+            }
+        }
+        return !out.sprites.empty();
+    };
+    g_cldHumilis.clear(); g_cldMediocris.clear(); g_cldCongestus.clear();
+    const char* kHumFiles[] = {"_cumulusHumilis18-5.cld", "_cumulusHumilis18-6.cld", "_cumulusHumilis28-5.cld", "_cumulusHumilis28-6.cld"};
+    const char* kMedFiles[] = {"_cumulusMediocris38-1.cld", "_cumulusMediocris38-2.cld", "_cumulusMediocris48-1.cld", "_cumulusMediocris48-2.cld"};
+    const char* kConFiles[] = {"_cumulusCongestus28-1s.cld", "_cumulusCongestus28-2s.cld", "_cumulusCongestus38-1s.cld", "_cumulusCongestus38-2s.cld"};
+    for (const char* fn : kHumFiles) { FsxCldGroup g; if (loadFsxCld(fn, g)) g_cldHumilis.push_back(std::move(g)); }
+    for (const char* fn : kMedFiles) { FsxCldGroup g; if (loadFsxCld(fn, g)) g_cldMediocris.push_back(std::move(g)); }
+    for (const char* fn : kConFiles) { FsxCldGroup g; if (loadFsxCld(fn, g)) g_cldCongestus.push_back(std::move(g)); }
     g_cumulusScatSrv = load_fsx_rel_srv("Texture\\cumulus_scattered.bmp");
+    g_cumulusBknSrv  = load_fsx_rel_srv("Texture\\cumulus_broken.bmp");
+    g_cbScatSrv      = load_fsx_rel_srv("Texture\\cumulonimbus_scattered.bmp");
+    g_cirrusScatSrv  = load_fsx_rel_srv("Texture\\cirrus_few02.bmp");
+    if (!g_cirrusScatSrv) g_cirrusScatSrv = load_fsx_rel_srv("Texture\\cirrus_scattered.bmp");
+    g_cirrusBknSrv   = load_fsx_rel_srv("Texture\\cirrus_few.bmp");
+    if (!g_cirrusBknSrv) g_cirrusBknSrv = load_fsx_rel_srv("Texture\\cirrus_broken.bmp");
+    g_cirrusVar1Srv  = load_fsx_rel_srv("Texture\\cirrus_few01.bmp");
+    g_cirrusVar3Srv  = load_fsx_rel_srv("Texture\\cirrus_few03.bmp");
     g_ovcTexSrv      = load_fsx_rel_srv("Texture\\stratus_overcast.bmp");
     g_ovcAboveTexSrv = load_fsx_rel_srv("Texture\\stratus_overcast_above.bmp");
     g_stormTexSrv    = load_fsx_rel_srv("Texture\\cumulonimbus_overcast.bmp");
@@ -1669,10 +1845,11 @@ int __cdecl G3D_Init(void) {
         const float alphas[3] = {0.42f, 0.32f, 0.22f};
         const int kSegs = 20;
         const float kPi = 3.14159265f;
+        const float kHalfH = 60.0f; // tall enough so pitching camera down/up never exposes cylinder rim
         for (int s = 0; s < 3; ++s) {
             float rad = radii[s], al = alphas[s];
             float uRep = 3.0f + s * 2.0f;
-            float vRep = 1.5f + s * 0.5f;
+            float vRep = (1.5f + s * 0.5f) * 6.0f;
             for (int i = 0; i < kSegs; ++i) {
                 float a0 = (static_cast<float>(i) / kSegs) * 2.0f * kPi;
                 float a1 = (static_cast<float>(i + 1) / kSegs) * 2.0f * kPi;
@@ -1680,12 +1857,21 @@ int __cdecl G3D_Init(void) {
                 float x1 = rad * cosf(a1), z1 = rad * sinf(a1);
                 float u0 = (static_cast<float>(i) / kSegs) * uRep;
                 float u1 = (static_cast<float>(i + 1) / kSegs) * uRep;
-                VertexPosColor p0 = {x0, -10.0f, z0, 0.90f, 0.93f, 0.98f, al, u0, vRep};
-                VertexPosColor p1 = {x1, -10.0f, z1, 0.90f, 0.93f, 0.98f, al, u1, vRep};
-                VertexPosColor p2 = {x1,  10.0f, z1, 0.90f, 0.93f, 0.98f, al, u1, 0.0f};
-                VertexPosColor p3 = {x0,  10.0f, z0, 0.90f, 0.93f, 0.98f, al, u0, 0.0f};
+                // blendW.x = vertical fade (0 at top/bottom rim, 1 in middle)
+                VertexPosColor p0 = {x0, -kHalfH, z0, 0.90f, 0.93f, 0.98f, al, u0, vRep, 0.0f, 0, 0, 0};
+                VertexPosColor p1 = {x1, -kHalfH, z1, 0.90f, 0.93f, 0.98f, al, u1, vRep, 0.0f, 0, 0, 0};
+                VertexPosColor p2 = {x1, -kHalfH * 0.45f, z1, 0.90f, 0.93f, 0.98f, al, u1, vRep * 0.725f, 1.0f, 0, 0, 0};
+                VertexPosColor p3 = {x0, -kHalfH * 0.45f, z0, 0.90f, 0.93f, 0.98f, al, u0, vRep * 0.725f, 1.0f, 0, 0, 0};
+                VertexPosColor p4 = {x1,  kHalfH * 0.45f, z1, 0.90f, 0.93f, 0.98f, al, u1, vRep * 0.275f, 1.0f, 0, 0, 0};
+                VertexPosColor p5 = {x0,  kHalfH * 0.45f, z0, 0.90f, 0.93f, 0.98f, al, u0, vRep * 0.275f, 1.0f, 0, 0, 0};
+                VertexPosColor p6 = {x1,  kHalfH, z1, 0.90f, 0.93f, 0.98f, al, u1, 0.0f, 0.0f, 0, 0, 0};
+                VertexPosColor p7 = {x0,  kHalfH, z0, 0.90f, 0.93f, 0.98f, al, u0, 0.0f, 0.0f, 0, 0, 0};
                 pcVerts.push_back(p0); pcVerts.push_back(p1); pcVerts.push_back(p2);
                 pcVerts.push_back(p0); pcVerts.push_back(p2); pcVerts.push_back(p3);
+                pcVerts.push_back(p3); pcVerts.push_back(p2); pcVerts.push_back(p4);
+                pcVerts.push_back(p3); pcVerts.push_back(p4); pcVerts.push_back(p5);
+                pcVerts.push_back(p5); pcVerts.push_back(p4); pcVerts.push_back(p6);
+                pcVerts.push_back(p5); pcVerts.push_back(p6); pcVerts.push_back(p7);
             }
         }
         g_precipCylVertCount = static_cast<UINT>(pcVerts.size());
@@ -1766,14 +1952,23 @@ void __cdecl G3D_Deinit(void) {
     if (g_precipVb)       { g_precipVb->Release();       g_precipVb = nullptr; }
     if (g_ovcPuffVb)      { g_ovcPuffVb->Release();      g_ovcPuffVb = nullptr; }
     if (g_ovcVb)          { g_ovcVb->Release();          g_ovcVb = nullptr; }
+    g_cldHumilis.clear(); g_cldMediocris.clear(); g_cldCongestus.clear();
+    if (g_cldVb)          { g_cldVb->Release();          g_cldVb = nullptr; }
     if (g_cloudVb)        { g_cloudVb->Release();        g_cloudVb = nullptr; }
     if (g_snowTexSrv)     { g_snowTexSrv->Release();     g_snowTexSrv = nullptr; }
     if (g_rainTexSrv)     { g_rainTexSrv->Release();     g_rainTexSrv = nullptr; }
     if (g_stormTexSrv)    { g_stormTexSrv->Release();    g_stormTexSrv = nullptr; }
     if (g_ovcAboveTexSrv) { g_ovcAboveTexSrv->Release(); g_ovcAboveTexSrv = nullptr; }
     if (g_ovcTexSrv)      { g_ovcTexSrv->Release();      g_ovcTexSrv = nullptr; }
+    if (g_cirrusVar3Srv)  { g_cirrusVar3Srv->Release();  g_cirrusVar3Srv = nullptr; }
+    if (g_cirrusVar1Srv)  { g_cirrusVar1Srv->Release();  g_cirrusVar1Srv = nullptr; }
+    if (g_cirrusBknSrv)   { g_cirrusBknSrv->Release();   g_cirrusBknSrv = nullptr; }
+    if (g_cirrusScatSrv)  { g_cirrusScatSrv->Release();  g_cirrusScatSrv = nullptr; }
+    if (g_cbScatSrv)      { g_cbScatSrv->Release();      g_cbScatSrv = nullptr; }
+    if (g_cumulusBknSrv)  { g_cumulusBknSrv->Release();  g_cumulusBknSrv = nullptr; }
     if (g_cumulusScatSrv) { g_cumulusScatSrv->Release(); g_cumulusScatSrv = nullptr; }
     if (g_cumulusFewSrv)  { g_cumulusFewSrv->Release();  g_cumulusFewSrv = nullptr; }
+    if (g_cloudTex2Srv)   { g_cloudTex2Srv->Release();   g_cloudTex2Srv = nullptr; }
     if (g_cloudTexSrv)    { g_cloudTexSrv->Release();    g_cloudTexSrv = nullptr; }
     if (g_skyVb)       { g_skyVb->Release();       g_skyVb = nullptr; }
     if (g_rsCloud)     { g_rsCloud->Release();     g_rsCloud = nullptr; }
@@ -5245,7 +5440,7 @@ void __cdecl G3D_UpdateAiTraffic(const FSX_AiDrawState* list, int count) {
     g_aiDrawList.assign(list, list + take);
 }
 
-bool g_classicFsxClouds = false;
+bool g_classicFsxClouds = true;
 
 void __cdecl G3D_SetGraphicsOptions(int shadowsOn, int approachLightsOn) {
     g_shadowsOn = (shadowsOn != 0);
@@ -5518,17 +5713,30 @@ int __cdecl G3D_RenderFrame(void) {
         XMStoreFloat3(&eyePos, eye);
         XMMATRIX skyWorld = XMMatrixTranslation(eyePos.x, eyePos.y - 400.0f, eyePos.z);
         XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(skyWorld * view * proj));
+        XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(skyWorld));
         float ovcSkyMix = (skyState.cloudCoverage > 0.65) ? static_cast<float>((skyState.cloudCoverage - 0.65) / 0.25) : 0.0f;
         if (ovcSkyMix > 1.0f) ovcSkyMix = 1.0f;
-        fc.texFlags = XMFLOAT4(g_skyTexSrv ? 1.0f : 0.0f, ovcSkyMix, 0.0f, 1.0f);
+        // One distinct cirrus texture per weather case
+        ID3D11ShaderResourceView* cirSrv = nullptr;
+        if (skyState.cloudCoverage >= 0.52)      cirSrv = g_cirrusBknSrv ? g_cirrusBknSrv : g_cirrusScatSrv;   // Building Storms: cirrus_few.bmp
+        else if (skyState.cloudCoverage > 0.42)  cirSrv = g_cirrusVar1Srv ? g_cirrusVar1Srv : g_cirrusScatSrv; // Scattered: cirrus_few01.bmp
+        else                                     cirSrv = g_cirrusScatSrv;                                     // Fair Weather: cirrus_few02.bmp
+        float cirStrength = (skyState.cloudCoverage > 0.12 && skyState.cloudCoverage <= 0.78)
+            ? ((skyState.cloudCoverage >= 0.52) ? 0.68f : 0.52f)
+            : 0.0f;
+        if (cirStrength > 0.0f && !cirSrv) cirStrength = -cirStrength;
+        fc.texFlags = XMFLOAT4(g_skyTexSrv ? 1.0f : 0.0f, ovcSkyMix, cirStrength, 1.0f);
         g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
         g_ctx->OMSetDepthStencilState(g_dsHud, 0);
         if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
         if (g_skyTexSrv) g_ctx->PSSetShaderResources(0, 1, &g_skyTexSrv);
+        if (cirSrv) g_ctx->PSSetShaderResources(1, 1, &cirSrv);
         g_ctx->IASetVertexBuffers(0, 1, &g_skyVb, &stride, &offset);
         g_ctx->Draw(g_skyVertCount, 0);
+        if (cirSrv) { ID3D11ShaderResourceView* nullSrv = nullptr; g_ctx->PSSetShaderResources(1, 1, &nullSrv); }
 
         XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+        XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
         fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
         g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
     }
@@ -6189,9 +6397,166 @@ int __cdecl G3D_RenderFrame(void) {
             pbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             g_dev->CreateBuffer(&pbd, nullptr, &g_ovcPuffVb);
         }
-        if (g_ovcPuffVb && g_cloudTexSrv) {
-            const bool classicDayCumulus = (g_classicFsxClouds && skyState.cloudCoverage <= 0.65 && !useFsxNightClouds);
-            const float kDomain = classicDayCumulus ? 42000.0f : 28000.0f;
+        const bool classicDayCumulus = (g_classicFsxClouds && skyState.cloudCoverage <= 0.65 && !useFsxNightClouds);
+        const bool isBuildingStorms = (classicDayCumulus && skyState.cloudCoverage >= 0.55 && (skyState.cloudTopM - skyState.cloudBaseM) >= 1800.0);
+        const auto* activeCldList = isBuildingStorms ? &g_cldCongestus
+                                  : ((skyState.cloudCoverage > 0.42) ? &g_cldMediocris : &g_cldHumilis);
+        if (classicDayCumulus && activeCldList && !activeCldList->empty() && g_cloudTexSrv) {
+            constexpr int kMaxCldSprites = 6000;
+            constexpr UINT kMaxCldVerts = kMaxCldSprites * 6;
+            if (!g_cldVb) {
+                D3D11_BUFFER_DESC cbd = {};
+                cbd.ByteWidth = kMaxCldVerts * sizeof(VertexPosColor);
+                cbd.Usage = D3D11_USAGE_DYNAMIC;
+                cbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                g_dev->CreateBuffer(&cbd, nullptr, &g_cldVb);
+            }
+            if (g_cldVb) {
+                struct CldItem { float dist; VertexPosColor v[4]; };
+                std::vector<CldItem> items;
+                items.reserve(2400);
+                const float kDomain = isBuildingStorms ? 54000.0f : 44000.0f;
+                const float kHalfD = kDomain * 0.5f;
+                const int kNumCells = isBuildingStorms ? 8 : (skyState.cloudCoverage > 0.42 ? 10 : 8);
+                auto wrapRel = [&](float worldCoord, float camCoord) -> float {
+                    float d = fmodf(worldCoord - camCoord, kDomain);
+                    if (d > kHalfD) d -= kDomain;
+                    if (d < -kHalfD) d += kDomain;
+                    return camCoord + d;
+                };
+                float sunX = static_cast<float>(skyState.sunDirX);
+                float sunYf = static_cast<float>(skyState.sunDirY);
+                float sunZ = static_cast<float>(skyState.sunDirZ);
+                float sunLen = sqrtf(sunX * sunX + sunYf * sunYf + sunZ * sunZ);
+                if (sunLen > 1e-4f) { sunX /= sunLen; sunYf /= sunLen; sunZ /= sunLen; }
+                // SwarmCloud40.fx terminator defaults
+                const float g_fMedianLine = 0.2f, g_fMinI = 0.38f, g_fMedI = 0.72f;
+                auto evalBandColor = [](const FsxCldGroup& grp, float localY, float& cr, float& cg, float& cb, float& ca) {
+                    if (grp.levels.empty()) { cr = cg = cb = 1.0f; ca = 0.7f; return; }
+                    float hp = ((localY - grp.minY) / (grp.maxY - grp.minY)) * 100.0f;
+                    if (hp <= grp.levels.front().heightPct) {
+                        const auto& l = grp.levels.front(); cr = l.r; cg = l.g; cb = l.b; ca = l.a; return;
+                    }
+                    for (size_t li = 1; li < grp.levels.size(); ++li) {
+                        if (hp <= grp.levels[li].heightPct) {
+                            const auto& l0 = grp.levels[li - 1];
+                            const auto& l1 = grp.levels[li];
+                            float s = (hp - l0.heightPct) / (std::max)(l1.heightPct - l0.heightPct, 0.001f);
+                            cr = l0.r + (l1.r - l0.r) * s;
+                            cg = l0.g + (l1.g - l0.g) * s;
+                            cb = l0.b + (l1.b - l0.b) * s;
+                            ca = l0.a + (l1.a - l0.a) * s;
+                            return;
+                        }
+                    }
+                    const auto& l = grp.levels.back(); cr = l.r; cg = l.g; cb = l.b; ca = l.a;
+                };
+                for (int ci = 0; ci < kNumCells && items.size() < kMaxCldSprites; ++ci) {
+                    const FsxCldGroup& grp = (*activeCldList)[static_cast<size_t>(ci) % activeCldList->size()];
+                    uint32_t s0 = static_cast<uint32_t>(ci * 2654435761u) ^ 0x9e3779b9u;
+                    float r0 = static_cast<float>(s0 & 1023u) / 1023.0f;
+                    float r1 = static_cast<float>((s0 >> 10) & 1023u) / 1023.0f;
+                    float r2 = static_cast<float>((s0 >> 20) & 1023u) / 1023.0f;
+                    float cellX = wrapRel(r0 * kDomain + dx, eyePos.x);
+                    float cellZ = wrapRel(r1 * kDomain + dz, eyePos.z);
+                    float cellY = cBase + r2 * 180.0f;
+                    float yaw = r2 * 6.2831853f;
+                    float cy = cosf(yaw), sy = sinf(yaw);
+                    for (size_t si = 0; si < grp.sprites.size(); ++si) {
+                        const auto& sp = grp.sprites[si];
+                        if (items.size() >= kMaxCldSprites) break;
+                        float lx = sp.x * cy - sp.z * sy;
+                        float lz = sp.x * sy + sp.z * cy;
+                        float wx = cellX + lx, wy = cellY + sp.y, wz = cellZ + lz;
+                        float vx = wx - eyePos.x, vy = wy - eyePos.y, vz = wz - eyePos.z;
+                        float dist = sqrtf(vx * vx + vy * vy + vz * vz);
+                        if (dist < 140.0f || dist > 26000.0f) continue;
+                        float invD = 1.0f / dist;
+                        // SwarmCloud40.fx cylindrical Y-up viewpoint-oriented billboard
+                        float fx = vx * invD, fy = vy * invD, fz = vz * invD;
+                        float rx = fz, rz = -fx;
+                        float rlen = sqrtf(rx * rx + rz * rz);
+                        if (rlen < 1e-4f) { rx = 1.0f; rz = 0.0f; rlen = 1.0f; }
+                        rx /= rlen; rz /= rlen;
+                        float ux = fy * rz;
+                        float uy = fz * rx - fx * rz;
+                        float uz = -fy * rx;
+                        // Deterministic per-sprite flip + gentle in-plane roll so nearby puffs never look cloned
+                        uint32_t sh = static_cast<uint32_t>(ci * 73856093u) ^ static_cast<uint32_t>(si * 19349663u);
+                        bool flipU = ((sh & 1u) != 0u);
+                        float roll = (static_cast<float>((sh >> 1) & 255u) / 255.0f - 0.5f) * 0.78f; // +/-22 deg
+                        float crl = cosf(roll), srl = sinf(roll);
+                        float rrx = rx * crl + ux * srl;
+                        float rry = uy * srl;
+                        float rrz = rz * crl + uz * srl;
+                        float uux = ux * crl - rx * srl;
+                        float uuy = uy * crl;
+                        float uuz = uz * crl - rz * srl;
+                        // Inset 4x4 atlas UVs slightly to eliminate adjacent-cell edge bleeding / doubled borders
+                        constexpr float kUvInset = 0.008f;
+                        float u0 = sp.u0 + kUvInset, u1 = sp.u1 - kUvInset;
+                        float v0 = sp.v0 + kUvInset, v1 = sp.v1 - kUvInset;
+                        if (flipU) { float tmp = u0; u0 = u1; u1 = tmp; }
+                        float hw = sp.w * 0.5f, hh = sp.h * 0.5f;
+                        // Group center in world space for SwarmCloud40.fx normal lighting
+                        XMFLOAT3 gc = (sp.groupId < grp.groupCenters.size()) ? grp.groupCenters[sp.groupId] : XMFLOAT3(0, 0, 0);
+                        float gcx = cellX + (gc.x * cy - gc.z * sy);
+                        float gcy = cellY + gc.y;
+                        float gcz = cellZ + (gc.x * sy + gc.z * cy);
+                        float fadeDist = (dist > 18000.0f) ? (1.0f - (dist - 18000.0f) / 8000.0f) : 1.0f;
+                        auto makeCorner = [&](float cxOff, float cyOff, float u, float v) -> VertexPosColor {
+                            float px = wx + rrx * cxOff + uux * cyOff;
+                            float py = wy + rry * cxOff + uuy * cyOff;
+                            float pz = wz + rrz * cxOff + uuz * cyOff;
+                            float nx = px - gcx, ny = py - gcy, nz = pz - gcz;
+                            float nlen = sqrtf(nx * nx + ny * ny + nz * nz);
+                            if (nlen > 1e-4f) { nx /= nlen; ny /= nlen; nz /= nlen; } else { nx = 0; ny = 1; nz = 0; }
+                            float fI = nx * sunX + ny * sunYf + nz * sunZ;
+                            if (fI < -g_fMedianLine)
+                                fI = g_fMinI + (g_fMedI - g_fMinI) * ((1.0f + fI) / (1.0001f - g_fMedianLine));
+                            else
+                                fI = g_fMedI + (1.0f - g_fMedI) * ((fI + g_fMedianLine) / (1.0f + g_fMedianLine));
+                            float cr, cg, cb, ca;
+                            evalBandColor(grp, sp.y + uuy * cyOff, cr, cg, cb, ca);
+                            float rr = (std::min)(1.0f, fI * 0.62f + 0.42f) * cr;
+                            float gg = (std::min)(1.0f, fI * 0.62f + 0.42f) * cg;
+                            float bb = (std::min)(1.0f, fI * 0.60f + 0.45f) * cb;
+                            return {px, py, pz, rr, gg, bb, ca * fadeDist, u, v, 0, 0, 0, 0};
+                        };
+                        CldItem it;
+                        it.dist = dist;
+                        it.v[0] = makeCorner(-hw, -hh, u0, v1);
+                        it.v[1] = makeCorner( hw, -hh, u1, v1);
+                        it.v[2] = makeCorner( hw,  hh, u1, v0);
+                        it.v[3] = makeCorner(-hw,  hh, u0, v0);
+                        items.push_back(it);
+                    }
+                }
+                std::sort(items.begin(), items.end(),
+                          [](const CldItem& a, const CldItem& b) { return a.dist > b.dist; });
+                std::vector<VertexPosColor> verts;
+                verts.reserve(items.size() * 6);
+                for (const auto& it : items) {
+                    verts.push_back(it.v[0]); verts.push_back(it.v[1]); verts.push_back(it.v[2]);
+                    verts.push_back(it.v[0]); verts.push_back(it.v[2]); verts.push_back(it.v[3]);
+                }
+                D3D11_MAPPED_SUBRESOURCE cm = {};
+                if (!verts.empty() && SUCCEEDED(g_ctx->Map(g_cldVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm))) {
+                    memcpy(cm.pData, verts.data(), verts.size() * sizeof(VertexPosColor));
+                    g_ctx->Unmap(g_cldVb, 0);
+                    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+                    XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+                    fc.texFlags = XMFLOAT4(1.0f, 0.0f, 0.0f, 8.0f);
+                    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                    ID3D11ShaderResourceView* srv = ((*activeCldList)[0].useTex02 && g_cloudTex2Srv) ? g_cloudTex2Srv : g_cloudTexSrv;
+                    g_ctx->PSSetShaderResources(0, 1, &srv);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_cldVb, &stride, &offset);
+                    g_ctx->Draw(static_cast<UINT>(verts.size()), 0);
+                }
+            }
+        } else if (g_ovcPuffVb && g_cloudTexSrv) {
+            const float kDomain = isBuildingStorms ? 46000.0f : (classicDayCumulus ? 42000.0f : 28000.0f);
             const float kHalfD = kDomain * 0.5f;
             struct PuffItem { float dist; VertexPosColor v[4]; };
             std::vector<PuffItem> puffItems;
@@ -6206,8 +6571,9 @@ int __cdecl G3D_RenderFrame(void) {
             };
             float dark = (skyState.precipType > 0) ? 0.68f : (classicDayCumulus ? 0.96f : 0.84f);
             for (int pi = 0; pi < kNumPuffs; ++pi) {
-                int clusterIdx = classicDayCumulus ? (pi / 5) : pi;
-                int subIdx     = classicDayCumulus ? (pi % 5) : 0;
+                int clusterSize = isBuildingStorms ? 8 : (classicDayCumulus ? 5 : 1);
+                int clusterIdx = pi / clusterSize;
+                int subIdx     = pi % clusterSize;
                 uint32_t s0 = static_cast<uint32_t>(clusterIdx * 2654435761u) ^ 0x517cc1b7u;
                 uint32_t s1 = s0 * 1597334677u ^ static_cast<uint32_t>(subIdx * 2246822519u);
                 uint32_t s2 = s1 * 2246822519u;
@@ -6218,15 +6584,32 @@ int __cdecl G3D_RenderFrame(void) {
                 float r3 = static_cast<float>((s1 >> 10) & 1023u) / 1023.0f;
                 float r4 = static_cast<float>(s2 & 1023u) / 1023.0f;
 
-                // Flat-bottomed cumulus clusters: 5 overlapping puffs around a common condensation base
-                float offX = classicDayCumulus ? ((r2 - 0.5f) * 1150.0f) : 0.0f;
-                float offZ = classicDayCumulus ? ((r3 - 0.5f) * 1150.0f) : 0.0f;
+                // Flat-bottomed cumulus / towering cumulus (Building Storms) clusters
+                float offX = 0.0f, offZ = 0.0f, wy = 0.0f, hw = 0.0f, hh = 0.0f;
+                float clusterBaseY = cBase + rc * 140.0f;
+                if (isBuildingStorms) {
+                    const bool isTower = (subIdx >= 5); // upper billowing cauliflower domes
+                    const bool isHero  = (clusterIdx % 3 == 0);
+                    float spread = isTower ? 680.0f : 1550.0f;
+                    offX = (r2 - 0.5f) * spread;
+                    offZ = (r3 - 0.5f) * spread;
+                    float yBoost = isTower ? ((isHero ? 520.0f : 310.0f) + r4 * (isHero ? 580.0f : 340.0f)) : 0.0f;
+                    wy = clusterBaseY + yBoost;
+                    hw = isTower ? ((isHero ? 820.0f : 620.0f) + r3 * 420.0f) : ((isHero ? 960.0f : 680.0f) + r3 * 460.0f);
+                    hh = isTower ? ((isHero ? 860.0f : 620.0f) + r4 * 460.0f) : ((isHero ? 560.0f : 380.0f) + r4 * 260.0f);
+                } else if (classicDayCumulus) {
+                    offX = (r2 - 0.5f) * 1150.0f;
+                    offZ = (r3 - 0.5f) * 1150.0f;
+                    wy = clusterBaseY + (subIdx == 0 ? 90.0f : 0.0f);
+                    hw = (subIdx == 0 ? 640.0f : 420.0f) + r3 * 380.0f;
+                    hh = (subIdx == 0 ? 440.0f : 260.0f) + r4 * 240.0f;
+                } else {
+                    wy = cBase - 160.0f + r2 * 640.0f;
+                    hw = 550.0f + r3 * 950.0f;
+                    hh = 240.0f + r4 * 460.0f;
+                }
                 float wx = wrapRel(r0 * kDomain + dx + offX, eyePos.x);
                 float wz = wrapRel(r1 * kDomain + dz + offZ, eyePos.z);
-                float clusterBaseY = cBase + rc * 140.0f;
-                float wy = classicDayCumulus ? (clusterBaseY + (subIdx == 0 ? 90.0f : 0.0f)) : (cBase - 160.0f + r2 * 640.0f);
-                float hw = classicDayCumulus ? ((subIdx == 0 ? 640.0f : 420.0f) + r3 * 380.0f) : (550.0f + r3 * 950.0f);
-                float hh = classicDayCumulus ? ((subIdx == 0 ? 440.0f : 260.0f) + r4 * 240.0f) : (240.0f + r4 * 460.0f);
 
                 int cell = static_cast<int>((s2 >> 20) & 15u);
                 float u0 = static_cast<float>(cell & 3) * 0.25f + 0.01f;
@@ -6234,17 +6617,18 @@ int __cdecl G3D_RenderFrame(void) {
                 float u1 = u0 + 0.23f, v1 = v0 + 0.23f;
 
                 float dist = hypotf(wx - eyePos.x, wz - eyePos.z);
-                float fadeStart = classicDayCumulus ? 15000.0f : 9000.0f;
-                float fadeSpan  = classicDayCumulus ? 6000.0f  : 5000.0f;
+                float fadeStart = isBuildingStorms ? 17000.0f : (classicDayCumulus ? 15000.0f : 9000.0f);
+                float fadeSpan  = isBuildingStorms ? 6500.0f  : (classicDayCumulus ? 6000.0f  : 5000.0f);
                 float alpha = (dist > fadeStart) ? (1.0f - (dist - fadeStart) / fadeSpan) : 1.0f;
                 if (alpha <= 0.05f || dist < 120.0f) continue;
-                alpha *= classicDayCumulus ? 0.94f : 0.88f;
+                alpha *= isBuildingStorms ? 0.96f : (classicDayCumulus ? 0.94f : 0.88f);
                 float topR = classicDayCumulus ? 1.00f : (dark + 0.10f);
                 float topG = classicDayCumulus ? 1.00f : (dark + 0.10f);
                 float topB = classicDayCumulus ? 1.00f : ((dark + 0.10f) * 1.02f);
-                float botR = classicDayCumulus ? 0.74f : (dark - 0.14f);
-                float botG = classicDayCumulus ? 0.78f : (dark - 0.14f);
-                float botB = classicDayCumulus ? 0.86f : ((dark - 0.14f) * 1.04f);
+                // Soft cool slate-blue-grey flat undersides for Building Storms towering cumulus
+                float botR = isBuildingStorms ? (subIdx >= 5 ? 0.82f : 0.66f) : (classicDayCumulus ? 0.74f : (dark - 0.14f));
+                float botG = isBuildingStorms ? (subIdx >= 5 ? 0.86f : 0.71f) : (classicDayCumulus ? 0.78f : (dark - 0.14f));
+                float botB = isBuildingStorms ? (subIdx >= 5 ? 0.92f : 0.80f) : (classicDayCumulus ? 0.86f : ((dark - 0.14f) * 1.04f));
 
                 // Camera-facing XZ billboard so no edge-on flat cards ever appear
                 float invD = 1.0f / dist;
@@ -6273,7 +6657,9 @@ int __cdecl G3D_RenderFrame(void) {
                 g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                 ID3D11ShaderResourceView* puffSrv = g_cloudTexSrv;
                 if (classicDayCumulus) {
-                    if (skyState.cloudCoverage <= 0.45 && g_cumulusFewSrv) puffSrv = g_cumulusFewSrv;
+                    if (isBuildingStorms && g_cbScatSrv) puffSrv = g_cbScatSrv;
+                    else if (isBuildingStorms && g_cumulusBknSrv) puffSrv = g_cumulusBknSrv;
+                    else if (skyState.cloudCoverage <= 0.45 && g_cumulusFewSrv) puffSrv = g_cumulusFewSrv;
                     else if (g_cumulusScatSrv) puffSrv = g_cumulusScatSrv;
                     else if (g_cumulusFewSrv) puffSrv = g_cumulusFewSrv;
                 }
@@ -6292,6 +6678,7 @@ int __cdecl G3D_RenderFrame(void) {
         float cTop  = (skyState.cloudTopM > cBase + 200.0) ? static_cast<float>(skyState.cloudTopM) : (cBase + 1100.0f);
         XMMATRIX cloudWorld = XMMatrixTranslation(eyePos.x, cBase - 1500.0f, eyePos.z);
         XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(cloudWorld * view * proj));
+        XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(cloudWorld));
         float cov = static_cast<float>(skyState.cloudCoverage);
         if (cov > 1.0f) cov = 1.0f;
         fc.terrainRect = XMFLOAT4(cBase, cTop, 0.0f, 0.0f);
@@ -6302,6 +6689,7 @@ int __cdecl G3D_RenderFrame(void) {
         if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
         g_ctx->IASetVertexBuffers(0, 1, &g_cloudVb, &stride, &offset);
         g_ctx->Draw(g_cloudVertCount, 0);
+        XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
         g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
         ++g_bucketDraws[BUCKET_ALPHA];
@@ -6327,7 +6715,8 @@ int __cdecl G3D_RenderFrame(void) {
             fc.texFlags = XMFLOAT4(1.0f, scrollSpd, inten, 6.0f);
             g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
             if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
-            if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+            // Disable depth test so the camera-centered rain cylinder never slices a semicircle into the runway/ground
+            if (g_dsHud) g_ctx->OMSetDepthStencilState(g_dsHud, 0);
             if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
             g_ctx->PSSetShaderResources(0, 1, &pTex);
             g_ctx->IASetVertexBuffers(0, 1, &g_precipCylVb, &stride, &offset);

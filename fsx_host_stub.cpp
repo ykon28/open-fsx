@@ -472,13 +472,13 @@ struct FreeFlightDialogResult {
     int  acIdx = 0;
     char icao[16] = {};
     char destIcao[16] = {};
-    int  wxIdx = 0;
-    int  todIdx = 0;
+    int  wxIdx = 3; // Fair Weather
+    int  todIdx = 4; // Noon (12:00)
     bool showAtc = false;
     bool shadowsOn = true;
     bool approachLightsOn = true;
     bool showHud = false;
-    int  cloudMode = 0; // 0 = Volumetric 3D, 1 = Classic FSX
+    int  cloudMode = 1; // 0 = Volumetric 3D, 1 = Classic FSX
 };
 
 static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, FreeFlightDialogResult& res) {
@@ -581,9 +581,12 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     addCtrl("BUTTON", "3. Weather & Time of Day", BS_GROUPBOX, 0, 268, 74, 242, 82, 0);
     addCtrl("STATIC", "Weather:", 0, 0, 280, 96, 62, 18, 0);
     st.cbWx = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 93, 152, 180, 4);
-    const char* kWxItems[6] = {"Fair Weather", "Scattered Clouds", "Overcast", "Thunderstorms", "Snow", "Clear Skies"};
-    for (int i = 0; i < 6; ++i) SendMessageA(st.cbWx, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kWxItems[i]));
-    SendMessageA(st.cbWx, CB_SETCURSEL, res.wxIdx % 6, 0);
+    const char* kWxItems[10] = {
+        "Clear Skies", "Building Storms", "Cold Fronts", "Fair Weather", "Fogged In",
+        "Gray and Rainy", "Heavy Snows", "Major Thunderstorm", "Stormy Weather", "Winter Wonderland"
+    };
+    for (int i = 0; i < 10; ++i) SendMessageA(st.cbWx, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kWxItems[i]));
+    SendMessageA(st.cbWx, CB_SETCURSEL, ((res.wxIdx % 10) + 10) % 10, 0);
 
     addCtrl("STATIC", "Time:", 0, 0, 280, 126, 62, 18, 0);
     st.cbTod = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 123, 152, 160, 5);
@@ -1713,7 +1716,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     std::vector<FSX_GpsNearestAirport> gpsNearestCache;
     bool nKeyWasDown = false, mKeyWasDown = false, zKeyWasDown = false;
     bool f4KeyWasDown = false, f5KeyWasDown = false, f6KeyWasDown = false, f9KeyWasDown = false;
-    int wxPresetIdx = 0;
+    int wxPresetIdx = 3; // Fair Weather (matches FSX default)
     bool k1WasDown = false, k2WasDown = false, k3WasDown = false;
     auto build_gps_route = [&](const char* origIcao, double origLat, double origLon, const char* dstIdent) {
         gpsRoute.clear();
@@ -2040,7 +2043,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         atcState.aiTrafficCount = static_cast<int>(aiUnits.size());
     };
     init_ai_traffic_for_airport(activeIcao, rwySpawnAlt, rwySpawnHdg);
-    int initTodIdx = 0;
+    int initTodIdx = 4; // Noon (12:00)
     if (useExternalMenu) {
         std::vector<const char*> acTitles;
         acTitles.reserve(aircraftList.size());
@@ -2051,7 +2054,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         ffr.acIdx = activeAcIdx;
         _snprintf_s(ffr.icao, sizeof(ffr.icao), _TRUNCATE, "%s", activeIcao);
         ffr.wxIdx = wxPresetIdx;
-        ffr.todIdx = 0;
+        ffr.todIdx = 4;
         ffr.showAtc = showAtc;
         ffr.shadowsOn = shadowsOn;
         ffr.approachLightsOn = approachLightsOn;
@@ -2099,7 +2102,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         } else {
             build_gps_route(activeIcao, rwySpawnLat, rwySpawnLon, nullptr);
         }
-        wxPresetIdx = ffr.wxIdx % 6;
+        wxPresetIdx = ((ffr.wxIdx % 10) + 10) % 10;
         if (pWxPreset) {
             pWxPreset(wxPresetIdx);
             if (pWxGetSky && pSimWind) {
@@ -2611,7 +2614,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                         }
                         QueryPerformanceCounter(&qpcPrev);
                     } else if ((uAct == 5 || uAct == 6) && pWxPreset) {
-                        wxPresetIdx = (wxPresetIdx + (uAct == 5 ? 5 : 1)) % 6;
+                        wxPresetIdx = (wxPresetIdx + (uAct == 5 ? 9 : 1)) % 10;
                         pWxPreset(wxPresetIdx);
                         if (pWxGetSky && pSimWind) {
                             FSX_SkyStateHost sky = {};
@@ -3007,7 +3010,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     bridge.resetReq = true;
                     ReleaseSRWLockExclusive(&bridge.lock);
                 } else if (rc.type == SimConnectRemoteCmd::CMD_SET_WX && pWxPreset) {
-                    wxPresetIdx = ((static_cast<int>(rc.a) % 6) + 6) % 6;
+                    wxPresetIdx = ((static_cast<int>(rc.a) % 10) + 10) % 10;
                     pWxPreset(wxPresetIdx);
                     if (pWxGetSky && pSimWind) {
                         FSX_SkyStateHost sky = {};
@@ -3123,7 +3126,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 int todH = static_cast<int>(curTod);
                 int todM = static_cast<int>((curTod - todH) * 60.0 + 0.5);
                 char titleBuf[256];
-                static const char* kWxTags[6] = {"FAIR", "SCT", "OVC", "STORM", "SNOW", "CLR"};
+                static const char* kWxTags[10] = {
+                    "CLR", "BLDSTORM", "CFRONTS", "FAIR", "FOG", "GRAYRAIN", "SNOW", "TSTORM", "STORMY", "WWONDER"
+                };
                 char extraTag[48] = {};
                 if (replayMode && !replayBuf.empty()) {
                     _snprintf_s(extraTag, sizeof(extraTag), _TRUNCATE, " [REPLAY %.1f/%.1fs]",
@@ -3133,7 +3138,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 }
                 _snprintf_s(titleBuf, sizeof(titleBuf), _TRUNCATE,
                             "FSX [%s %s %s %s %02d:%02d %s]%s ALT:%.0fm IAS:%.0fkt HDG:%.0f FLP:%.0f%% GEAR:%s BAT:%.1fV | [F1-F4:Thr F5-F8:Flp G:Gear S:View]",
-                            acFolder, activeIcao, camTag, phaseTag, todH, todM, kWxTags[wxPresetIdx % 6], extraTag,
+                            acFolder, activeIcao, camTag, phaseTag, todH, todM, kWxTags[wxPresetIdx % 10], extraTag,
                             st.altMeters, st.airspeedKts, st.headingDeg,
                             flapsSetting * 100.0, sysState.gearPos > 0.5 ? "DN" : "UP", sysState.busVolts);
                 SetWindowTextA(hwnd, titleBuf);
@@ -3499,9 +3504,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 _snprintf_s(uiState.aircraftFolder, sizeof(uiState.aircraftFolder), _TRUNCATE, "%s", ac.folder);
             }
             _snprintf_s(uiState.airportIcao, sizeof(uiState.airportIcao), _TRUNCATE, "%s", activeIcao);
-            static const char* kWxFullNames[6] = {"Fair Weather", "Scattered Clouds", "Overcast", "Thunderstorms", "Snow", "Clear Skies"};
+            static const char* kWxFullNames[10] = {
+                "Clear Skies", "Building Storms", "Cold Fronts", "Fair Weather", "Fogged In",
+                "Gray and Rainy", "Heavy Snows", "Major Thunderstorm", "Stormy Weather", "Winter Wonderland"
+            };
             static const char* kTodNames[5]    = {"Afternoon (15:00)", "Dusk (18:24)", "Night (22:00)", "Dawn (06:12)", "Noon (12:00)"};
-            _snprintf_s(uiState.weatherName, sizeof(uiState.weatherName), _TRUNCATE, "%s", kWxFullNames[wxPresetIdx % 6]);
+            _snprintf_s(uiState.weatherName, sizeof(uiState.weatherName), _TRUNCATE, "%s", kWxFullNames[wxPresetIdx % 10]);
             _snprintf_s(uiState.todLabel, sizeof(uiState.todLabel), _TRUNCATE, "%s", kTodNames[todIdx % 5]);
             uiState.shadowsOn = shadowsOn ? 1 : 0;
             uiState.approachLightsOn = approachLightsOn ? 1 : 0;
