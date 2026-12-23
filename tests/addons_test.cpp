@@ -26,7 +26,11 @@ int main() {
     bool isX64 = false;
     std::string arch;
     if (!check(fsx_pe_is_x64(probe64.c_str(), &isX64, &arch), "PE read addon_probe.dll")) return 1;
+#if defined(_WIN64)
     if (!check(isX64 && arch == "x64", "addon_probe.dll detected as x64")) return 1;
+#else
+    if (!check(!isX64 && arch == "x86", "addon_probe.dll detected as x86")) return 1;
+#endif
 
     // Also verify the 32-bit gauge probe is cleanly gated as x86 when present.
     const std::string probe32 = std::string(exeDir) + "gauge32_probe.dll";

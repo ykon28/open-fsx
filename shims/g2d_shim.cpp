@@ -92,7 +92,7 @@ struct FSX_AtcDisplayState {
     char stationTitle[48];
     char lastAtcMsg[128];
     char lastPilotMsg[128];
-    char options[4][64];
+    char options[6][64];
     int  optionCount;
     int  aiTrafficCount;
     char taxiInfo[64];
@@ -1440,7 +1440,7 @@ public:
         for (int i = 0; i < atc->optionCount && i < 4; ++i) {
             char opt[72];
             snprintf(opt, sizeof(opt), "%d - %s", i + 1, atc->options[i]);
-            push_text(v, opt, xL + 0.03f, yB + 0.32f - i * 0.075f, 0.008f, 0.016f, 0.92f, 0.96f, 1.0f, 1.0f);
+            push_text(v, opt, xL + 0.03f, yB + 0.34f - i * 0.054f, 0.008f, 0.015f, 0.92f, 0.96f, 1.0f, 1.0f);
         }
 
         UINT strideHud = sizeof(HudVertex), offset = 0;

@@ -1,5 +1,8 @@
 // Clean-room weather.dll implementation (ISA atmosphere + METAR parser)
+#include <windows.h>
+#include <wininet.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,10 +96,15 @@ int __cdecl Weather_ParseMetar(const char* metar) {
         if (miles > 0.0) g_seaLevel.visibilityMeters = miles * 1609.34;
     }
 
-    // Parse QNH (Qpppp)
+    // Parse QNH (Qpppp) or US altimeter (Axxxx inHg * 100)
     const char* q = strstr(metar, " Q");
     if (q && q[2] >= '0' && q[2] <= '9') {
         g_seaLevel.pressureHpa = static_cast<double>(atoi(q + 2));
+    } else if (const char* al = strstr(metar, " A")) {
+        if (al[2] >= '2' && al[2] <= '3' && al[3] >= '0' && al[3] <= '9') {
+            double inHg = static_cast<double>(atoi(al + 2)) / 100.0;
+            if (inHg > 26.0 && inHg < 33.0) g_seaLevel.pressureHpa = inHg * 33.8639;
+        }
     }
 
     // Parse cloud coverage & height (e.g. FEW025, SCT040, BKN020, OVC012)
@@ -214,6 +222,38 @@ int __cdecl Weather_SetPreset(int presetIdx) {
         break;
     }
     return 0;
+}
+
+// Ordinal 43: Fetch live raw METAR from aviationweather.gov (4s timeout) and apply
+int __cdecl Weather_FetchLiveMetar(const char* icao) {
+    if (!g_weatherInitialized || !icao || strlen(icao) < 3) return -1;
+    char cleanIcao[16] = {};
+    size_t oi = 0;
+    for (size_t i = 0; icao[i] && oi + 1 < sizeof(cleanIcao); ++i) {
+        char c = icao[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            cleanIcao[oi++] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+        }
+    }
+    if (oi < 3) return -1;
+    char url[256] = {};
+    _snprintf_s(url, sizeof(url), _TRUNCATE, "https://aviationweather.gov/api/data/metar?ids=%s&format=raw", cleanIcao);
+
+    HINTERNET hNet = InternetOpenA("Open-FSX/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (!hNet) return -1;
+    DWORD timeoutMs = 4000;
+    InternetSetOptionA(hNet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+    InternetSetOptionA(hNet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
+    HINTERNET hUrl = InternetOpenUrlA(hNet, url, nullptr, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
+    if (!hUrl) { InternetCloseHandle(hNet); return -1; }
+    char buf[512] = {};
+    DWORD bytesRead = 0;
+    BOOL ok = InternetReadFile(hUrl, buf, sizeof(buf) - 1, &bytesRead);
+    InternetCloseHandle(hUrl);
+    InternetCloseHandle(hNet);
+    if (!ok || bytesRead < 8) return -1;
+    buf[bytesRead] = '\0';
+    return Weather_ParseMetar(buf);
 }
 
 // Ordinal 39: Query ISA-adjusted atmosphere at altitude (meters MSL)

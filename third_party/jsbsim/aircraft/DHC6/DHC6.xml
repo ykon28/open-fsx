@@ -120,7 +120,7 @@
             <location unit="IN">
                 <x> 75.5 </x>
                 <y> 0 </y>
-                <z> -118.2 </z>
+                <z> -74.5 </z>
             </location>
             <static_friction> 0.8 </static_friction>
             <dynamic_friction> 0.5 </dynamic_friction>
@@ -129,13 +129,13 @@
             <damping_coeff unit="LBS/FT/SEC"> 994.2 </damping_coeff>
             <max_steer unit="DEG"> 15 </max_steer>
             <brake_group> NONE </brake_group>
-            <retractable>0</retractable>
+            <retractable>1</retractable>
         </contact>
         <contact type="BOGEY" name="LEFT_MLG">
             <location unit="IN">
                 <x> 245.9 </x>
                 <y> -77.3 </y>
-                <z> -117.5 </z>
+                <z> -72.0 </z>
             </location>
             <static_friction> 0.8 </static_friction>
             <dynamic_friction> 0.5 </dynamic_friction>
@@ -144,13 +144,13 @@
             <damping_coeff unit="LBS/FT/SEC"> 1988.4 </damping_coeff>
             <max_steer unit="DEG"> 0.0 </max_steer>
             <brake_group> LEFT </brake_group>
-            <retractable>0</retractable>
+            <retractable>1</retractable>
         </contact>
         <contact type="BOGEY" name="RIGHT_MLG">
             <location unit="IN">
                 <x> 245.9 </x>
                 <y> 77.3 </y>
-                <z> -117.5 </z>
+                <z> -72.0 </z>
             </location>
             <static_friction> 0.8 </static_friction>
             <dynamic_friction> 0.5 </dynamic_friction>
@@ -159,7 +159,7 @@
             <damping_coeff unit="LBS/FT/SEC"> 1988.4 </damping_coeff>
             <max_steer unit="DEG"> 0.0 </max_steer>
             <brake_group> RIGHT </brake_group>
-            <retractable>0</retractable>
+            <retractable>1</retractable>
         </contact>
     </ground_reactions>
     <propulsion>
@@ -177,6 +177,7 @@
                     <pitch> 0.0 </pitch>
                     <yaw> 0.0 </yaw>
                 </orient>
+                <sense> 1 </sense>
             </thruster>
         </engine>
         <engine file="PT6A-27">
@@ -193,6 +194,7 @@
                     <pitch> 0.0 </pitch>
                     <yaw> 0.0 </yaw>
                 </orient>
+                <sense> -1 </sense>
             </thruster>
         </engine>
         <tank type="FUEL">    <!-- Tank number 0 -->

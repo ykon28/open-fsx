@@ -85,6 +85,7 @@ add_library(weather SHARED
     shims/weather_shim.def
 )
 set_target_properties(weather PROPERTIES PREFIX "" OUTPUT_NAME "weather")
+target_link_libraries(weather PRIVATE wininet)
 
 add_library(sound SHARED
     shims/sound_shim.cpp
@@ -369,21 +370,23 @@ endif()
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     find_program(VSWHERE_EXE vswhere
         HINTS "C:/Program Files (x86)/Microsoft Visual Studio/Installer")
-    set(VCVARS32 "")
+    set(VCVARS32_CMD "")
     if(VSWHERE_EXE)
         execute_process(
             COMMAND "${VSWHERE_EXE}" -latest -products * -property installationPath
             OUTPUT_VARIABLE _vs_install_path
             OUTPUT_STRIP_TRAILING_WHITESPACE)
         if(_vs_install_path AND EXISTS "${_vs_install_path}/VC/Auxiliary/Build/vcvars32.bat")
-            set(VCVARS32 "${_vs_install_path}/VC/Auxiliary/Build/vcvars32.bat")
+            set(VCVARS32_CMD "call \"${_vs_install_path}/VC/Auxiliary/Build/vcvars32.bat\" >nul")
+        elseif(_vs_install_path AND EXISTS "${_vs_install_path}/Common7/Tools/VsDevCmd.bat")
+            set(VCVARS32_CMD "call \"${_vs_install_path}/Common7/Tools/VsDevCmd.bat\" -no_logo -arch=x86 -host_arch=amd64 >nul")
         endif()
     endif()
-    if(NOT VCVARS32 AND EXISTS "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars32.bat")
-        set(VCVARS32 "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars32.bat")
+    if(NOT VCVARS32_CMD AND EXISTS "C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars32.bat")
+        set(VCVARS32_CMD "call \"C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars32.bat\" >nul")
     endif()
 
-    if(VCVARS32)
+    if(VCVARS32_CMD)
         if(EXISTS "${P3D_GAUGES_INC}/gauges.h")
             set(GAUGES_SDK_INC "${P3D_GAUGES_INC}")
         elseif(FSX_INSTALL_ROOT AND EXISTS "${FSX_INSTALL_ROOT}/SDK/SimObject Creation Kit/Panels and Gauges SDK/inc/gauges.h")
@@ -395,7 +398,7 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         set(GAUGE32_SCRIPT "${CMAKE_BINARY_DIR}/build_gauge32.bat")
         file(WRITE "${GAUGE32_SCRIPT}"
             "@echo off\r\n"
-            "call \"${VCVARS32}\" >nul\r\n"
+            "${VCVARS32_CMD}\r\n"
             "cl /nologo /EHsc /O2 /LD /Fe:\"${GAUGE32_BIN}/gauge32_probe.dll\" /Fo:\"${CMAKE_BINARY_DIR}/gauge32_probe.obj\" \"${CMAKE_SOURCE_DIR}/tools/gauge32_probe.cpp\"\r\n"
             "if errorlevel 1 exit /b %errorlevel%\r\n")
         if(GAUGES_SDK_INC)

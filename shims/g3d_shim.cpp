@@ -527,10 +527,24 @@ const char* kCleanRoomHlsl2 = R"(
 
         waterCol = lerp(waterCol, float3(0.88f, 0.93f, 0.96f) * (0.72f + 0.28f * lightFactor_sun), totalSurf * 0.75f);
         waterCol = lerp(waterCol, (0.8f * lightFactor_sun + 0.2f) * whiteCap, crashFactor * 0.65f);
-        waterCol += float3(1.0f, 0.94f, 0.80f) * specularFactor;
+        float3 glintCol = lerp(float3(1.0f, 0.68f, 0.34f), float3(1.0f, 0.95f, 0.86f), saturate(sun.y * 2.5f));
+        waterCol += glintCol * specularFactor;
         litCol = lerp(litCol, float4(waterCol, 1.0f), waterMask);
     }
-    return lerp(litCol, float4(fogColor.rgb, litCol.a), input.fog);
+    // Sun-aligned Mie aerial-perspective glow + subtle altitude haze thinning + soft highlight roll-off
+    float3 fragViewDir = normalize(wPos - camPos.xyz);
+    float mieGlow = pow(saturate(dot(fragViewDir, sun)), 6.0f) * dayFactor * (0.35f + 0.65f * duskFactor);
+    float3 scatterFog = fogColor.rgb + lerp(float3(1.0f, 0.58f, 0.26f), float3(1.0f, 0.92f, 0.78f), saturate(sun.y * 2.0f)) * mieGlow * 0.42f;
+    float altHazeScale = 1.0f - saturate((wPos.y - 600.0f) / 3800.0f) * 0.32f;
+    float finalFog = saturate(input.fog * altHazeScale);
+    float3 outRgb = lerp(litCol.rgb, scatterFog, finalFog);
+    // Soft Reinhard-style highlight roll-off above 0.85 to prevent harsh clipping
+    float maxC = max(outRgb.r, max(outRgb.g, outRgb.b));
+    if (maxC > 0.88f) {
+        float rolled = 0.88f + (maxC - 0.88f) / (1.0f + (maxC - 0.88f) * 1.4f);
+        outRgb *= (rolled / maxC);
+    }
+    return float4(outRgb, litCol.a);
 }
 )";
 
@@ -861,6 +875,13 @@ ID3D11RenderTargetView*   g_vcRtv1 = nullptr;
 ID3D11ShaderResourceView* g_vcSrv1 = nullptr;
 ID3D11RenderTargetView*   g_vcRtv2 = nullptr;
 ID3D11ShaderResourceView* g_vcSrv2 = nullptr;
+ID3D11RenderTargetView*   g_vcRtv3 = nullptr;
+ID3D11ShaderResourceView* g_vcSrv3 = nullptr;
+ID3D11RenderTargetView*   g_vcRtv4 = nullptr;
+ID3D11ShaderResourceView* g_vcSrv4 = nullptr;
+ID3D11ShaderResourceView* g_kaDecalsSrv = nullptr;
+enum VcAircraftKind { VC_KIND_GENERIC = 0, VC_KIND_C172 = 1, VC_KIND_KINGAIR = 2 };
+VcAircraftKind            g_vcKind = VC_KIND_GENERIC;
 ID3D11VertexShader*       g_vc2dVs = nullptr;
 ID3D11PixelShader*        g_vc2dPs = nullptr;
 ID3D11InputLayout*        g_vc2dLayout = nullptr;
@@ -1994,6 +2015,11 @@ void __cdecl G3D_Deinit(void) {
     if (g_vc2dLayout)    { g_vc2dLayout->Release();    g_vc2dLayout = nullptr; }
     if (g_vc2dPs)        { g_vc2dPs->Release();        g_vc2dPs = nullptr; }
     if (g_vc2dVs)        { g_vc2dVs->Release();        g_vc2dVs = nullptr; }
+    if (g_kaDecalsSrv)   { g_kaDecalsSrv->Release();   g_kaDecalsSrv = nullptr; }
+    if (g_vcSrv4)        { g_vcSrv4->Release();        g_vcSrv4 = nullptr; }
+    if (g_vcRtv4)        { g_vcRtv4->Release();        g_vcRtv4 = nullptr; }
+    if (g_vcSrv3)        { g_vcSrv3->Release();        g_vcSrv3 = nullptr; }
+    if (g_vcRtv3)        { g_vcRtv3->Release();        g_vcRtv3 = nullptr; }
     if (g_vcSrv2)        { g_vcSrv2->Release();        g_vcSrv2 = nullptr; }
     if (g_vcRtv2)        { g_vcRtv2->Release();        g_vcRtv2 = nullptr; }
     if (g_vcSrv1)        { g_vcSrv1->Release();        g_vcSrv1 = nullptr; }
@@ -4162,6 +4188,11 @@ static void ensure_vc_gauge_resources() {
     };
     makeRt(&g_vcRtv1, &g_vcSrv1);
     makeRt(&g_vcRtv2, &g_vcSrv2);
+    makeRt(&g_vcRtv3, &g_vcSrv3);
+    makeRt(&g_vcRtv4, &g_vcSrv4);
+    if (!g_kaDecalsSrv) {
+        g_kaDecalsSrv = load_fsx_rel_srv("SimObjects\\Airplanes\\Beech_King_Air_350\\panel\\Kingair_Panel_Decals.bmp");
+    }
 
     if (!g_vc2dVs) {
         const char* hlsl = R"(
@@ -4842,8 +4873,241 @@ static void render_vc_cockpit_textures() {
         }
     };
 
-    renderSheet(g_vcRtv1, 1);
-    renderSheet(g_vcRtv2, 2);
+    auto renderKingAirSheet = [&](ID3D11RenderTargetView* rtv, int sheetIdx) {
+        if (!rtv) return;
+        const float dim = (sheetIdx <= 2) ? 512.0f : 256.0f;
+        const float clearCol[4] = {0.03f, 0.03f, 0.04f, 1.0f};
+        g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        g_ctx->ClearRenderTargetView(rtv, clearCol);
+        D3D11_VIEWPORT vp = {0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f};
+        g_ctx->RSSetViewports(1, &vp);
+        g_ctx->RSSetState(g_rsApBg ? g_rsApBg : g_rsSolid);
+        g_ctx->OMSetDepthStencilState(g_dsHud, 0);
+        if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+
+        std::vector<Vc2dVert> tris, lines;
+        tris.reserve(4096);
+        lines.reserve(4096);
+        auto kx = [&](float px) -> float { return (px / dim) * 2.0f - 1.0f; };
+        auto ky = [&](float py) -> float { return 1.0f - (py / dim) * 2.0f; };
+        auto kTri = [&](float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
+            if (tris.size() + 3 > 16384) return;
+            tris.push_back({x0, y0, r, g, b, a});
+            tris.push_back({x1, y1, r, g, b, a});
+            tris.push_back({x2, y2, r, g, b, a});
+        };
+        auto kQuad = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+            kTri(kx(x0), ky(y0), kx(x1), ky(y0), kx(x1), ky(y1), r, g, b, a);
+            kTri(kx(x0), ky(y0), kx(x1), ky(y1), kx(x0), ky(y1), r, g, b, a);
+        };
+        auto kLine = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a) {
+            if (lines.size() + 2 > 16384) return;
+            lines.push_back({kx(x0), ky(y0), r, g, b, a});
+            lines.push_back({kx(x1), ky(y1), r, g, b, a});
+        };
+        auto kCircle = [&](float cx, float cy, float rad, float r, float g, float b, float a, int segs = 28) {
+            for (int i = 0; i < segs; ++i) {
+                float a0 = (static_cast<float>(i) / segs) * 2.0f * kPi;
+                float a1 = (static_cast<float>(i + 1) / segs) * 2.0f * kPi;
+                kTri(kx(cx), ky(cy), kx(cx + cosf(a0) * rad), ky(cy + sinf(a0) * rad),
+                     kx(cx + cosf(a1) * rad), ky(cy + sinf(a1) * rad), r, g, b, a);
+            }
+        };
+        auto kDial = [&](float x, float y, float w, float h, float norm01, float ar, float ag, float ab) {
+            float cx = x + w * 0.5f, cy = y + h * 0.5f, rad = (std::min)(w, h) * 0.46f;
+            kCircle(cx, cy, rad * 1.04f, 0.14f, 0.15f, 0.17f, 1.0f, 24);
+            kCircle(cx, cy, rad * 0.94f, 0.05f, 0.05f, 0.07f, 1.0f, 24);
+            // Green normal arc + ticks
+            for (int i = 0; i <= 10; ++i) {
+                float ang = (135.0f + static_cast<float>(i) * 27.0f) * (kPi / 180.0f);
+                float r0 = rad * ((i % 2 == 0) ? 0.72f : 0.80f), r1 = rad * 0.90f;
+                float tr = (i >= 8) ? 0.95f : ar, tg = (i >= 8) ? 0.25f : ag, tb = (i >= 8) ? 0.20f : ab;
+                kLine(cx + cosf(ang) * r0, cy + sinf(ang) * r0, cx + cosf(ang) * r1, cy + sinf(ang) * r1, tr, tg, tb, 1.0f);
+            }
+            float cl = (norm01 < 0.0f) ? 0.0f : (norm01 > 1.0f ? 1.0f : norm01);
+            float nAng = (135.0f + cl * 270.0f) * (kPi / 180.0f);
+            kLine(cx, cy, cx + cosf(nAng) * rad * 0.78f, cy + sinf(nAng) * rad * 0.78f, 0.96f, 0.96f, 0.92f, 1.0f);
+            kCircle(cx, cy, rad * 0.11f, 0.35f, 0.36f, 0.38f, 1.0f, 12);
+        };
+        auto drawKaTex = [&](ID3D11ShaderResourceView* srv, float x, float y, float w, float h, float rotDeg = 0.0f) {
+            if (!srv || !g_vcTex2dVs || !g_vcTex2dPs || !g_vcTex2dLayout || !g_vcTex2dVb || !g_vcTexSamp) return;
+            float cx = x + w * 0.5f, cy = y + h * 0.5f;
+            float rad = rotDeg * (kPi / 180.0f), cs = cosf(rad), sn = sinf(rad);
+            float x0 = -w * 0.5f, x1 = w * 0.5f, y0 = -h * 0.5f, y1 = h * 0.5f;
+            auto rx = [&](float lx, float ly) { return kx(cx + lx * cs - ly * sn); };
+            auto ry = [&](float lx, float ly) { return ky(cy + lx * sn + ly * cs); };
+            VcTex2dVert q[6] = {
+                {rx(x0, y0), ry(x0, y0), 0.0f, 0.0f, litR, litG, litB, 1.0f},
+                {rx(x1, y0), ry(x1, y0), 1.0f, 0.0f, litR, litG, litB, 1.0f},
+                {rx(x1, y1), ry(x1, y1), 1.0f, 1.0f, litR, litG, litB, 1.0f},
+                {rx(x0, y0), ry(x0, y0), 0.0f, 0.0f, litR, litG, litB, 1.0f},
+                {rx(x1, y1), ry(x1, y1), 1.0f, 1.0f, litR, litG, litB, 1.0f},
+                {rx(x0, y1), ry(x0, y1), 0.0f, 1.0f, litR, litG, litB, 1.0f},
+            };
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(g_ctx->Map(g_vcTex2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                memcpy(m.pData, q, sizeof(q));
+                g_ctx->Unmap(g_vcTex2dVb, 0);
+                UINT st = sizeof(VcTex2dVert), off = 0;
+                g_ctx->IASetInputLayout(g_vcTex2dLayout);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vcTex2dVb, &st, &off);
+                g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                g_ctx->VSSetShader(g_vcTex2dVs, nullptr, 0);
+                g_ctx->PSSetShader(g_vcTex2dPs, nullptr, 0);
+                g_ctx->PSSetShaderResources(0, 1, &srv);
+                g_ctx->PSSetSamplers(0, 1, &g_vcTexSamp);
+                g_ctx->Draw(6, 0);
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                g_ctx->PSSetShaderResources(0, 1, &nullSrv);
+            }
+        };
+
+        if (sheetIdx == 1) {
+            // [VCockpit01] ($KINGAIR_1, 512x512)
+            float engNorm = (tel.rpm / 2700.0f);
+            float thrNorm = tel.throttle;
+            kDial(0,   0, 74, 74, 0.35f + 0.45f * thrNorm, 0.25f, 0.85f, 0.35f); // ITT1
+            kDial(79,  0, 74, 74, 0.35f + 0.45f * thrNorm, 0.25f, 0.85f, 0.35f); // ITT2
+            kDial(0,  74, 74, 74, 0.15f + 0.70f * thrNorm, 0.25f, 0.85f, 0.35f); // Torque1
+            kDial(79, 74, 74, 74, 0.15f + 0.70f * thrNorm, 0.25f, 0.85f, 0.35f); // Torque2
+            kDial(0, 148, 74, 74, 0.55f + 0.35f * thrNorm, 0.25f, 0.85f, 0.35f); // PropRPM1
+            kDial(79,148, 74, 74, 0.55f + 0.35f * thrNorm, 0.25f, 0.85f, 0.35f); // PropRPM2
+            kDial(0, 222, 74, 74, engNorm, 0.25f, 0.85f, 0.35f);                 // RPM1
+            kDial(79,222, 74, 74, engNorm, 0.25f, 0.85f, 0.35f);                 // RPM2
+            kDial(0, 296, 74, 74, 0.20f + 0.60f * thrNorm, 0.25f, 0.85f, 0.35f); // FuelFlow1
+            kDial(79,296, 74, 74, 0.20f + 0.60f * thrNorm, 0.25f, 0.85f, 0.35f); // FuelFlow2
+            kDial(0, 371, 74, 74, 0.55f, 0.25f, 0.85f, 0.35f);                   // Oil PT1
+            kDial(79,371, 74, 74, 0.55f, 0.25f, 0.85f, 0.35f);                   // Oil PT2
+            kQuad(2, 447, 125, 512, 0.08f, 0.10f, 0.12f, 1.0f);                  // Altimeter selector
+            kQuad(131, 481, 305, 509, 0.08f, 0.09f, 0.10f, 1.0f);                // Autofeather light
+            // Center flight instruments (face + card/needle)
+            drawKaTex(g_vcGauges.vsiDial.srv,       158,   0, 154, 154);                                  // VSI
+            if (g_vcGauges.vsiNeedle.srv) {
+                float vsDeg = (std::max)(-170.0f, (std::min)(170.0f, tel.verticalSpeedFpm * 0.085f));
+                drawKaTex(g_vcGauges.vsiNeedle.srv, 195,  69,  80,  16, vsDeg + 180.0f);
+            }
+            drawKaTex(g_vcGauges.vor1Dial.srv,      157, 156, 157, 160);                                  // RMI
+            if (g_vcGauges.vor1Card.srv) {
+                drawKaTex(g_vcGauges.vor1Card.srv,  169, 168, 133, 136, -tel.headingDeg);
+            }
+            drawKaTex(g_vcGauges.altimeterDial.srv, 154, 317, 157, 160);                                  // Altimeter
+            if (g_vcGauges.altNeedle1k.srv) {
+                float altFt = tel.altMeters * 3.28084f;
+                drawKaTex(g_vcGauges.altNeedle1k.srv, 195, 389, 75, 16, fmodf(altFt, 1000.0f) * 0.36f - 90.0f);
+            }
+            // Right primary instruments (bezel FIRST, then live card/compass/horizon ON TOP)
+            drawKaTex(g_vcGauges.attitudeBezel.srv, 317,   0, 196, 183);                                  // Attitude bezel
+            {
+                const FSXGaugeTex& attCard = g_vcGauges.bellAttCard.srv ? g_vcGauges.bellAttCard : g_vcGauges.attitudeCard;
+                if (attCard.srv) {
+                    drawKaTex(attCard.srv, 341, 20, 148, 143, tel.bankDeg);                               // Live horizon card
+                } else {
+                    kCircle(415, 91, 66, 0.16f, 0.44f, 0.78f, 1.0f, 24);
+                }
+                // Orange miniature aircraft symbol
+                kLine(375, 91, 400, 91, 1.0f, 0.62f, 0.12f, 1.0f);
+                kLine(430, 91, 455, 91, 1.0f, 0.62f, 0.12f, 1.0f);
+                kCircle(415, 91, 4.0f, 1.0f, 0.62f, 0.12f, 1.0f, 10);
+            }
+            drawKaTex(g_vcGauges.hdgBezel.srv,      317, 184, 196, 183);                                  // HSI bezel
+            if (g_vcGauges.hdgCompass.srv) {
+                drawKaTex(g_vcGauges.hdgCompass.srv,   336, 201, 158, 150, -tel.headingDeg);              // Live HSI compass card
+                kLine(415, 201, 415, 221, 1.0f, 0.80f, 0.18f, 1.0f);                                      // Lubber line
+                kLine(400, 275, 430, 275, 1.0f, 0.80f, 0.18f, 1.0f);
+                kLine(415, 260, 415, 290, 1.0f, 0.80f, 0.18f, 1.0f);
+            }
+            drawKaTex(g_vcGauges.airspeedDial.srv,  367, 369, 144, 144);                                  // Airspeed
+            if (g_vcGauges.airspeedNeedle.srv) {
+                float asiDeg = (std::max)(0.0f, (std::min)(300.0f, tel.airspeedKts * 1.35f)) - 90.0f;
+                drawKaTex(g_vcGauges.airspeedNeedle.srv, 405, 434, 68, 14, asiDeg);
+            }
+            // Gear 3-green indicator lights
+            kQuad(323, 385, 351, 413, 0.06f, 0.07f, 0.08f, 1.0f);
+            float gr = g_sysGearPos > 0.9f ? 0.18f : 0.95f;
+            float gg = g_sysGearPos > 0.9f ? 0.95f : 0.20f;
+            kCircle(337, 391, 4.0f, gr, gg, 0.18f, 1.0f, 12);
+            kCircle(330, 404, 4.0f, gr, gg, 0.18f, 1.0f, 12);
+            kCircle(344, 404, 4.0f, gr, gg, 0.18f, 1.0f, 12);
+            // Master Warning / Caution / OMI
+            kQuad(314, 452, 360, 482, tel.isStalling ? 0.95f : 0.30f, 0.08f, 0.06f, 1.0f);
+            kQuad(314, 482, 360, 512, tel.masterBat ? 0.28f : 0.90f, tel.masterBat ? 0.22f : 0.68f, 0.06f, 1.0f);
+            kQuad(320, 369, 358, 382, 0.08f, 0.09f, 0.10f, 1.0f);
+        } else if (sheetIdx == 2) {
+            // [VCockpit02] ($KINGAIR_2, 512x512)
+            if (g_kaDecalsSrv) drawKaTex(g_kaDecalsSrv, 0, 0, 512, 512);
+            // Radio stack (2 columns x 3 rows)
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 2; ++c) {
+                    float rx = 310.0f + c * 100.0f, ry = r * 110.0f;
+                    kQuad(rx + 2, ry + 2, rx + 98, ry + 108, 0.08f, 0.09f, 0.11f, 1.0f);
+                    kQuad(rx + 10, ry + 14, rx + 90, ry + 34, 0.05f, 0.03f, 0.02f, 1.0f);
+                    kQuad(rx + 14, ry + 18, rx + 86, ry + 30, 0.95f, 0.42f, 0.12f, 0.85f);
+                    kCircle(rx + 50, ry + 72, 16.0f, 0.20f, 0.21f, 0.23f, 1.0f, 16);
+                }
+            }
+            // DME
+            kQuad(366, 333, 510, 409, 0.07f, 0.08f, 0.10f, 1.0f);
+            kQuad(376, 345, 500, 375, 0.95f, 0.45f, 0.10f, 0.80f);
+            // Fuel Quantity Right/Left
+            kDial(96, 0, 107, 94, 0.72f, 0.25f, 0.85f, 0.35f);
+            kDial(202, 0, 107, 94, 0.72f, 0.25f, 0.85f, 0.35f);
+            // Turn coordinator & Clock
+            drawKaTex(g_vcGauges.turnDial.srv, 349, 415, 97, 97);
+            kDial(1, 1, 90, 93, 0.25f, 0.75f, 0.75f, 0.78f);
+        } else if (sheetIdx == 3) {
+            // [VCockpit03] ($KINGAIR_3, 256x256): Trims + Magnetic Compass
+            kQuad(177, 0, 256, 186, 0.10f, 0.11f, 0.13f, 1.0f);
+            kQuad(206, 20, 226, 166, 0.03f, 0.03f, 0.04f, 1.0f);
+            kQuad(192, 85, 240, 102, 0.65f, 0.65f, 0.68f, 1.0f);
+            kDial(0, 139, 107, 117, 0.50f, 0.75f, 0.75f, 0.78f);
+            kDial(134, 188, 122, 68, 0.50f, 0.75f, 0.75f, 0.78f);
+            kDial(0, 0, 138, 138, fmodf(tel.headingDeg, 360.0f) / 360.0f, 0.85f, 0.85f, 0.88f);
+        } else {
+            // [VCockpit04] ($KINGAIR_4, 256x256): Autopilot + N-number plaque
+            kQuad(0, 0, 146, 35, 0.07f, 0.08f, 0.10f, 1.0f);
+            for (int b = 0; b < 5; ++b) {
+                kQuad(10 + b * 26.0f, 10, 30 + b * 26.0f, 25, (b == 0 && tel.apMaster) ? 0.18f : 0.25f,
+                      (b == 0 && tel.apMaster) ? 0.90f : 0.28f, 0.20f, 1.0f);
+            }
+            kQuad(0, 40, 90, 65, 0.78f, 0.79f, 0.82f, 1.0f);
+        }
+
+        // Flush King Air vector overlay on top of dial textures
+        g_ctx->IASetInputLayout(g_vc2dLayout);
+        g_ctx->VSSetShader(g_vc2dVs, nullptr, 0);
+        g_ctx->PSSetShader(g_vc2dPs, nullptr, 0);
+        UINT stride2d = sizeof(Vc2dVert), off2d = 0;
+        if (!tris.empty()) {
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                memcpy(m.pData, tris.data(), tris.size() * sizeof(Vc2dVert));
+                g_ctx->Unmap(g_vc2dVb, 0);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &stride2d, &off2d);
+                g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                g_ctx->Draw(static_cast<UINT>(tris.size()), 0);
+            }
+        }
+        if (!lines.empty()) {
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                memcpy(m.pData, lines.data(), lines.size() * sizeof(Vc2dVert));
+                g_ctx->Unmap(g_vc2dVb, 0);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &stride2d, &off2d);
+                g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                g_ctx->Draw(static_cast<UINT>(lines.size()), 0);
+            }
+        }
+    };
+
+    if (g_vcKind == VC_KIND_KINGAIR) {
+        renderKingAirSheet(g_vcRtv1, 1);
+        renderKingAirSheet(g_vcRtv2, 2);
+        renderKingAirSheet(g_vcRtv3, 3);
+        renderKingAirSheet(g_vcRtv4, 4);
+    } else {
+        renderSheet(g_vcRtv1, 1);
+        renderSheet(g_vcRtv2, 2);
+    }
     g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     ID3D11RenderTargetView* nullRtv = nullptr;
     g_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
@@ -4948,9 +5212,13 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                             if (nm[0] == '$') {
                                 ensure_vc_gauge_resources();
                                 ID3D11ShaderResourceView* vcSrv = nullptr;
-                                if (_stricmp(nm, "$C172s_1") == 0) vcSrv = g_vcSrv1;
-                                else if (_stricmp(nm, "$C172s_2") == 0) vcSrv = g_vcSrv2;
-                                else vcSrv = g_vcSrv2 ? g_vcSrv2 : g_vcSrv1;
+                                if (_stricmp(nm, "$C172s_1") == 0) { g_vcKind = VC_KIND_C172; vcSrv = g_vcSrv1; }
+                                else if (_stricmp(nm, "$C172s_2") == 0) { g_vcKind = VC_KIND_C172; vcSrv = g_vcSrv2; }
+                                else if (_stricmp(nm, "$KINGAIR_1") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv1; }
+                                else if (_stricmp(nm, "$KINGAIR_2") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv2; }
+                                else if (_stricmp(nm, "$KINGAIR_3") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv3; }
+                                else if (_stricmp(nm, "$KINGAIR_4") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv4; }
+                                else vcSrv = nullptr;
                                 if (vcSrv) vcSrv->AddRef();
                                 outSrvs.push_back(vcSrv);
                             } else if (isStaticScenery) {
@@ -5080,7 +5348,8 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 else if (xstr.find("GEAR HANDLE POSITION") != std::string::npos ||
                                          xstr.find("GEAR CENTER POSITION") != std::string::npos ||
                                          xstr.find("GEAR LEFT POSITION") != std::string::npos ||
-                                         xstr.find("GEAR RIGHT POSITION") != std::string::npos) ch = ANIM_GEAR;
+                                         xstr.find("GEAR RIGHT POSITION") != std::string::npos ||
+                                         xstr.find("GEAR ANIMATION POSITION") != std::string::npos) ch = ANIM_GEAR;
                                 else if (xstr.find("MIXTURE LEVER POSITION") != std::string::npos) ch = ANIM_MIXTURE;
                                 else if (xstr.find("PROPELLER LEVER POSITION") != std::string::npos) ch = ANIM_PROP_LEVER;
                                 else if (xstr.find("ELEVATOR TRIM") != std::string::npos) ch = ANIM_TRIM;
@@ -5391,6 +5660,7 @@ int __cdecl G3D_LoadAircraftMDL(const char* mdlPath) {
 
 int __cdecl G3D_LoadCockpitMDL(const char* mdlPath) {
     if (!mdlPath) return -1;
+    g_vcKind = VC_KIND_GENERIC;
     FILE* f = fopen(mdlPath, "rb");
     if (!f) return -1;
     fseek(f, 0, SEEK_END); long fsize = ftell(f); fseek(f, 0, SEEK_SET);
@@ -5595,7 +5865,8 @@ int __cdecl G3D_RenderFrame(void) {
     update_terrain_grid_around_camera();
 
     float groundH = terrain_height(g_mdlX, g_mdlZ);
-    float minDrawY = groundH + 0.68f - g_mdlMinY;
+    float gearClear = (g_vcKind == VC_KIND_KINGAIR) ? 0.08f : 0.68f;
+    float minDrawY = groundH + gearClear - g_mdlMinY;
     float mdlDrawY = (g_mdlY < minDrawY) ? minDrawY : g_mdlY;
 
     const float kDegToRad = 3.14159265f / 180.0f;
@@ -6207,7 +6478,12 @@ int __cdecl G3D_RenderFrame(void) {
                             case ANIM_RUDDER:    norm = 0.5 + g_animRud  * 0.5; break;
                             case ANIM_STEER:     norm = 0.5 + (g_animOnGround ? g_animRud * 0.5 : 0.0); break;
                             case ANIM_FLAPS:     norm = g_animFlapsCur; break;
-                            case ANIM_GEAR:      norm = g_sysGearPos; break;
+                            case ANIM_GEAR:
+                                // FSX GEAR ANIMATION POSITION runs 0 (up) -> 100 (down) -> 200 (strut compressed).
+                                norm = (st.length >= 150.0f)
+                                    ? g_sysGearPos * (g_animOnGround ? 0.56 : 0.50)
+                                    : g_sysGearPos;
+                                break;
                             case ANIM_SPOILERS:  norm = g_sysSpoilers; break;
                             case ANIM_TRIM:      norm = 0.5 + g_sysTrim * 0.5; break;
                             default: break;
@@ -6809,7 +7085,11 @@ int __cdecl G3D_RenderFrame(void) {
                             case ANIM_THROTTLE:     norm = g_vcTel.throttle; break;
                             case ANIM_FLAPS:
                             case ANIM_FLAPS_HANDLE: norm = g_vcTel.flaps; break;
-                            case ANIM_GEAR:         norm = g_sysGearPos; break;
+                            case ANIM_GEAR:
+                                norm = (st.length >= 150.0f)
+                                    ? g_sysGearPos * (g_animOnGround ? 0.56 : 0.50)
+                                    : g_sysGearPos;
+                                break;
                             case ANIM_MIXTURE:      norm = g_sysMixture; break;
                             case ANIM_PROP_LEVER:   norm = g_sysPropPitch; break;
                             case ANIM_TRIM:         norm = 0.5 + g_sysTrim * 0.5; break;

@@ -304,9 +304,10 @@ static bool point_in_poly_latlon(const std::vector<double>& lats, const std::vec
     return inside;
 }
 
-bool point_in_cvx_water(double lat, double lon, double* outWaterZ = nullptr) {
+bool point_in_cvx_water(double lat, double lon, double* outWaterZ = nullptr, bool* outHasZ = nullptr) {
     for (const auto& poly : g_cvxWater) {
         if (point_in_poly_latlon(poly.lats, poly.lons, poly.minLat, poly.maxLat, poly.minLon, poly.maxLon, lat, lon)) {
+            if (outHasZ) *outHasZ = poly.hasZ;
             if (outWaterZ) *outWaterZ = poly.hasZ ? static_cast<double>(poly.zMeters) : 0.0;
             return true;
         }
@@ -1286,17 +1287,28 @@ int __cdecl Terrain_GetElevation(double latDeg, double lonDeg, double* outAltMet
         }
     }
 
-    // 2. Real CVX water polygon check (Ocean sea-level 0.0m, Inland lakes at polygon Z)
-    double waterAlt = 0.0;
-    if (!g_cvxWater.empty() && point_in_cvx_water(latDeg, lonDeg, &waterAlt)) {
-        *outAltMeters = waterAlt;
-        return 0;
-    }
-
     double baseAlt = 0.0;
     if (!sample_trq1_elevation(latDeg, lonDeg, baseAlt)) {
         baseAlt = greece_base_elevation(latDeg, lonDeg);
     }
+
+    // 2. Real CVX water polygon check (Ocean sea-level 0.0m, Inland lakes/rivers at polygon Z or draped on DEM)
+    double waterAlt = 0.0;
+    bool waterHasZ = false;
+    if (!g_cvxWater.empty() && point_in_cvx_water(latDeg, lonDeg, &waterAlt, &waterHasZ)) {
+        if (waterHasZ && waterAlt > 1.0) {
+            *outAltMeters = waterAlt;
+            return 0;
+        }
+        // Only clamp to sea level (0.0m) near the coast; never carve 100m canyons into inland rivers lacking explicit Z
+        if (baseAlt <= 15.0) {
+            *outAltMeters = 0.0;
+            return 0;
+        }
+        *outAltMeters = baseAlt;
+        return 0;
+    }
+
     if (!g_cvxWater.empty() && baseAlt < 2.0) {
         baseAlt = 2.0;
     }
@@ -2092,8 +2104,18 @@ int __cdecl Terrain_LoadCVXBGL(const char* bglPath) {
                         feat.minLon = minLon; feat.maxLon = maxLon;
                         feat.lats = std::move(lats);
                         feat.lons = std::move(lons);
-                        feat.zMeters = singleZ;
-                        feat.hasZ = hasSingleZ;
+                        if (hasSingleZ) {
+                            feat.zMeters = singleZ;
+                            feat.hasZ = true;
+                        } else if (!zVerts.empty()) {
+                            double sumZ = 0.0;
+                            for (float zv : zVerts) sumZ += static_cast<double>(zv);
+                            feat.zMeters = static_cast<float>(sumZ / static_cast<double>(zVerts.size()));
+                            feat.hasZ = (feat.zMeters > 0.5f || feat.zMeters < -0.5f);
+                        } else {
+                            feat.zMeters = 0.0f;
+                            feat.hasZ = false;
+                        }
                         if (matchedCfg->isWater && nPts >= 3) {
                             g_cvxWater.push_back(std::move(feat));
                         } else if (matchedCfg->isShore) {
@@ -2788,8 +2810,8 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
         }
     }
 
-    // Europe-wide city/landmark packs (EURW & EURE), spatially filtered to ~1.2 deg around (latDeg, lonDeg)
-    if (latDeg >= 25.0 && latDeg <= 72.0 && lonDeg >= -30.0 && lonDeg <= 60.0) {
+    // Global continental city/landmark packs (all 10 FSX regions), spatially filtered to ~1.2 deg around (latDeg, lonDeg)
+    {
         auto bglNearRegion = [&](const char* bglPath) -> bool {
             FILE* bf = nullptr;
             if (fopen_s(&bf, bglPath, "rb") != 0 || !bf) return false;
@@ -2849,8 +2871,37 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
                 FindClose(hFind);
             }
         };
-        if (lonDeg < 22.5) loadRegionalPack("EURW");
-        if (lonDeg >= 15.0) loadRegionalPack("EURE");
+        // Europe
+        if (latDeg >= 25.0 && latDeg <= 72.0 && lonDeg >= -30.0 && lonDeg <= 60.0) {
+            if (lonDeg < 22.5) loadRegionalPack("EURW");
+            if (lonDeg >= 15.0) loadRegionalPack("EURE");
+        }
+        // North America
+        if (latDeg >= 15.0 && latDeg <= 83.0 && lonDeg >= -172.0 && lonDeg <= -50.0) {
+            if (lonDeg < -105.0) loadRegionalPack("NAMW");
+            if (lonDeg >= -115.0 && lonDeg < -80.0) loadRegionalPack("NAMC");
+            if (lonDeg >= -90.0) loadRegionalPack("NAME");
+        }
+        // South America
+        if (latDeg >= -58.0 && latDeg <= 18.0 && lonDeg >= -92.0 && lonDeg <= -30.0) {
+            loadRegionalPack("SAME");
+        }
+        // Africa
+        if (latDeg >= -36.0 && latDeg <= 38.0 && lonDeg >= -20.0 && lonDeg <= 56.0) {
+            loadRegionalPack("AFRI");
+        }
+        // Asia
+        if (latDeg >= -12.0 && latDeg <= 78.0 && lonDeg >= 40.0 && lonDeg <= 180.0) {
+            loadRegionalPack("ASIA");
+        }
+        // Australia
+        if (latDeg >= -48.0 && latDeg <= -8.0 && lonDeg >= 110.0 && lonDeg <= 160.0) {
+            loadRegionalPack("AUST");
+        }
+        // Oceania
+        if (latDeg >= -50.0 && latDeg <= 25.0 && (lonDeg >= 130.0 || lonDeg <= -120.0)) {
+            loadRegionalPack("OCEN");
+        }
     }
     return 0;
 }

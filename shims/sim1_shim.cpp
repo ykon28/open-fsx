@@ -119,6 +119,7 @@ double g_initAltM = 1000.0;
 double g_initHdg = 360.0;
 double g_initKts = 120.0;
 double g_batterySoc = 1.0;
+bool g_isHelo = false;
 double g_wxWindDirDeg = 0.0;
 double g_wxWindSpeedKts = 0.0;
 double g_wxTurbulence = 0.0;
@@ -153,13 +154,14 @@ const char* resolve_jsbsim_root(char* buf, size_t bufSz) {
 #endif
 }
 
-const char* map_cfg_to_jsbsim_model(const char* cfgPath, int isJet, int isGlider, int engineCount) {
+const char* map_cfg_to_jsbsim_model(const char* cfgPath, int isJet, int isGlider, int isHelo, int engineCount) {
     char low[512] = {};
     if (cfgPath) {
         for (size_t i = 0; i + 1 < sizeof(low) && cfgPath[i]; ++i) {
             low[i] = static_cast<char>(tolower(static_cast<unsigned char>(cfgPath[i])));
         }
     }
+    if (isHelo || strstr(low, "bell") || strstr(low, "206") || strstr(low, "eh101") || strstr(low, "r22") || strstr(low, "ah1")) return "ah1s";
     if (strstr(low, "b737") || strstr(low, "md_83") || strstr(low, "crj")) return "737";
     if (strstr(low, "a321") || strstr(low, "a320")) return "A320";
     if (strstr(low, "b747") || strstr(low, "747")) return "B747";
@@ -187,6 +189,32 @@ void trim_inplace(char* s) {
     }
 }
 
+void apply_all_engine_cmds(double effThr, double effMix, int magCmd, bool starterOn, bool hasFuel) {
+    if (!g_fdm) return;
+    unsigned int nEng = static_cast<unsigned int>(g_fdm->GetPropulsion()->GetNumEngines());
+    double cutoffVal = (hasFuel && magCmd > 0) ? 0.0 : 1.0;
+    for (unsigned int i = 0; i < nEng; ++i) {
+        char pBuf[64];
+        _snprintf_s(pBuf, sizeof(pBuf), _TRUNCATE, "fcs/throttle-cmd-norm[%u]", i);
+        g_fdm->SetPropertyValue(pBuf, effThr);
+        _snprintf_s(pBuf, sizeof(pBuf), _TRUNCATE, "fcs/mixture-cmd-norm[%u]", i);
+        g_fdm->SetPropertyValue(pBuf, effMix);
+        _snprintf_s(pBuf, sizeof(pBuf), _TRUNCATE, "fcs/advance-cmd-norm[%u]", i);
+        g_fdm->SetPropertyValue(pBuf, g_sysIn.propPitch);
+        if (g_sysOut.isJet) {
+            _snprintf_s(pBuf, sizeof(pBuf), _TRUNCATE, "propulsion/engine[%u]/cutoff", i);
+            g_fdm->SetPropertyValue(pBuf, cutoffVal);
+        }
+        if (starterOn) {
+            _snprintf_s(pBuf, sizeof(pBuf), _TRUNCATE, "propulsion/engine[%u]/starter", i);
+            g_fdm->SetPropertyValue(pBuf, 1.0);
+        }
+    }
+    if (g_isHelo) {
+        g_fdm->SetPropertyValue("fcs/collective-cmd-norm", effThr);
+    }
+}
+
 void sync_state_from_jsbsim() {
     if (!g_fdm) return;
     auto prop = g_fdm->GetPropagate();
@@ -200,8 +228,15 @@ void sync_state_from_jsbsim() {
     g_state.pitchDeg = prop->GetEulerDeg(JSBSim::FGJSBBase::eTht);
     g_state.bankDeg  = prop->GetEulerDeg(JSBSim::FGJSBBase::ePhi);
     g_state.verticalSpeedFpm = -prop->GetVel(JSBSim::FGJSBBase::eDown) * 60.0;
-    double rpm = g_fdm->GetPropertyValue("propulsion/engine/engine-rpm");
-    g_state.rpm = (rpm > 100.0) ? rpm : (650.0 + g_controls.throttle * 2000.0);
+    if (g_sysOut.isGlider) {
+        g_state.rpm = 0.0;
+    } else if (g_sysOut.isJet) {
+        double n1 = g_fdm->GetPropertyValue("propulsion/engine[0]/n1");
+        g_state.rpm = (n1 > 1.0) ? (n1 * 27.0) : (600.0 + g_controls.throttle * 2100.0);
+    } else {
+        double rpm = g_fdm->GetPropertyValue("propulsion/engine/engine-rpm");
+        g_state.rpm = (rpm > 100.0) ? rpm : (650.0 + g_controls.throttle * 2000.0);
+    }
 }
 
 void apply_ic_to_jsbsim() {
@@ -222,6 +257,7 @@ void apply_ic_to_jsbsim() {
     g_fdm->SetPropertyValue("propulsion/magneto_cmd", g_sysIn.magnetos >= 3 ? 3 : g_sysIn.magnetos);
     g_fdm->SetPropertyValue("fcs/mixture-cmd-norm", g_sysIn.mixture);
     g_fdm->SetPropertyValue("fcs/throttle-cmd-norm", g_controls.throttle);
+    apply_all_engine_cmds(g_controls.throttle, g_sysIn.mixture, g_sysIn.magnetos >= 3 ? 3 : g_sysIn.magnetos, false, !g_sysOut.isGlider);
     g_fdm->SetPropertyValue("gear/gear-cmd-norm", g_sysIn.gearDownCmd ? 1.0 : 0.0);
     if (!g_sysOut.isGlider) g_fdm->GetPropulsion()->InitRunning(-1);
     sync_state_from_jsbsim();
@@ -309,6 +345,7 @@ int __cdecl Sim1_Step(double dtSeconds) {
     g_fdm->SetPropertyValue("fcs/mixture-cmd-norm", effMix);
     g_fdm->SetPropertyValue("fcs/advance-cmd-norm", g_sysIn.propPitch);
     g_fdm->SetPropertyValue("fcs/throttle-cmd-norm", effThr);
+    apply_all_engine_cmds(effThr, effMix, magCmd, starterOn, hasFuel);
     // JSBSim elevator convention: negative = pull back (nose up)
     g_fdm->SetPropertyValue("fcs/elevator-cmd-norm", -g_controls.elevator * g_params.elevatorEffectiveness);
     g_fdm->SetPropertyValue("fcs/pitch-trim-cmd-norm", -g_sysIn.trim);
@@ -461,7 +498,7 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
 
     char line[512] = {};
     char section[64] = {};
-    int isJet = 0, isGlider = 0, engCount = 1, retractGear = 0, constProp = 0;
+    int isJet = 0, isGlider = 0, isHelo = 0, engCount = 1, retractGear = 0, constProp = 0;
     double leftCap = 0.0, rightCap = 0.0, centerCap = 0.0;
     double refLonFt = 0.0, refLatFt = 0.0, refVertFt = 0.0;
     double rawEyeLonFt = 0.0, rawEyeLatFt = 0.0, rawEyeVertFt = 0.0;
@@ -505,6 +542,7 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
                 int et = atoi(val);
                 if (et == 1 || et == 5) isJet = 1;
                 else if (et == 2) isGlider = 1;
+                else if (et == 3) isHelo = 1;
             } else if (strncmp(key, "engine.", 7) == 0) {
                 int idx = atoi(key + 7) + 1;
                 if (idx > engCount) engCount = idx;
@@ -559,6 +597,7 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
 
     g_sysOut.isJet = isJet;
     g_sysOut.isGlider = isGlider;
+    g_isHelo = (isHelo != 0);
     g_sysOut.gearRetractable = retractGear;
     g_sysOut.hasConstantSpeedProp = constProp;
     g_sysOut.gearPos = 1.0;
@@ -580,7 +619,7 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
 
     // Prefer a converted per-aircraft JSBSim model if present (except C172 which uses tuned c172r)
     char convertedId[64] = {0};
-    const char* targetModel = map_cfg_to_jsbsim_model(cfgPath, isJet, isGlider, engCount);
+    const char* targetModel = map_cfg_to_jsbsim_model(cfgPath, isJet, isGlider, isHelo, engCount);
     if (cfgPath) {
         const char* p1 = strrchr(cfgPath, '\\');
         const char* p2 = strrchr(cfgPath, '/');

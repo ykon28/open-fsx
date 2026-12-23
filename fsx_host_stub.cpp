@@ -2,6 +2,10 @@
 // Decoupled from MFC80.DLL; supports --headless-ticks=N, --d3d11-frames=N, --vertical-slice=N, and interactive 3D flight.
 #include "shims/simconnect_server.h"
 #include "fsx_frame_stats.h"
+#include "fsx_gauge_bridge.h"
+#include "fsx_gauge_render.h"
+#include "fsx_multi_gauge.h"
+#include "fsx_glass_avionics.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <mmsystem.h>
@@ -107,6 +111,8 @@ static G2DResizeFn g_pG2dResize = nullptr;
 static bool g_lBtnDown = false;
 static bool g_lBtnClicked = false;
 static bool g_rBtnDown = false;
+static bool g_rBtnClicked = false;
+static int  g_mouseWheelDelta = 0;
 static int  g_mouseX = 0, g_mouseY = 0;
 static int  g_prevRMouseX = 0, g_prevRMouseY = 0;
 static int  g_dragDeltaX = 0, g_dragDeltaY = 0;
@@ -177,11 +183,15 @@ static LRESULT CALLBACK FS98MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
     case WM_RBUTTONDOWN:
         g_rBtnDown = true;
+        g_rBtnClicked = true;
         g_prevRMouseX = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         g_prevRMouseY = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         return 0;
     case WM_RBUTTONUP:
         g_rBtnDown = false;
+        return 0;
+    case WM_MOUSEWHEEL:
+        g_mouseWheelDelta += GET_WHEEL_DELTA_WPARAM(wParam);
         return 0;
     case WM_MOUSEMOVE:
         g_mouseX = static_cast<int>(static_cast<short>(LOWORD(lParam)));
@@ -581,12 +591,13 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     addCtrl("BUTTON", "3. Weather & Time of Day", BS_GROUPBOX, 0, 268, 74, 242, 82, 0);
     addCtrl("STATIC", "Weather:", 0, 0, 280, 96, 62, 18, 0);
     st.cbWx = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 93, 152, 180, 4);
-    const char* kWxItems[10] = {
+    const char* kWxItems[11] = {
         "Clear Skies", "Building Storms", "Cold Fronts", "Fair Weather", "Fogged In",
-        "Gray and Rainy", "Heavy Snows", "Major Thunderstorm", "Stormy Weather", "Winter Wonderland"
+        "Gray and Rainy", "Heavy Snows", "Major Thunderstorm", "Stormy Weather", "Winter Wonderland",
+        "Live Weather (METAR)"
     };
-    for (int i = 0; i < 10; ++i) SendMessageA(st.cbWx, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kWxItems[i]));
-    SendMessageA(st.cbWx, CB_SETCURSEL, ((res.wxIdx % 10) + 10) % 10, 0);
+    for (int i = 0; i < 11; ++i) SendMessageA(st.cbWx, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kWxItems[i]));
+    SendMessageA(st.cbWx, CB_SETCURSEL, ((res.wxIdx % 11) + 11) % 11, 0);
 
     addCtrl("STATIC", "Time:", 0, 0, 280, 126, 62, 18, 0);
     st.cbTod = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 123, 152, 160, 5);
@@ -832,11 +843,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     using G2DMapPanelFn   = int(__cdecl*)(int, int, float*, float*);
     using G2DDrawGpsFn    = int(__cdecl*)(const FSX_GpsMapState*);
     using G2DHitGpsFn     = int(__cdecl*)(int, int, int, int*, int*);
+    using G2DBlitBgraFn   = int(__cdecl*)(float, float, float, float, const void*, int, int);
+    using G2DDrawTextFn   = int(__cdecl*)(float, float, const char*, float, float, float, float, float);
+    using G2DDrawLineFn   = int(__cdecl*)(float, float, float, float, float, float, float, float, float);
+    using G2DDrawRectFn   = int(__cdecl*)(float, float, float, float, float, float, float, float);
     struct FSX_AtcDisplayState {
         char stationTitle[48];
         char lastAtcMsg[128];
         char lastPilotMsg[128];
-        char options[4][64];
+        char options[6][64];
         int  optionCount;
         int  aiTrafficCount;
         char taxiInfo[64];
@@ -984,6 +999,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG2dMapPn  = reinterpret_cast<G2DMapPanelFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(23))));
     auto pG2dGpsMap = reinterpret_cast<G2DDrawGpsFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(24))));
     auto pG2dHitGps = reinterpret_cast<G2DHitGpsFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(25))));
+    auto pG2dBlit   = reinterpret_cast<G2DBlitBgraFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(32))));
+    auto pG2dText   = reinterpret_cast<G2DDrawTextFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(33))));
+    auto pG2dLine   = reinterpret_cast<G2DDrawLineFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(35))));
+    auto pG2dRect   = reinterpret_cast<G2DDrawRectFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(36))));
     auto pG2dAtc    = reinterpret_cast<G2DDrawAtcFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(26))));
     auto pG2dDrawSetup = reinterpret_cast<G2DDrawSetupFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(27))));
     auto pG2dHitSetup  = reinterpret_cast<G2DHitSetupFn>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(28))));
@@ -1059,6 +1078,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pWxSetTod   = hWx ? reinterpret_cast<WxSetTodFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(40)))) : nullptr;
     auto pWxGetSky   = hWx ? reinterpret_cast<WxGetSkyFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(41)))) : nullptr;
     auto pWxPreset   = hWx ? reinterpret_cast<WxSetPresetFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(42)))) : nullptr;
+    using WxFetchMetarFn = int(__cdecl*)(const char*);
+    auto pWxLiveMetar = hWx ? reinterpret_cast<WxFetchMetarFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(43)))) : nullptr;
     auto pPanInit    = hPanels ? reinterpret_cast<WxInitFn>(reinterpret_cast<void*>(GetProcAddress(hPanels, MAKEINTRESOURCEA(1)))) : nullptr;
     auto pPanDeinit  = hPanels ? reinterpret_cast<WxDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hPanels, MAKEINTRESOURCEA(2)))) : nullptr;
     auto pPanSync    = hPanels ? reinterpret_cast<PanelsSyncFn>(reinterpret_cast<void*>(GetProcAddress(hPanels, MAKEINTRESOURCEA(94)))) : nullptr;
@@ -1665,6 +1686,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         }
     }
     FSX_SystemsState sysState = {};
+    FsxMultiGaugeHost multiGaugeHost;
+    int multiGaugeLoadedAcIdx = -1;
+    char gaugeHost32Exe[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, gaugeHost32Exe, sizeof(gaugeHost32Exe)) > 0) {
+        if (char* sl = strrchr(gaugeHost32Exe, '\\')) {
+            _snprintf_s(sl + 1, sizeof(gaugeHost32Exe) - static_cast<size_t>(sl + 1 - gaugeHost32Exe),
+                        _TRUNCATE, "gauge_host32.exe");
+        }
+    }
+    const bool hasGaugeHost32 = (!automatedD3D11 && gaugeHost32Exe[0] &&
+                                 GetFileAttributesA(gaugeHost32Exe) != INVALID_FILE_ATTRIBUTES);
+
     auto apply_aircraft_idx = [&](int idx) {
         if (aircraftList.empty()) return;
         activeAcIdx = (idx % static_cast<int>(aircraftList.size()) + static_cast<int>(aircraftList.size())) % static_cast<int>(aircraftList.size());
@@ -1673,6 +1706,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         if (pG3dLoadMdl) pG3dLoadMdl(ac.extMdlPath);
         if (pG3dLoadVc && ac.vcMdlPath[0]) pG3dLoadVc(ac.vcMdlPath);
         if (pG2dLoadPn) pG2dLoadPn(ac.panelDayPath, ac.panelNightPath);
+        // Lazy-load 32-bit gauges on demand when 2D panel (F10) is opened so startup & aircraft switching stay instant.
+        if (multiGaugeLoadedAcIdx != activeAcIdx) {
+            multiGaugeHost.stopAll();
+            multiGaugeLoadedAcIdx = -1;
+        }
         if (pG3dVcEye) {
             if (_stricmp(ac.folder, "C172") == 0) {
                 pG3dVcEye(-0.26f, 0.55f, 0.10f);
@@ -1707,6 +1745,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     int apMaster = 0, apHdgHold = 1, apNavHold = 0, apAprHold = 0, apAltHold = 1, navGpsMode = 0;
     float apAltTargetFt = 2500.0f;
     bool showGps = false;
+    bool showGlassAvionics = false;
+    bool glassKeyWasDown = false;
+    char vcTooltipText[128] = {};
+    int  vcTooltipWinW = 1280, vcTooltipWinH = 720;
     float gpsRangeNm = 25.0f;
     int gpsPageMode = 0; // 0 = MAP, 1 = FPL, 2 = NRST
     int gpsTrackUp = 1;  // 1 = Track-Up, 0 = North-Up
@@ -2039,7 +2081,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         _snprintf_s(atcState.options[1], 64, _TRUNCATE, "Request Taxi to Active Runway");
         _snprintf_s(atcState.options[2], 64, _TRUNCATE, "Request Takeoff / Landing Clearance");
         _snprintf_s(atcState.options[3], 64, _TRUNCATE, "Request Approach / Flight Following Vectors");
-        atcState.optionCount = 4;
+        _snprintf_s(atcState.options[4], 64, _TRUNCATE, "Request IFR Clearance (CRAFT / FPL)");
+        _snprintf_s(atcState.options[5], 64, _TRUNCATE, "Request Missed Approach / Go-Around");
+        atcState.optionCount = 6;
         atcState.aiTrafficCount = static_cast<int>(aiUnits.size());
     };
     init_ai_traffic_for_airport(activeIcao, rwySpawnAlt, rwySpawnHdg);
@@ -2102,12 +2146,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         } else {
             build_gps_route(activeIcao, rwySpawnLat, rwySpawnLon, nullptr);
         }
-        wxPresetIdx = ((ffr.wxIdx % 10) + 10) % 10;
-        if (pWxPreset) {
-            pWxPreset(wxPresetIdx);
+        if (ffr.wxIdx == 10 && pWxLiveMetar && pWxLiveMetar(activeIcao) == 0) {
+            wxPresetIdx = 3;
             if (pWxGetSky && pSimWind) {
                 FSX_SkyStateHost sky = {};
                 if (pWxGetSky(&sky) == 0) pSimWind(sky.windDirDeg, sky.windSpeedKts, sky.turbulence);
+            }
+        } else {
+            wxPresetIdx = ((ffr.wxIdx % 10) + 10) % 10;
+            if (pWxPreset) {
+                pWxPreset(wxPresetIdx);
+                if (pWxGetSky && pSimWind) {
+                    FSX_SkyStateHost sky = {};
+                    if (pWxGetSky(&sky) == 0) pSimWind(sky.windDirDeg, sky.windSpeedKts, sky.turbulence);
+                }
             }
         }
         static const double kInitTod[5] = {15.0, 18.4, 22.0, 6.2, 12.0};
@@ -2453,12 +2505,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             k3Down = (GetAsyncKeyState('3') & 0x8000) != 0;
 
             bool k4Down = (GetAsyncKeyState('4') & 0x8000) != 0;
+            static bool k5WasDown = false, k6WasDown = false;
+            bool k5Down = (GetAsyncKeyState('5') & 0x8000) != 0;
+            bool k6Down = (GetAsyncKeyState('6') & 0x8000) != 0;
             if (showAtc) {
                 int atcChoice = 0;
                 if (k1Down && !k1WasDown) atcChoice = 1;
                 else if (k2Down && !k2WasDown) atcChoice = 2;
                 else if (k3Down && !k3WasDown) atcChoice = 3;
                 else if (k4Down && !k4WasDown) atcChoice = 4;
+                else if (k5Down && !k5WasDown) atcChoice = 5;
+                else if (k6Down && !k6WasDown) atcChoice = 6;
                 if (atcChoice > 0) {
                     int rwyNum = static_cast<int>((rwySpawnHdg + 5.0) / 10.0) % 36;
                     if (rwyNum == 0) rwyNum = 36;
@@ -2513,10 +2570,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                         _snprintf_s(atcState.lastPilotMsg, 128, _TRUNCATE, "REQUEST VECTORS TO %s", tgtId);
                         _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE,
                                     "FLY HDG %03d, %.1fNM TO %s, EXPECT RWY %02d", brg, dNm, tgtId, rwyNum);
+                    } else if (atcChoice == 5) {
+                        const char* dstId = (!gpsRoute.empty()) ? gpsRoute.back().ident : activeIcao;
+                        xpdrCode = 4201 + (rwyNum % 70);
+                        apAltTargetFt = 5000.0f;
+                        _snprintf_s(atcState.stationTitle, 48, _TRUNCATE, "%s CLEARANCE", activeIcao);
+                        _snprintf_s(atcState.lastPilotMsg, 128, _TRUNCATE, "REQUEST IFR CLEARANCE TO %s", dstId);
+                        _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE,
+                                    "CLEARED TO %s AS FILED, CLIMB 5000, DEP 124.50, SQ %04d", dstId, xpdrCode);
+                    } else if (atcChoice == 6) {
+                        apAltTargetFt = 3000.0f;
+                        int goHdg = (static_cast<int>(rwySpawnHdg) + 330) % 360;
+                        headingBugDeg = static_cast<float>(goHdg);
+                        _snprintf_s(atcState.stationTitle, 48, _TRUNCATE, "%s TOWER / APP", activeIcao);
+                        _snprintf_s(atcState.lastPilotMsg, 128, _TRUNCATE, "GOING AROUND, MISSED APPROACH");
+                        _snprintf_s(atcState.lastAtcMsg, 128, _TRUNCATE,
+                                    "CLIMB 3000, TURN HDG %03d, CONTACT APPROACH 124.50", goHdg);
                     }
                 }
             }
             k1WasDown = k1Down; k2WasDown = k2Down; k3WasDown = k3Down; k4WasDown = k4Down;
+            k5WasDown = k5Down; k6WasDown = k6Down;
 
             // Mouse right-drag head look & 2D cockpit hotspot interaction
             if (g_dragDeltaX != 0 || g_dragDeltaY != 0) {
@@ -2678,6 +2752,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     }
                 }
             }
+            bool shiftDownG = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+            bool gGlassDown = shiftDownG && ((GetAsyncKeyState('G') & 0x8000) != 0);
+            if (gGlassDown && !glassKeyWasDown) showGlassAvionics = !showGlassAvionics;
+            glassKeyWasDown = gGlassDown;
+
+            vcTooltipText[0] = '\0';
             if (showPanel2D && pG2dMapPn && (g_lBtnClicked || g_lBtnDown)) {
                 float px = 0.0f, py = 0.0f;
                 if (pG2dMapPn(g_mouseX, g_mouseY, &px, &py)) {
@@ -2689,60 +2769,92 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     }
                     if (g_lBtnClicked) handlePanelClickAt(px, py);
                 }
-            } else if (camMode == 1 && !showPanel2D && pG3dRayVc && g_lBtnClicked) {
+            } else if (camMode == 1 && !showPanel2D && pG3dRayVc) {
                 RECT rcVc = {};
                 GetClientRect(hwnd, &rcVc);
+                vcTooltipWinW = rcVc.right - rcVc.left;
+                vcTooltipWinH = rcVc.bottom - rcVc.top;
                 int vcAct = 0;
                 float hitU = 0.0f, hitV = 0.0f;
-                if (pG3dRayVc(g_mouseX, g_mouseY, rcVc.right - rcVc.left, rcVc.bottom - rcVc.top, &vcAct, &hitU, &hitV) == 0) {
-                    if (vcAct == 1 || vcAct == 2) {
-                        // Map VC $ panel UV (0..1) into equivalent radio/AP/switch hotspots
-                        if (vcAct == 2) {
-                            // $C172_2: radio stack, AP, XPDR, ADF (right half of 2D panel 519..640, 200..412)
-                            handlePanelClickAt(519.0f + hitU * 121.0f, 200.0f + hitV * 212.0f);
-                        } else {
-                            // $C172_1: switches & primary instruments
-                            if (hitV > 0.75f) {
-                                handlePanelClickAt(120.0f + hitU * 400.0f, 445.0f);
-                            } else if (hitU > 0.72f) {
-                                handlePanelClickAt(440.0f, 235.0f); // OBS1 knob
-                            } else {
-                                handlePanelClickAt(337.0f, 320.0f); // Heading bug / Kollsman
+                int wheelSteps = g_mouseWheelDelta / 120;
+                if (pG3dRayVc(g_mouseX, g_mouseY, vcTooltipWinW, vcTooltipWinH, &vcAct, &hitU, &hitV) == 0) {
+                    SetCursor(LoadCursorA(nullptr, IDC_HAND));
+                    FSX_GlassTelemetry tipTel = {};
+                    tipTel.obs1Deg = obs1Deg; tipTel.headingBugDeg = headingBugDeg; tipTel.kollsmanHpa = kollsmanHpa;
+                    tipTel.com1Khz = com1Khz; tipTel.nav1Khz = nav1Khz; tipTel.adfKhz = adfKhz; tipTel.xpdrCode = xpdrCode;
+                    tipTel.apMaster = apMaster; tipTel.apAltTargetFt = apAltTargetFt;
+                    fsx_format_vc_tooltip(vcAct, hitU, hitV, throttle, flapsSetting, gearDownCmd != 0,
+                                          mixture, propPitch, pitchTrim, masterBat != 0, avionicsOn != 0,
+                                          magnetos, parkBrakeOn != 0, fuelSelector, lightMask,
+                                          pitotHeat != 0, spoilers, tipTel, vcTooltipText, sizeof(vcTooltipText));
+                    if (g_lBtnClicked || g_rBtnClicked || wheelSteps != 0) {
+                        if (vcAct == 1 || vcAct == 2) {
+                            if (wheelSteps != 0) {
+                                if (vcAct == 1) {
+                                    if (hitU > 0.72f) obs1Deg = fmodf(obs1Deg + wheelSteps * 5.0f + 360.0f, 360.0f);
+                                    else headingBugDeg = fmodf(headingBugDeg + wheelSteps * 5.0f + 360.0f, 360.0f);
+                                } else if (hitV < 0.35f) {
+                                    com1Khz += wheelSteps * 25;
+                                    if (com1Khz < 118000) com1Khz = 118000; else if (com1Khz > 136975) com1Khz = 136975;
+                                } else {
+                                    apAltTargetFt += wheelSteps * 100.0f;
+                                    if (apAltTargetFt < 0.0f) apAltTargetFt = 0.0f;
+                                }
+                            } else if (g_lBtnClicked) {
+                                if (vcAct == 2) {
+                                    handlePanelClickAt(519.0f + hitU * 121.0f, 200.0f + hitV * 212.0f);
+                                } else if (hitV > 0.75f) {
+                                    handlePanelClickAt(120.0f + hitU * 400.0f, 445.0f);
+                                } else if (hitU > 0.72f) {
+                                    handlePanelClickAt(440.0f, 235.0f);
+                                } else {
+                                    handlePanelClickAt(337.0f, 320.0f);
+                                }
                             }
+                        } else if (vcAct == 100) { // ANIM_THROTTLE
+                            if (wheelSteps != 0) throttle = (std::max)(0.0, (std::min)(1.0, throttle + wheelSteps * 0.05));
+                            else if (g_lBtnClicked) throttle = (throttle < 0.5) ? 0.85 : 0.25;
+                        } else if (vcAct == 101) { // ANIM_FLAPS_HANDLE
+                            int dir = (wheelSteps != 0) ? (wheelSteps > 0 ? -1 : 1) : (g_rBtnClicked ? -1 : 1);
+                            flapsSetting = (std::max)(0.0, (std::min)(1.0, flapsSetting + dir * 0.334));
+                            flapsTrig = 1;
+                        } else if (vcAct == 102 && g_lBtnClicked) { // ANIM_GEAR
+                            gearDownCmd = !gearDownCmd;
+                        } else if (vcAct == 103) { // ANIM_MIXTURE
+                            if (wheelSteps != 0) mixture = (std::max)(0.0, (std::min)(1.0, mixture + wheelSteps * 0.05));
+                            else if (g_lBtnClicked) mixture = (mixture < 0.5) ? 1.0 : 0.0;
+                        } else if (vcAct == 104) { // ANIM_PROP_LEVER
+                            if (wheelSteps != 0) propPitch = (std::max)(0.0, (std::min)(1.0, propPitch + wheelSteps * 0.05));
+                            else if (g_lBtnClicked) propPitch = (propPitch < 0.5) ? 1.0 : 0.5;
+                        } else if (vcAct == 105) { // ANIM_TRIM
+                            if (wheelSteps != 0) pitchTrim = (std::max)(-1.0, (std::min)(1.0, pitchTrim + wheelSteps * 0.05));
+                            else if (g_lBtnClicked) pitchTrim = 0.0;
+                        } else if (vcAct == 106 && g_lBtnClicked) { // ANIM_MASTER_BAT
+                            masterBat = !masterBat;
+                        } else if (vcAct == 107 && g_lBtnClicked) { // ANIM_AVIONICS
+                            avionicsOn = !avionicsOn;
+                        } else if (vcAct == 108) { // ANIM_MAGNETOS
+                            int step = (wheelSteps != 0) ? (wheelSteps > 0 ? 1 : 3) : (g_rBtnClicked ? 3 : 1);
+                            magnetos = (magnetos + step) % 4;
+                        } else if (vcAct == 109 && g_lBtnClicked) { // ANIM_PARK_BRAKE
+                            parkBrakeOn = !parkBrakeOn;
+                        } else if (vcAct == 110) { // ANIM_FUEL_SEL
+                            int step = (wheelSteps != 0) ? (wheelSteps > 0 ? 1 : 3) : (g_rBtnClicked ? 3 : 1);
+                            fuelSelector = (fuelSelector + step) % 4;
+                        } else if (vcAct == 111 && g_lBtnClicked) { // ANIM_LIGHT_SWITCH
+                            lightMask ^= 4;
+                        } else if (vcAct == 112 && g_lBtnClicked) { // ANIM_PITOT_HEAT
+                            pitotHeat = !pitotHeat;
+                        } else if (vcAct == 113) { // ANIM_SPOILERS
+                            if (wheelSteps != 0) spoilers = (std::max)(0.0, (std::min)(1.0, spoilers + wheelSteps * 0.1));
+                            else if (g_lBtnClicked) spoilers = (spoilers < 0.5) ? 1.0 : 0.0;
                         }
-                    } else if (vcAct == 100) { // ANIM_THROTTLE
-                        throttle = (throttle < 0.5) ? 0.85 : 0.25;
-                    } else if (vcAct == 101) { // ANIM_FLAPS_HANDLE
-                        flapsSetting = (flapsSetting < 0.25) ? 0.34 : (flapsSetting < 0.55 ? 0.67 : (flapsSetting < 0.85 ? 1.0 : 0.0));
-                        flapsTrig = 1;
-                    } else if (vcAct == 102) { // ANIM_GEAR
-                        gearDownCmd = !gearDownCmd;
-                    } else if (vcAct == 103) { // ANIM_MIXTURE
-                        mixture = (mixture < 0.5) ? 1.0 : 0.0;
-                    } else if (vcAct == 104) { // ANIM_PROP_LEVER
-                        propPitch = (propPitch < 0.5) ? 1.0 : 0.5;
-                    } else if (vcAct == 105) { // ANIM_TRIM
-                        pitchTrim = 0.0;
-                    } else if (vcAct == 106) { // ANIM_MASTER_BAT
-                        masterBat = !masterBat;
-                    } else if (vcAct == 107) { // ANIM_AVIONICS
-                        avionicsOn = !avionicsOn;
-                    } else if (vcAct == 108) { // ANIM_MAGNETOS
-                        magnetos = (magnetos + 1) % 4;
-                    } else if (vcAct == 109) { // ANIM_PARK_BRAKE
-                        parkBrakeOn = !parkBrakeOn;
-                    } else if (vcAct == 110) { // ANIM_FUEL_SEL
-                        fuelSelector = (fuelSelector + 1) % 4;
-                    } else if (vcAct == 111) { // ANIM_LIGHT_SWITCH
-                        lightMask ^= 4;
-                    } else if (vcAct == 112) { // ANIM_PITOT_HEAT
-                        pitotHeat = !pitotHeat;
-                    } else if (vcAct == 113) { // ANIM_SPOILERS
-                        spoilers = (spoilers < 0.5) ? 1.0 : 0.0;
                     }
                 }
             }
             g_lBtnClicked = false;
+            g_rBtnClicked = false;
+            if (g_mouseWheelDelta >= 120 || g_mouseWheelDelta <= -120) g_mouseWheelDelta %= 120;
 
             bool gotPad = false;
             if (pXInputGetState) {
@@ -3523,13 +3635,61 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         if (hasDumpFrame && (isFinalAutoFrame || (!automatedD3D11 && renderedFrames == 2)) && pG2dReqBmp) {
             pG2dReqBmp(dumpFramePath);
         }
+        if (showPanel2D && hasGaugeHost32 && multiGaugeLoadedAcIdx != activeAcIdx && !aircraftList.empty()) {
+            const auto& ac = aircraftList[static_cast<size_t>(activeAcIdx)];
+            multiGaugeHost.loadForAircraft(gaugeHost32Exe, g_fsxRoot, ac.folder);
+            multiGaugeLoadedAcIdx = activeAcIdx;
+        }
+        if (showPanel2D) {
+            multiGaugeHost.updateAll(static_cast<double>(gState.airspeedKts) / 200.0);
+        }
+        auto drawGlassAndTooltip = [&]() -> int {
+            FSX_G2dDrawApi g2dApi = {pG2dRect, pG2dLine, pG2dText};
+            if (showGlassAvionics) {
+                FSX_GlassTelemetry gt = {};
+                gt.pitchDeg = gState.pitchDeg; gt.bankDeg = gState.bankDeg;
+                gt.airspeedKts = gState.airspeedKts; gt.altMeters = gState.altMeters;
+                gt.headingDeg = gState.headingDeg; gt.verticalSpeedFpm = gState.verticalSpeedFpm;
+                gt.rpm = gState.rpm; gt.throttle = gState.throttle; gt.flaps = gState.flaps;
+                gt.kollsmanHpa = gState.kollsmanHpa; gt.headingBugDeg = gState.headingBugDeg;
+                gt.brakesOn = gState.brakesOn; gt.isStalling = gState.isStalling;
+                gt.masterBat = gState.masterBat; gt.avionicsOn = gState.avionicsOn;
+                gt.gearDown = (sysState.gearPos > 0.5) ? 1 : 0;
+                gt.com1Khz = gState.com1Khz; gt.nav1Khz = gState.nav1Khz;
+                gt.com1StbyKhz = gState.com1StbyKhz; gt.nav1StbyKhz = gState.nav1StbyKhz;
+                gt.xpdrCode = gState.xpdrCode; gt.adfKhz = gState.adfKhz;
+                gt.obs1Deg = gState.obs1Deg; gt.nav1Cdi = gState.nav1Cdi; gt.nav1DmeNm = gState.nav1DmeNm;
+                _snprintf_s(gt.nav1Ident, sizeof(gt.nav1Ident), _TRUNCATE, "%s", gState.nav1Ident);
+                gt.apMaster = gState.apMaster; gt.apHdgHold = gState.apHdgHold;
+                gt.apNavHold = gState.apNavHold; gt.apAprHold = gState.apAprHold;
+                gt.apAltHold = gState.apAltHold; gt.navGpsMode = gState.navGpsMode;
+                gt.apAltTargetFt = gState.apAltTargetFt;
+                gt.fuelLeftGal = static_cast<float>(sysState.fuelLeftGal);
+                gt.fuelRightGal = static_cast<float>(sysState.fuelRightGal);
+                gt.fuelFlowGph = static_cast<float>(sysState.fuelFlowGph);
+                gt.oilPressPsi = static_cast<float>(sysState.oilPressPsi);
+                gt.egtDegC = static_cast<float>(sysState.egtDegC);
+                gt.busVolts = static_cast<float>(sysState.busVolts);
+                _snprintf_s(gt.gpsWpt, sizeof(gt.gpsWpt), _TRUNCATE, "%s", gpsMap.activeWptIdent);
+                gt.gpsDistNm = gpsMap.activeWptDistNm;
+                gt.gpsBrgDeg = gpsMap.activeWptBrgDeg;
+                gt.gpsXteNm = gpsMap.activeWptXteNm;
+                fsx_draw_glass_avionics(g2dApi, gt);
+            }
+            if (camMode == 1 && !showPanel2D && vcTooltipText[0]) {
+                fsx_draw_vc_tooltip(g2dApi, g_mouseX, g_mouseY, vcTooltipWinW, vcTooltipWinH, vcTooltipText);
+            }
+            return 0;
+        };
         if (pG2dBegin(0.16f, 0.34f, 0.58f, 1.0f) == 0 &&
             pG3dRender() == 0 &&
             (!showPanel2D || !pG2dDrawPn || pG2dDrawPn(&gState) == 0) &&
+            (!showPanel2D || (multiGaugeHost.renderAll(pG2dBlit, pG2dRect, pG2dText), true)) &&
             (!showGps || !pG2dGpsMap || pG2dGpsMap(&gpsMap) == 0) &&
             (!showAtc || !pG2dAtc || pG2dAtc(&atcState) == 0) &&
             (!showHud || !pG2dHud || pG2dHud(gState.pitchDeg, gState.bankDeg, gState.airspeedKts,
                                              gState.altMeters, gState.headingDeg, gState.verticalSpeedFpm) == 0) &&
+            drawGlassAndTooltip() == 0 &&
             (!showLauncher || !pG2dDrawSetup || pG2dDrawSetup(&uiState) == 0) &&
             pG2dPres(automatedD3D11 ? 0 : 1) == 0) {
             ++renderedFrames;
@@ -3542,6 +3702,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         }
     }
 
+    multiGaugeHost.stopAll();
     int renderCheckFail = 0;
     if (verifyRender) {
         FSX_FrameStats fs = {};

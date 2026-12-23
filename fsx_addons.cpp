@@ -168,9 +168,14 @@ bool fsx_load_dll_xml(const char* xmlPath, const char* fsxRoot,
             continue;
         }
         m.x64 = x64;
-        if (!x64) {
+#if defined(_WIN64)
+        const bool hostArchOk = x64;
+#else
+        const bool hostArchOk = (arch == "x86");
+#endif
+        if (!hostArchOk) {
             ++out.skipped32;
-            out.log.push_back(m.name + ": 32-bit module (" + arch + "), needs a 32-bit surrogate host");
+            out.log.push_back(m.name + ": mismatched arch (" + arch + "), needs matching host");
             out.modules.push_back(m);
             continue;
         }

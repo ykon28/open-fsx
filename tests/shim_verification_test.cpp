@@ -265,7 +265,7 @@ static void test_weather_dll() {
     assert(sky.precipType == 1);
     assert(sky.turbulence > 0.3);
 
-    assert(pPreset(4) == 0); // Snow preset
+    assert(pPreset(6) == 0); // Heavy Snows preset (whiteout.WTB)
     assert(pGetSky(&sky) == 0);
     assert(sky.precipType == 2);
 

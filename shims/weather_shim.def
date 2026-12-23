@@ -9,3 +9,4 @@ EXPORTS
     Weather_SetTimeOfDay                @40  NONAME
     Weather_GetSkyState                 @41  NONAME
     Weather_SetPreset                   @42  NONAME
+    Weather_FetchLiveMetar              @43  NONAME
