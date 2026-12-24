@@ -6,6 +6,8 @@
 #include "fsx_gauge_render.h"
 #include "fsx_multi_gauge.h"
 #include "fsx_glass_avionics.h"
+#include "fsx_living_world.h"
+#include "fsx_traffic_engine.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <mmsystem.h>
@@ -1044,6 +1046,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG3dUpdAi    = reinterpret_cast<G3DUpdateAiFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(33))));
     auto pG3dGfx      = reinterpret_cast<G3DSetGfxFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(34))));
     auto pG3dCloudMode = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(35))));
+    struct FSX_JetwayDrawStateHost { float wx, wy, wz, headingDeg, progress; };
+    using G3DSetJetwaysFn = void(__cdecl*)(const FSX_JetwayDrawStateHost*, int);
+    auto pG3dJetways   = reinterpret_cast<G3DSetJetwaysFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(36))));
+    FsxLivingWorld livingWorld;
+    FsxTrafficEngine trafficEngine;
+    bool jwKeyWasDown = false;
 
     auto pSimInit   = hSim1 ? reinterpret_cast<SimInitFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(1)))) : nullptr;
     auto pSimDeinit = hSim1 ? reinterpret_cast<SimDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hSim1, MAKEINTRESOURCEA(2)))) : nullptr;
@@ -1918,6 +1926,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             pG3dRegAiMdl(1, p1);
             pG3dRegAiMdl(2, p2);
             pG3dRegAiMdl(3, p3);
+            livingWorld.registerModels(g_fsxRoot, pG3dRegAiMdl);
             aiMdlsRegistered = true;
         }
         double mPerLon = 111130.55 * cos(originLat * 3.14159265358979323846 / 180.0);
@@ -1995,73 +2004,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             return path;
         };
 
-        // Populate parked & taxiing AI aircraft from real BGL parking spots
-        int activeDeparts = 0;
-        if (pTerrParkCt && pTerrPark) {
-            int32_t pkCt = pTerrParkCt();
-            int parkedAdded = 0;
-            int stepStride = (pkCt > 24) ? (pkCt / 16) : 1;
-            for (int32_t i = 0; i < pkCt && parkedAdded < 14; i += stepStride) {
-                FSX_BGLParking pk = {};
-                if (pTerrPark(i, &pk) != 0) continue;
-                float px = static_cast<float>((pk.lonDeg - originLon) * mPerLon);
-                float pz = static_cast<float>((pk.latDeg - originLat) * 111130.55);
-                if (hypotf(px - rwyStartX, pz - rwyStartZ) > 5000.0f) continue;
-                AiTrafficUnit u = {};
-                u.slot = (pk.radiusMeters >= 18.0f) ? ((parkedAdded & 1) ? 1 : 2) : 0;
-                u.wx = px; u.wy = static_cast<float>(apAltM); u.wz = pz;
-                u.baseWy = static_cast<float>(apAltM);
-                u.headingDeg = pk.headingDeg;
-                u.rwyHdg = static_cast<float>(rwyHdgDeg);
-                u.rwyLen = rwyLen;
-                u.rwyStartX = thrX; u.rwyStartZ = thrZ;
-                u.rwyEndX = depX; u.rwyEndZ = depZ;
-                if (activeDeparts < 2 && !tNodes.empty()) {
-                    u.phase = 1; // Taxiing to runway
-                    u.speedMps = 7.5f;
-                    u.taxiWpts = findTaxiPath(px, pz, thrX, thrZ);
-                    u.taxiIdx = 0;
-                    ++activeDeparts;
-                } else {
-                    u.phase = 0; // Parked at gate/stand
-                }
-                aiUnits.push_back(std::move(u));
-                ++parkedAdded;
-            }
-        }
-        // Spawn 2 arriving AI aircraft on 4.5 NM and 8.5 NM final approach
-        for (int a = 0; a < 2; ++a) {
-            float distM = (a == 0) ? 7500.0f : 14500.0f;
-            AiTrafficUnit u = {};
-            u.slot = (a == 0) ? 1 : 2;
-            u.phase = 5; // Final Approach
-            u.wx = thrX - rwyFwdX * distM;
-            u.wz = thrZ - rwyFwdZ * distM;
-            u.baseWy = static_cast<float>(apAltM);
-            u.wy = u.baseWy + distM * 0.0524f; // 3-deg glideslope
-            u.pitchDeg = -2.5f;
-            u.headingDeg = static_cast<float>(rwyHdgDeg);
-            u.speedMps = 68.0f;
-            u.rwyHdg = static_cast<float>(rwyHdgDeg);
-            u.rwyLen = rwyLen;
-            u.rwyStartX = thrX; u.rwyStartZ = thrZ;
-            u.rwyEndX = depX; u.rwyEndZ = depZ;
-            aiUnits.push_back(std::move(u));
-        }
-        // Spawn airport ground service vehicles patrolling taxiway/apron nodes
+        // Air traffic is driven strictly by original trafficAircraft.bgl on the background thread (no synthetic AI aircraft).
+        // Spawn airport ground service vehicles patrolling taxiway/apron nodes (Fuel, Catering, Bus, Fire)
         if (tNodes.size() >= 4) {
-            for (int gv = 0; gv < 2; ++gv) {
-                size_t startN = (gv * (tNodes.size() / 2)) % tNodes.size();
+            const int gvSlots[4] = {
+                FsxLivingWorld::kSlotFuel,
+                livingWorld.slotLoaded(FsxLivingWorld::kSlotCatering) ? FsxLivingWorld::kSlotCatering : FsxLivingWorld::kSlotFuel,
+                livingWorld.slotLoaded(FsxLivingWorld::kSlotBus)      ? FsxLivingWorld::kSlotBus      : FsxLivingWorld::kSlotFuel,
+                livingWorld.slotLoaded(FsxLivingWorld::kSlotFire)     ? FsxLivingWorld::kSlotFire     : FsxLivingWorld::kSlotFuel
+            };
+            for (int gv = 0; gv < 4; ++gv) {
+                size_t startN = (gv * (tNodes.size() / 4)) % tNodes.size();
                 size_t endN = (startN + tNodes.size() / 3) % tNodes.size();
                 if (endN == startN) endN = (startN + 1) % tNodes.size();
                 AiTrafficUnit gu = {};
-                gu.slot = 3;
+                gu.slot = gvSlots[gv];
                 gu.phase = 7; // Ground service vehicle patrol
                 gu.wx = tNodes[startN].first;
                 gu.wz = tNodes[startN].second;
                 gu.baseWy = static_cast<float>(apAltM);
                 gu.wy = gu.baseWy;
-                gu.speedMps = 4.5f;
+                gu.speedMps = 4.2f + gv * 0.6f;
                 gu.taxiWpts = findTaxiPath(tNodes[startN].first, tNodes[startN].second,
                                            tNodes[endN].first, tNodes[endN].second);
                 gu.taxiIdx = 0;
@@ -2069,6 +2032,40 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     aiUnits.push_back(std::move(gu));
                 }
             }
+        }
+        // Populate jetways strictly from large commercial gate parking spots (radius >= 20m) in the airport BGL.
+        // Military/GA airports without large gates (e.g. LGAD) get zero jetways.
+        {
+            std::vector<FSX_JetwayInstance> gateSpots;
+            if (pTerrParkCt && pTerrPark) {
+                int32_t pkCt = pTerrParkCt();
+                for (int32_t i = 0; i < pkCt && gateSpots.size() < 12; ++i) {
+                    FSX_BGLParking pk = {};
+                    if (pTerrPark(i, &pk) != 0) continue;
+                    if (pk.radiusMeters < 20.0f) continue;
+                    float px = static_cast<float>((pk.lonDeg - originLon) * mPerLon);
+                    float pz = static_cast<float>((pk.latDeg - originLat) * 111130.55);
+                    if (hypotf(px - rwyStartX, pz - rwyStartZ) > 4500.0f) continue;
+                    float hdgRad = pk.headingDeg * (3.14159265f / 180.0f);
+                    // Offset jetway rotunda behind/left of the aircraft nose toward the terminal.
+                    FSX_JetwayInstance jw;
+                    jw.wx = px + sinf(hdgRad) * 18.0f - cosf(hdgRad) * 14.0f;
+                    jw.wz = pz + cosf(hdgRad) * 18.0f + sinf(hdgRad) * 14.0f;
+                    jw.wy = static_cast<float>(apAltM);
+                    jw.headingDeg = fmodf(pk.headingDeg + 150.0f, 360.0f);
+                    jw.progress = 0.0f;
+                    jw.target = 0.0f;
+                    gateSpots.push_back(jw);
+                }
+            }
+            livingWorld.populateForAirport(rwyStartX, rwyStartZ, static_cast<float>(apAltM),
+                                           static_cast<float>(rwyHdgDeg), originLat, originLon,
+                                           pTerrElev, gateSpots);
+        }
+        // Kick off dedicated background traffic thread (reads original trafficAircraft/Boats/Carriers.bgl)
+        if (!automatedD3D11) {
+            trafficEngine.start(g_fsxRoot);
+            trafficEngine.setActiveAirport(icao, originLat, originLon, static_cast<float>(apAltM), static_cast<float>(rwyHdgDeg));
         }
 
         // Reset ATC window strings for active airport
@@ -3595,13 +3592,48 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                       mp.pitchDeg, mp.bankDeg, mp.headingDeg});
                 }
             }
+            // Ctrl+J toggles nearest telescoping jetway dock/undock
+            {
+                bool jDown = !automatedD3D11 && ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                             ((GetAsyncKeyState('J') & 0x8000) != 0);
+                if (jDown && !jwKeyWasDown) {
+                    float ux = haveState ? static_cast<float>((st.lonDeg - originLon) * 111130.55 * cos(originLat * 3.14159265358979323846 / 180.0)) : 0.0f;
+                    float uz = haveState ? static_cast<float>((st.latDeg - originLat) * 111130.55) : 0.0f;
+                    livingWorld.toggleNearestJetway(ux, uz);
+                }
+                jwKeyWasDown = jDown;
+            }
+            // Update road traffic cars, ocean ships & animated jetways
+            {
+                std::vector<FSX_LivingDrawState> lwDraws;
+                livingWorld.update(stepDt, originLat, originLon, pTerrElev, lwDraws);
+                for (const auto& ld : lwDraws) {
+                    drawAi.push_back({ld.slot, ld.wx, ld.wy, ld.wz, ld.pitchDeg, ld.bankDeg, ld.headingDeg});
+                }
+                if (pG3dJetways) {
+                    const auto& jws = livingWorld.jetways();
+                    std::vector<FSX_JetwayDrawStateHost> jwSend;
+                    jwSend.reserve(jws.size());
+                    for (const auto& jw : jws) {
+                        jwSend.push_back({jw.wx, jw.wy, jw.wz, jw.headingDeg, jw.progress});
+                    }
+                    pG3dJetways(jwSend.data(), static_cast<int>(jwSend.size()));
+                }
+            }
+            // Poll precomputed traffic positions from dedicated background CPU thread (non-blocking)
+            std::vector<FSX_TrafficSnapshotItem> bgSnap;
+            trafficEngine.pollSnapshot(bgSnap);
+            for (const auto& it : bgSnap) {
+                drawAi.push_back({it.slot, it.wx, it.wy, it.wz, it.pitchDeg, it.bankDeg, it.headingDeg});
+            }
             if (pG3dUpdAi) pG3dUpdAi(drawAi.data(), static_cast<int>(drawAi.size()));
             if (pSndSpat && haveState) {
                 std::vector<FSX_SpatialSoundSource> sp;
-                sp.reserve(aiUnits.size());
-                for (const auto& au : aiUnits) {
-                    if (au.phase == 0) continue;
-                    sp.push_back({au.slot == 0 ? 0 : 1, au.wx, au.wy, au.wz, au.speedMps * 1.94384});
+                sp.reserve(bgSnap.size());
+                for (const auto& it : bgSnap) {
+                    if (it.slot >= 0 && it.slot <= 2) {
+                        sp.push_back({it.slot == 0 ? 0 : 1, it.wx, it.wy, it.wz, it.slot == 0 ? 110.0 : 220.0});
+                    }
                 }
                 pSndSpat(sp.data(), static_cast<int>(sp.size()), st.headingDeg);
             }
@@ -3702,6 +3734,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         }
     }
 
+    trafficEngine.stop();
     multiGaugeHost.stopAll();
     int renderCheckFail = 0;
     if (verifyRender) {

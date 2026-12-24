@@ -809,8 +809,16 @@ struct FSX_AiDrawState {
     int   slot;
     float wx, wy, wz, pitchDeg, bankDeg, headingDeg;
 };
-StaticMdlAsset               g_aiMdlAssets[4];
+static constexpr int kMaxAiMdlSlots = 12;
+StaticMdlAsset               g_aiMdlAssets[kMaxAiMdlSlots];
 std::vector<FSX_AiDrawState> g_aiDrawList;
+struct FSX_JetwayDrawState {
+    float wx, wy, wz;
+    float headingDeg;
+    float progress;
+};
+std::vector<FSX_JetwayDrawState> g_jetwayDrawList;
+ID3D11Buffer* g_jetwayVb = nullptr;
 struct StaticMdlPlacement {
     std::string guidKey;
     float wx, wy, wz;
@@ -1952,7 +1960,7 @@ void __cdecl G3D_Deinit(void) {
     g_mdlNodeMats.clear();
     g_pGetSky = nullptr;
     if (g_hWeather) { FreeLibrary(g_hWeather); g_hWeather = nullptr; }
-    for (int ai = 0; ai < 4; ++ai) {
+    for (int ai = 0; ai < kMaxAiMdlSlots; ++ai) {
         if (g_aiMdlAssets[ai].vb) { g_aiMdlAssets[ai].vb->Release(); g_aiMdlAssets[ai].vb = nullptr; }
         if (g_aiMdlAssets[ai].ib) { g_aiMdlAssets[ai].ib->Release(); g_aiMdlAssets[ai].ib = nullptr; }
         g_aiMdlAssets[ai].idxCount = 0;
@@ -1960,6 +1968,8 @@ void __cdecl G3D_Deinit(void) {
         g_aiMdlAssets[ai].batches.clear();
     }
     g_aiDrawList.clear();
+    if (g_jetwayVb) { g_jetwayVb->Release(); g_jetwayVb = nullptr; }
+    g_jetwayDrawList.clear();
     if (g_waterMaskSrv) { g_waterMaskSrv->Release(); g_waterMaskSrv = nullptr; }
     if (g_waterMaskTex) { g_waterMaskTex->Release(); g_waterMaskTex = nullptr; }
     if (g_clampSamp)    { g_clampSamp->Release();    g_clampSamp = nullptr; }
@@ -5678,7 +5688,7 @@ int __cdecl G3D_LoadCockpitMDL(const char* mdlPath) {
 }
 
 int __cdecl G3D_RegisterAiMDL(int slot, const char* mdlPath) {
-    if (slot < 0 || slot >= 4 || !mdlPath || !*mdlPath || !g_g3dReady || !g_dev) return -1;
+    if (slot < 0 || slot >= kMaxAiMdlSlots || !mdlPath || !*mdlPath || !g_g3dReady || !g_dev) return -1;
     FILE* f = fopen(mdlPath, "rb");
     if (!f) return -1;
     fseek(f, 0, SEEK_END); long fsize = ftell(f); fseek(f, 0, SEEK_SET);
@@ -5706,8 +5716,15 @@ int __cdecl G3D_RegisterAiMDL(int slot, const char* mdlPath) {
 void __cdecl G3D_UpdateAiTraffic(const FSX_AiDrawState* list, int count) {
     g_aiDrawList.clear();
     if (!list || count <= 0) return;
-    int take = (count > 32) ? 32 : count;
+    int take = (count > 96) ? 96 : count;
     g_aiDrawList.assign(list, list + take);
+}
+
+void __cdecl G3D_SetJetways(const FSX_JetwayDrawState* list, int count) {
+    g_jetwayDrawList.clear();
+    if (!list || count <= 0) return;
+    int take = (count > 16) ? 16 : count;
+    g_jetwayDrawList.assign(list, list + take);
 }
 
 bool g_classicFsxClouds = true;
@@ -6301,7 +6318,7 @@ int __cdecl G3D_RenderFrame(void) {
             bool wantAlpha = (pass == 1);
             if (wantAlpha && g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
             for (const auto& ai : g_aiDrawList) {
-                if (ai.slot < 0 || ai.slot >= 4) continue;
+                if (ai.slot < 0 || ai.slot >= kMaxAiMdlSlots) continue;
                 const StaticMdlAsset& a = g_aiMdlAssets[ai.slot];
                 if (!a.vb || !a.ib || a.batches.empty()) continue;
                 float dx = ai.wx - g_camX, dz = ai.wz - g_camZ;
@@ -6331,6 +6348,81 @@ int __cdecl G3D_RenderFrame(void) {
         XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
         g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
         ++g_bucketDraws[BUCKET_OPAQUE];
+    }
+
+    // Bucket 1b-jw: Animated Telescoping Airport Jetway Bridges (Ctrl+J)
+    if (!g_jetwayDrawList.empty()) {
+        std::vector<VertexPosColor> jwVerts;
+        jwVerts.reserve(g_jetwayDrawList.size() * 144);
+        auto pushJwBox = [&](float wx, float wy, float wz, float hdgDeg,
+                             float lx0, float lx1, float ly0, float ly1, float lz0, float lz1,
+                             float r, float g, float b) {
+            float rad = hdgDeg * kDegToRad, sn = sinf(rad), cs = cosf(rad);
+            auto xf = [&](float lx, float ly, float lz) -> XMFLOAT3 {
+                return XMFLOAT3(wx + lx * cs + lz * sn, wy + ly, wz - lx * sn + lz * cs);
+            };
+            auto q = [&](XMFLOAT3 a, XMFLOAT3 b_, XMFLOAT3 c, XMFLOAT3 d, XMFLOAT3 /*n*/, float shade) {
+                float cr = r * shade, cg = g * shade, cb = b * shade;
+                jwVerts.push_back({a.x,  a.y,  a.z,  cr, cg, cb, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+                jwVerts.push_back({b_.x, b_.y, b_.z, cr, cg, cb, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+                jwVerts.push_back({c.x,  c.y,  c.z,  cr, cg, cb, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+                jwVerts.push_back({a.x,  a.y,  a.z,  cr, cg, cb, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+                jwVerts.push_back({c.x,  c.y,  c.z,  cr, cg, cb, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+                jwVerts.push_back({d.x,  d.y,  d.z,  cr, cg, cb, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+            };
+            XMFLOAT3 p000 = xf(lx0, ly0, lz0), p100 = xf(lx1, ly0, lz0);
+            XMFLOAT3 p110 = xf(lx1, ly1, lz0), p010 = xf(lx0, ly1, lz0);
+            XMFLOAT3 p001 = xf(lx0, ly0, lz1), p101 = xf(lx1, ly0, lz1);
+            XMFLOAT3 p111 = xf(lx1, ly1, lz1), p011 = xf(lx0, ly1, lz1);
+            q(p001, p101, p111, p011, XMFLOAT3(sn, 0, cs), 0.96f);   // front
+            q(p100, p000, p010, p110, XMFLOAT3(-sn, 0, -cs), 0.72f); // back
+            q(p000, p001, p011, p010, XMFLOAT3(-cs, 0, sn), 0.85f);  // left
+            q(p101, p100, p110, p111, XMFLOAT3(cs, 0, -sn), 0.82f);  // right
+            q(p011, p111, p110, p010, XMFLOAT3(0, 1, 0), 1.00f);     // top
+        };
+        for (const auto& jw : g_jetwayDrawList) {
+            float dx = jw.wx - g_camX, dz = jw.wz - g_camZ;
+            if (dx * dx + dz * dz > 12000.0f * 12000.0f) continue;
+            float ext = jw.progress * 11.0f;
+            // Rotunda column
+            pushJwBox(jw.wx, jw.wy, jw.wz, jw.headingDeg, -1.8f, 1.8f, 0.0f, 6.2f, -1.8f, 1.8f, 0.74f, 0.76f, 0.78f);
+            // Outer fixed tunnel
+            pushJwBox(jw.wx, jw.wy, jw.wz, jw.headingDeg, -1.55f, 1.55f, 3.2f, 5.9f, 1.2f, 10.5f, 0.80f, 0.82f, 0.84f);
+            // Inner telescoping tunnel
+            pushJwBox(jw.wx, jw.wy, jw.wz, jw.headingDeg, -1.35f, 1.35f, 3.35f, 5.75f, 5.0f + ext, 14.5f + ext, 0.70f, 0.73f, 0.76f);
+            // Boarding cab + canopy rubber trim
+            pushJwBox(jw.wx, jw.wy, jw.wz, jw.headingDeg, -1.6f, 1.6f, 3.05f, 6.0f, 14.2f + ext, 16.4f + ext, 0.24f, 0.26f, 0.30f);
+            // Support legs / wheel bogie
+            pushJwBox(jw.wx, jw.wy, jw.wz, jw.headingDeg, -1.1f, -0.7f, 0.0f, 3.4f, 12.6f + ext, 13.4f + ext, 0.32f, 0.34f, 0.36f);
+            pushJwBox(jw.wx, jw.wy, jw.wz, jw.headingDeg,  0.7f,  1.1f, 0.0f, 3.4f, 12.6f + ext, 13.4f + ext, 0.32f, 0.34f, 0.36f);
+        }
+        if (!jwVerts.empty()) {
+            UINT needBytes = static_cast<UINT>(jwVerts.size() * sizeof(VertexPosColor));
+            if (!g_jetwayVb || needBytes > 16 * 144 * sizeof(VertexPosColor)) {
+                if (g_jetwayVb) g_jetwayVb->Release();
+                D3D11_BUFFER_DESC bd = {};
+                bd.ByteWidth = (needBytes > 16 * 144 * sizeof(VertexPosColor)) ? needBytes : (16 * 144 * sizeof(VertexPosColor));
+                bd.Usage = D3D11_USAGE_DYNAMIC;
+                bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                g_dev->CreateBuffer(&bd, nullptr, &g_jetwayVb);
+            }
+            if (g_jetwayVb) {
+                D3D11_MAPPED_SUBRESOURCE ms = {};
+                if (SUCCEEDED(g_ctx->Map(g_jetwayVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                    memcpy(ms.pData, jwVerts.data(), needBytes);
+                    g_ctx->Unmap(g_jetwayVb, 0);
+                    fc.texFlags = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+                    fc.windParams.w = 0.0f;
+                    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+                    XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+                    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_jetwayVb, &stride, &offset);
+                    g_ctx->RSSetState(g_rsSolid);
+                    g_ctx->Draw(static_cast<UINT>(jwVerts.size()), 0);
+                }
+            }
+        }
     }
 
     // Bucket 1b: Real FSX Textured .agn Autogen Buildings, Roofs, Library Objects & Vegetation Trees
