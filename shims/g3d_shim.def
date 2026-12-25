@@ -37,3 +37,4 @@ EXPORTS
     G3D_SetGraphicsOptions              @34  NONAME
     G3D_SetCloudMode                    @35  NONAME
     G3D_SetJetways                      @36  NONAME
+    G3D_SetAutopilotExtra               @37  NONAME

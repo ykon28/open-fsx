@@ -124,28 +124,9 @@ public:
             for (size_t i = 0; i < take; ++i) m_jetways.push_back(gateSpots[i]);
         }
 
-        // 2. Road traffic: 8 cars looping along a perimeter arterial around the airport.
-        float rad = rwyHdgDeg * (3.14159265f / 180.0f);
-        float rgtX = cosf(rad), rgtZ = -sinf(rad);
-        float roadCx = rwyX + rgtX * 520.0f;
-        float roadCz = rwyZ + rgtZ * 520.0f;
-        for (int i = 0; i < 8; ++i) {
-            FSX_RoadVehicle rv;
-            rv.slot = (i % 2 == 0) ? (m_slotLoaded[kSlotCarRed] ? kSlotCarRed : kSlotFuel)
-                                   : (m_slotLoaded[kSlotCarGreen] ? kSlotCarGreen : kSlotFuel);
-            rv.cx = roadCx;
-            rv.cz = roadCz;
-            rv.rx = 380.0f + (i % 2) * 14.0f;
-            rv.rz = 680.0f + (i % 2) * 14.0f;
-            rv.phase = (static_cast<float>(i) / 8.0f) * 6.2831853f;
-            rv.dir = (i % 2 == 0) ? 1 : -1;
-            rv.speed = 0.032f + (i % 3) * 0.008f;
-            rv.baseWy = apAltM;
-            rv.wx = rv.cx + cosf(rv.phase) * rv.rx;
-            rv.wz = rv.cz + sinf(rv.phase) * rv.rz;
-            rv.wy = apAltM;
-            m_roadCars.push_back(rv);
-        }
+        // 2. Synthetic perimeter road traffic removed (cars must follow real road vectors from CVX BGLs, not a runway ellipse).
+        (void)rwyX; (void)rwyZ; (void)apAltM; (void)rwyHdgDeg;
+        (void)originLat; (void)originLon;
 
         // 3. Ships/Boats/Carriers are driven strictly by original trafficBoats.bgl & trafficCarriers.bgl
         //    on the dedicated background thread in FsxTrafficEngine (no synthetic boat traffic).

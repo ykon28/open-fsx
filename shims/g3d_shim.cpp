@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 #include "fsx_gauge_res.h"
+#include "fsx_acexml_gauge.h"
 #include "fsx_autogen_spb.h"
 
 using namespace DirectX;
@@ -750,6 +751,8 @@ enum AnimChannel {
     ANIM_FUEL_SEL,
     ANIM_LIGHT_SWITCH,
     ANIM_PITOT_HEAT,
+    ANIM_AT_ARM,
+    ANIM_FD_SWITCH,
     ANIM_SPOILERS
 };
 enum VisCond {
@@ -924,6 +927,8 @@ struct FSX_VcTelemetry {
 };
 FSX_VcTelemetry g_vcTel = {0, 0, 92.0f, 300.0f, 360.0f, 0, 2100.0f, 0.75f, 0, 0, 0, 0, 1013.25f, 360.0f, 0.65f, 0, 0, 1, 1, 0, 118500, 110300, 1200, 360.0f, 0, 0, 0, 0, 0, 0, 0, 350, 0, "", "", 122100, 112700, 0, 0, 0, 0, 0, 0, 2500.0f};
 bool g_hasVcTel = false;
+int   g_apAtArm = 0, g_apSpdHold = 0, g_apFdActive = 1;
+float g_apSpdTargetKts = 250.0f, g_apVsTargetFpm = 0.0f;
 
 ID3D11RenderTargetView*   g_vcRtv1 = nullptr;
 ID3D11ShaderResourceView* g_vcSrv1 = nullptr;
@@ -967,6 +972,7 @@ struct B737CabTexSet {
         rel(attBackup); rel(altAsiBackup); rel(adfVorBackup);
     }
 } g_b737Tex;
+FsxAceXmlRenderer g_aceRenderer;
 enum VcAircraftKind { VC_KIND_GENERIC = 0, VC_KIND_C172 = 1, VC_KIND_KINGAIR = 2, VC_KIND_B737 = 3 };
 VcAircraftKind            g_vcKind = VC_KIND_GENERIC;
 ID3D11VertexShader*       g_vc2dVs = nullptr;
@@ -2120,6 +2126,7 @@ void __cdecl G3D_Deinit(void) {
     if (g_taxiTexSrv)  { g_taxiTexSrv->Release();  g_taxiTexSrv = nullptr; }
     if (g_rwyTexSrv)   { g_rwyTexSrv->Release();   g_rwyTexSrv = nullptr; }
     if (g_terrainSrv)  { g_terrainSrv->Release();  g_terrainSrv = nullptr; }
+    g_aceRenderer.release();
     g_b737Tex.release();
     g_vcGauges.release();
     if (g_vcTexSamp)     { g_vcTexSamp->Release();     g_vcTexSamp = nullptr; }
@@ -4416,18 +4423,19 @@ float4 PS_VcTex2d(PS_IN i) : SV_TARGET {
             CreateDirectoryA(cabDir, nullptr);
             _snprintf_s(cabPath, sizeof(cabPath), _TRUNCATE, "%s\\SimObjects\\Airplanes\\B737_800\\panel\\B737_800.cab", get_fsx_root());
             char probe[MAX_PATH] = {};
-            _snprintf_s(probe, sizeof(probe), _TRUNCATE, "%s\\autopilot_background.bmp", cabDir);
+            _snprintf_s(probe, sizeof(probe), _TRUNCATE, "%s\\adf_vor_backup.xml", cabDir);
             if (GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(cabPath) != INVALID_FILE_ATTRIBUTES) {
                 char cmd[1024] = {};
-                _snprintf_s(cmd, sizeof(cmd), _TRUNCATE, "expand.exe -F:*.bmp \"%s\" \"%s\"", cabPath, cabDir);
+                _snprintf_s(cmd, sizeof(cmd), _TRUNCATE, "expand.exe -F:* \"%s\" \"%s\"", cabPath, cabDir);
                 STARTUPINFOA si = {}; si.cb = sizeof(si);
                 PROCESS_INFORMATION pi = {};
                 if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                    WaitForSingleObject(pi.hProcess, 8000);
+                    WaitForSingleObject(pi.hProcess, 15000);
                     CloseHandle(pi.hThread);
                     CloseHandle(pi.hProcess);
                 }
             }
+            g_aceRenderer.setCabDir(cabDir);
             auto loadCab = [&](const char* nm) -> ID3D11ShaderResourceView* {
                 char fp[MAX_PATH] = {};
                 _snprintf_s(fp, sizeof(fp), _TRUNCATE, "%s\\%s", cabDir, nm);
@@ -5355,6 +5363,125 @@ static void render_vc_cockpit_textures() {
         const bool gearDown = g_animOnGround || (altFt < 300.0f);
         const float n1Pct = (tel.throttle > 0.0) ? static_cast<float>(20.0 + tel.throttle * 78.0) : 20.0f;
 
+        // Try true 1:1 FSX AceXML (.cab) gauge renderer first
+        FSX_AceTelemetry at;
+        at.pitchDeg = tel.pitchDeg;
+        at.bankDeg = tel.bankDeg;
+        at.airspeedKts = tel.airspeedKts;
+        at.altMeters = tel.altMeters;
+        at.headingDeg = tel.headingDeg;
+        at.verticalSpeedFpm = tel.verticalSpeedFpm;
+        at.rpm = tel.rpm;
+        at.throttle = tel.throttle;
+        at.flaps = tel.flaps;
+        at.kollsmanHpa = tel.kollsmanHpa;
+        at.headingBugDeg = tel.headingBugDeg;
+        at.obs1Deg = tel.obs1Deg;
+        at.apAltTargetFt = tel.apAltTargetFt;
+        at.nav1Cdi = tel.nav1Cdi;
+        at.nav1Gs = tel.nav1Gs;
+        at.nav1DmeNm = tel.nav1DmeNm;
+        at.masterBat = tel.masterBat;
+        at.avionicsOn = tel.avionicsOn;
+        at.panelLightsOn = tel.panelLightsOn;
+        at.brakesOn = tel.brakesOn;
+        at.gearDown = gearDown ? 1 : 0;
+        at.apMaster = tel.apMaster;
+        at.apHdgHold = tel.apHdgHold;
+        at.apNavHold = tel.apNavHold;
+        at.apAprHold = tel.apAprHold;
+        at.apAltHold = tel.apAltHold;
+        at.apAtArm = g_apAtArm;
+        at.apSpdHold = g_apSpdHold;
+        at.apFdActive = g_apFdActive;
+        at.apSpdTargetKts = g_apSpdTargetKts;
+        at.apVsTargetFpm = g_apVsTargetFpm;
+        at.navGpsMode = tel.navGpsMode;
+        at.com1Khz = tel.com1Khz;
+        at.nav1Khz = tel.nav1Khz;
+        at.adfKhz = tel.adfKhz;
+        at.xpdrCode = tel.xpdrCode;
+        at.nav1HasGs = tel.nav1HasGs;
+        at.nav1HasDme = tel.nav1HasDme;
+        at.adfBearingDeg = tel.adfBearingDeg;
+        at.n1Pct = n1Pct;
+        at.n2Pct = 40.0f + n1Pct * 0.6f;
+        at.egtC = 380.0f + n1Pct * 4.4f;
+        at.oatC = 20.0f;
+
+        if (const auto* gPfd = g_aceRenderer.getOrLoadGauge("pfd.xml")) {
+            struct AceSlot { const char* xml; float x, y, w, h; };
+            static const AceSlot kSlots[] = {
+                {"overhead_popup.xml",              4,   4,   581, 529},
+                {"pfd.xml",                         6,   536, 260, 260},
+                {"trim_popup.xml",                  6,   801, 194, 154},
+                {"annunciator_speed_brake_armed.xml", 6, 961, 51,  28},
+                {"annunciator_below_glideslope.xml",  6, 994, 52,  27},
+                {"annunciator_panel_1.xml",         64,  961, 132, 40},
+                {"mfd.xml",                         347, 536, 260, 260},
+                {"autopilot.xml",                   205, 801, 463, 90},
+                {"annunciator_panel_gear.xml",      205, 895, 66,  71},
+                {"annunciator_le_flaps.xml",        204, 974, 100, 28},
+                {"annunciator_auto_brake_disarm.xml", 275, 895, 47, 27},
+                {"annunciator_anti_skid_inop.xml",  275, 925, 37,  27},
+                {"flap_indicator.xml",              308, 960, 59,  59},
+                {"compass.xml",                     325, 895, 91,  62},
+                {"compass.xml",                     370, 960, 50,  50},
+                {"clock.xml",                       424, 896, 105, 105},
+                {"attitude_backup.xml",             533, 896, 104, 105},
+                {"alti_and_asi_backup.xml",         641, 909, 103, 103},
+                {"eicas.xml",                       704, 541, 260, 260},
+                {"adf_vor_backup.xml",              757, 908, 104, 105},
+                {"efis_control_panel.xml",          672, 815, 143, 76},
+            };
+            for (const auto& sl : kSlots) {
+                const auto* gg = (strcmp(sl.xml, "pfd.xml") == 0) ? gPfd : g_aceRenderer.getOrLoadGauge(sl.xml);
+                if (gg) g_aceRenderer.renderGauge(g_dev, g_ctx, *gg, at, sl.x, sl.y, sl.w, sl.h, W, H);
+            }
+            // Radio stack (737-400.dll binary gauge) overlay
+            static const float kRadioY[7] = {4, 87, 169, 249, 330, 411, 454};
+            static const float kRadioH[7] = {78, 78, 77, 78, 78, 40, 80};
+            for (int ri = 0; ri < 7; ++ri) {
+                float ry = kRadioY[ri], rh = kRadioH[ri];
+                bQuad(589, ry, 779, ry + rh, 0.11f, 0.12f, 0.14f);
+                bRect(591, ry + 2, 777, ry + rh - 2, 0.30f, 0.32f, 0.35f);
+                if (ri != 5) {
+                    bQuad(602, ry + 16, 682, ry + 42, 0.03f, 0.03f, 0.04f);
+                    bQuad(694, ry + 16, 766, ry + 42, 0.03f, 0.03f, 0.04f);
+                    if (avn) {
+                        int val = (ri == 0) ? tel.xpdrCode : (ri == 1) ? (tel.nav1Khz / 10) : (ri == 2) ? (tel.nav1Khz / 10) : (ri == 3) ? (tel.com1Khz / 10) : (ri == 4) ? (tel.com1Khz / 10) : tel.adfKhz;
+                        bNumber(608, ry + 20, 8, 18, 4, val, (ri == 0 || ri == 5) ? 4 : 5, 1.0f, 0.55f, 0.08f);
+                    }
+                }
+            }
+            // Flush radio stack vector overlay
+            g_ctx->IASetInputLayout(g_vc2dLayout);
+            g_ctx->VSSetShader(g_vc2dVs, nullptr, 0);
+            g_ctx->PSSetShader(g_vc2dPs, nullptr, 0);
+            UINT s2d = sizeof(Vc2dVert), o2d = 0;
+            if (!tris.empty()) {
+                D3D11_MAPPED_SUBRESOURCE m = {};
+                if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    memcpy(m.pData, tris.data(), tris.size() * sizeof(Vc2dVert));
+                    g_ctx->Unmap(g_vc2dVb, 0);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &s2d, &o2d);
+                    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    g_ctx->Draw(static_cast<UINT>(tris.size()), 0);
+                }
+            }
+            if (!lines.empty()) {
+                D3D11_MAPPED_SUBRESOURCE m = {};
+                if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    memcpy(m.pData, lines.data(), lines.size() * sizeof(Vc2dVert));
+                    g_ctx->Unmap(g_vc2dVb, 0);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &s2d, &o2d);
+                    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                    g_ctx->Draw(static_cast<UINT>(lines.size()), 0);
+                }
+            }
+            return;
+        }
+
         // Draw real FSX B737_800.cab bitmaps at exact [VCockpit01] coordinates before live vector overlays
         auto drawB737Tex = [&](ID3D11ShaderResourceView* srv, float x, float y, float w, float h) {
             if (!srv || !g_vcTex2dVs || !g_vcTex2dPs || !g_vcTex2dLayout || !g_vcTex2dVb || !g_vcTexSamp) return;
@@ -5437,9 +5564,9 @@ static void render_vc_cockpit_textures() {
             }
         }
 
-        // 3. PFD (6, 536, 260, 260)
+        // 3. PFD (6, 536, 260, 260) — classic FSX 737-800 deep navy CRT
+        bQuad(10, 540, 262, 792, 0.03f, 0.05f, 0.22f);
         if (!g_b737Tex.pfd) {
-            bQuad(6, 536, 266, 796, 0.02f, 0.03f, 0.05f);
             bRect(7, 537, 265, 795, 0.25f, 0.27f, 0.30f);
         }
         if (avn) {
@@ -5459,8 +5586,8 @@ static void render_vc_cockpit_textures() {
             float splitY = hcy + pitchOff;
             if (splitY < 582.0f) splitY = 582.0f;
             if (splitY > 720.0f) splitY = 720.0f;
-            bQuad(62, 580, 204, splitY, 0.10f, 0.44f, 0.78f);
-            bQuad(62, splitY, 204, 722, 0.44f, 0.26f, 0.10f);
+            bQuad(62, 580, 204, splitY, 0.13f, 0.54f, 0.85f);
+            bQuad(62, splitY, 204, 722, 0.48f, 0.28f, 0.12f);
             float hx = cosf(bankR) * 66.0f, hy = sinf(bankR) * 66.0f;
             bLine(hcx - hx, splitY - hy, hcx + hx, splitY + hy, 1.0f, 1.0f, 1.0f);
             // Fixed pitch ladder & aircraft symbol
@@ -5475,30 +5602,33 @@ static void render_vc_cockpit_textures() {
             bArc(hcx, hcy, 62.0f, -0.85f, 0.85f, 16, 0.92f, 0.92f, 0.95f);
 
             // Airspeed Tape (12..54, 578..728)
-            bQuad(12, 578, 54, 728, 0.16f, 0.18f, 0.22f);
-            bQuad(10, 640, 56, 664, 0.02f, 0.02f, 0.03f);
+            bQuad(12, 578, 54, 728, 0.24f, 0.26f, 0.38f, 0.88f);
+            bQuad(10, 640, 56, 664, 0.02f, 0.03f, 0.10f);
             bRect(10, 640, 56, 664, 0.95f, 0.95f, 0.98f);
             bNumber(14, 644, 9, 16, 3, static_cast<int>(iasKts < 0 ? 0 : iasKts), 3, 0.95f, 0.98f, 0.95f);
 
             // Altitude Tape (212..258, 578..728)
-            bQuad(212, 578, 258, 728, 0.16f, 0.18f, 0.22f);
-            bQuad(208, 640, 260, 664, 0.02f, 0.02f, 0.03f);
+            bQuad(212, 578, 258, 728, 0.24f, 0.26f, 0.38f, 0.88f);
+            bQuad(208, 640, 260, 664, 0.02f, 0.03f, 0.10f);
             bRect(208, 640, 260, 664, 0.95f, 0.95f, 0.98f);
             bNumber(211, 645, 7, 14, 2, static_cast<int>(altFt < 0 ? 0 : altFt), 5, 0.95f, 0.98f, 0.95f);
             // Selected alt box (magenta)
             bNumber(211, 568, 7, 10, 2, static_cast<int>(tel.apAltTargetFt), 5, 0.95f, 0.25f, 0.95f);
 
+            // Baro QNH green readout (bottom right)
+            bNumber(206, 766, 6, 10, 2, static_cast<int>(tel.kollsmanHpa), 4, 0.20f, 0.95f, 0.35f);
+
             // Heading Arc bottom
             bArc(133, 790, 56, -0.95f, 0.95f, 16, 0.90f, 0.92f, 0.95f);
-            bQuad(113, 738, 153, 756, 0.02f, 0.02f, 0.03f);
+            bQuad(113, 738, 153, 756, 0.02f, 0.03f, 0.10f);
             bRect(113, 738, 153, 756, 0.85f, 0.88f, 0.90f);
             int hdgInt = ((static_cast<int>(tel.headingDeg) % 360) + 360) % 360;
             bNumber(117, 741, 8, 12, 3, hdgInt, 3, 0.20f, 0.95f, 0.35f);
         }
 
-        // 4. MFD / Navigation Display (347, 536, 260, 260)
+        // 4. MFD / Navigation Display (347, 536, 260, 260) — deep navy CRT
+        bQuad(351, 540, 603, 792, 0.03f, 0.05f, 0.22f);
         if (!g_b737Tex.mfd) {
-            bQuad(347, 536, 607, 796, 0.02f, 0.03f, 0.05f);
             bRect(348, 537, 606, 795, 0.25f, 0.27f, 0.30f);
         }
         if (avn) {
@@ -5519,33 +5649,45 @@ static void render_vc_cockpit_textures() {
             bNumber(356, 544, 8, 14, 2, static_cast<int>(iasKts < 0 ? 0 : iasKts), 3, 0.92f, 0.95f, 0.98f);
         }
 
-        // 5. Upper EICAS (704, 541, 260, 260)
+        // 5. Upper EICAS (704, 541, 260, 260) — deep navy CRT matching original FSX 737-800
+        bQuad(708, 545, 960, 797, 0.03f, 0.05f, 0.22f);
         if (!g_b737Tex.eicas) {
-            bQuad(704, 541, 964, 801, 0.02f, 0.03f, 0.05f);
             bRect(705, 542, 963, 800, 0.25f, 0.27f, 0.30f);
         }
         if (avn) {
+            // Two big N1 & EGT circular gauges (left/middle)
             for (int e = 0; e < 2; ++e) {
-                float ecx = 768.0f + e * 96.0f;
+                float ecx = 760.0f + e * 76.0f;
                 // N1 dial
-                bArc(ecx, 610.0f, 34.0f, -1.6f, 2.2f, 18, 0.86f, 0.88f, 0.92f);
+                bArc(ecx, 610.0f, 28.0f, -1.6f, 2.2f, 18, 0.92f, 0.94f, 0.98f);
                 float n1Ang = -1.6f + (n1Pct / 105.0f) * 3.8f;
-                bDialNeedle(ecx, 610.0f, 32.0f, n1Ang, 0.95f, 0.98f, 0.95f);
-                bRect(ecx - 18, 594, ecx + 22, 614, 0.70f, 0.75f, 0.80f);
-                bNumber(ecx - 14, 597, 8, 14, 2, static_cast<int>(n1Pct), 3, 0.20f, 0.95f, 0.35f);
+                bDialNeedle(ecx, 610.0f, 26.0f, n1Ang, 0.98f, 0.98f, 1.0f);
+                bRect(ecx - 16, 594, ecx + 20, 612, 0.85f, 0.88f, 0.94f);
+                bNumber(ecx - 13, 596, 7, 13, 2, static_cast<int>(n1Pct), 3, 0.20f, 0.95f, 0.35f);
                 // EGT dial
                 float egt = 380.0f + n1Pct * 4.4f;
-                bArc(ecx, 700.0f, 30.0f, -1.6f, 2.0f, 16, 0.86f, 0.88f, 0.92f);
+                bArc(ecx, 678.0f, 26.0f, -1.6f, 2.0f, 16, 0.92f, 0.94f, 0.98f);
                 float egtAng = -1.6f + ((egt - 200.0f) / 800.0f) * 3.6f;
-                bDialNeedle(ecx, 700.0f, 28.0f, egtAng, (egt > 880.0f) ? 0.95f : 0.92f, (egt > 880.0f) ? 0.20f : 0.95f, 0.20f);
-                bNumber(ecx - 16, 688, 8, 13, 2, static_cast<int>(egt), 3, 0.95f, 0.95f, 0.98f);
+                bDialNeedle(ecx, 678.0f, 24.0f, egtAng, (egt > 880.0f) ? 0.95f : 0.95f, (egt > 880.0f) ? 0.20f : 0.98f, 0.20f);
+                bRect(ecx - 16, 662, ecx + 20, 680, 0.85f, 0.88f, 0.94f);
+                bNumber(ecx - 13, 664, 7, 13, 2, static_cast<int>(egt), 3, 0.95f, 0.98f, 0.98f);
+            }
+            // Lower-left secondary engine data rows (N2, FF, OIL P, OIL T, VIB)
+            for (int r = 0; r < 5; ++r) {
+                float ry = 716.0f + r * 14.0f;
+                bQuad(724, ry, 756, ry + 7, 0.72f, 0.78f, 0.88f);
+                bQuad(778, ry, 814, ry + 7, 0.72f, 0.78f, 0.88f);
+                bQuad(828, ry, 862, ry + 7, 0.72f, 0.78f, 0.88f);
+            }
+            // Right column: 3 stacked circular FUEL LBS gauges (CTR, Tank 1, Tank 2)
+            for (int f = 0; f < 3; ++f) {
+                float fcy = 638.0f + f * 58.0f;
+                bArc(918.0f, fcy, 22.0f, -2.0f, 2.0f, 16, 0.92f, 0.94f, 0.98f);
+                bArc(918.0f, fcy, 20.0f, -2.0f, 0.6f, 12, 0.95f, 0.95f, 0.98f);
+                bNumber(904, fcy - 5, 6, 10, 2, (f == 0) ? 285 : 862, 3, 0.92f, 0.96f, 0.98f);
             }
             // Gear status top right
-            bQuad(910, 560, 954, 580, gearDown ? 0.12f : 0.85f, gearDown ? 0.88f : 0.18f, 0.18f);
-            // Flaps bar
-            bRect(910, 620, 952, 740, 0.70f, 0.72f, 0.76f);
-            float flpY = 622.0f + static_cast<float>(tel.flaps) * 110.0f;
-            bQuad(912, 622, 950, flpY, 0.15f, 0.85f, 0.35f);
+            bQuad(902, 558, 948, 574, gearDown ? 0.12f : 0.85f, gearDown ? 0.88f : 0.18f, 0.18f);
         }
 
         // 6. Autopilot MCP (205, 801, 463, 90)
@@ -5601,7 +5743,11 @@ static void render_vc_cockpit_textures() {
         bQuad(245, 932, 265, 949, gearDown ? 0.12f : 0.88f, gearDown ? 0.90f : 0.16f, 0.16f);
         if (!g_b737Tex.annSpdBrk)    bQuad(6, 961, 57, 989, 0.10f, 0.11f, 0.13f);
         if (!g_b737Tex.annBelowGs)   bQuad(6, 994, 58, 1021, 0.10f, 0.11f, 0.13f);
-        if (!g_b737Tex.ann1)         bQuad(64, 961, 196, 1001, 0.14f, 0.15f, 0.18f);
+        if (!g_b737Tex.ann1) {
+            bQuad(64, 961, 102, 1001, 0.78f, 0.16f, 0.12f); // FIRE WARN (red)
+            bQuad(106, 961, 144, 1001, 0.88f, 0.62f, 0.12f); // MAST CAUT (amber)
+            bQuad(148, 961, 196, 1001, 0.18f, 0.19f, 0.21f); // FUEL / OVHT/DET / ELEC
+        }
         if (!g_b737Tex.annLeFlaps)   bQuad(204, 974, 304, 1002, 0.10f, 0.11f, 0.13f);
         if (!g_b737Tex.annAutoBrake) bQuad(275, 895, 322, 922, 0.10f, 0.11f, 0.13f);
         if (!g_b737Tex.annAntiSkid)  bQuad(275, 925, 312, 952, 0.10f, 0.11f, 0.13f);
@@ -5708,6 +5854,14 @@ static void render_vc_cockpit_textures() {
     ID3D11RenderTargetView* nullRtv = nullptr;
     g_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+}
+
+void __cdecl G3D_SetAutopilotExtra(int atArm, int spdHold, float spdTargetKts, float vsTargetFpm, int fdActive) {
+    g_apAtArm = atArm ? 1 : 0;
+    g_apSpdHold = spdHold ? 1 : 0;
+    g_apSpdTargetKts = spdTargetKts;
+    g_apVsTargetFpm = vsTargetFpm;
+    g_apFdActive = fdActive ? 1 : 0;
 }
 
 void __cdecl G3D_SetCameraLookOffset(float yawDeg, float pitchDeg) {
@@ -5972,7 +6126,9 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 else if (xstr.find("MAGNETO") != std::string::npos || xstr.find("IGNITION") != std::string::npos) ch = ANIM_MAGNETOS;
                                 else if (xstr.find("BRAKE PARKING") != std::string::npos) ch = ANIM_PARK_BRAKE;
                                 else if (xstr.find("FUEL TANK SELECTOR") != std::string::npos) ch = ANIM_FUEL_SEL;
-                                else if (xstr.find("LIGHT ") != std::string::npos) ch = ANIM_LIGHT_SWITCH;
+                                else if (xstr.find("AUTOPILOT THROTTLE ARM") != std::string::npos) ch = ANIM_AT_ARM;
+                                else if (xstr.find("FLIGHT DIRECTOR") != std::string::npos) ch = ANIM_FD_SWITCH;
+                                else if (xstr.find("LIGHT ") != std::string::npos && xstr.find("FLIGHT ") == std::string::npos) ch = ANIM_LIGHT_SWITCH;
                                 else if (xstr.find("PITOT HEAT") != std::string::npos) ch = ANIM_PITOT_HEAT;
 
                                 size_t sp = 20;
@@ -6603,6 +6759,8 @@ int __cdecl G3D_RaycastCockpit(int mouseX, int mouseY, int winW, int winH,
                 case ANIM_LIGHT_SWITCH: act = 111; break;
                 case ANIM_PITOT_HEAT:   act = 112; break;
                 case ANIM_SPOILERS:     act = 113; break;
+                case ANIM_AT_ARM:       act = 114; break;
+                case ANIM_FD_SWITCH:    act = 115; break;
                 default: break;
                 }
             }
@@ -8131,6 +8289,8 @@ int __cdecl G3D_RenderFrame(void) {
                             case ANIM_MAGNETOS:     norm = static_cast<double>(g_sysMag) / 3.0; break;
                             case ANIM_PARK_BRAKE:   norm = g_vcTel.brakesOn ? 1.0 : 0.0; break;
                             case ANIM_LIGHT_SWITCH: norm = (g_sysLights & 4) ? 1.0 : 0.0; break;
+                            case ANIM_AT_ARM:       norm = g_apAtArm ? 1.0 : 0.0; break;
+                            case ANIM_FD_SWITCH:    norm = g_apFdActive ? 1.0 : 0.0; break;
                             default: break;
                             }
                             if (norm < 0.0) norm = 0.0; else if (norm > 1.0) norm = 1.0;

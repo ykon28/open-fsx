@@ -896,6 +896,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     using G3DLoadVcFn       = int(__cdecl*)(const char*);
     using G3DCockpitFn      = void(__cdecl*)(int);
     using G3DVcTelFn        = void(__cdecl*)(const FSX_CockpitGaugeState*);
+    using G3DApExtraFn      = void(__cdecl*)(int, int, float, float, int);
     using G3DRegStaticMdlFn = int(__cdecl*)(const uint8_t[16], const void*, uint32_t, const char*);
     using G3DAddStaticMdlFn = void(__cdecl*)(const uint8_t[16], float, float, float, float, float, float, float);
     using G3DAddGenBldgFn   = void(__cdecl*)(const FSX_GenericBldgDesc*);
@@ -1034,6 +1035,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG3dLoadVc   = reinterpret_cast<G3DLoadVcFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(21))));
     auto pG3dCockpit  = reinterpret_cast<G3DCockpitFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(22))));
     auto pG3dVcTel    = reinterpret_cast<G3DVcTelFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(23))));
+    auto pG3dApExtra  = reinterpret_cast<G3DApExtraFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(37))));
     auto pG3dRegSMdl  = reinterpret_cast<G3DRegStaticMdlFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(24))));
     auto pG3dAddSMdl  = reinterpret_cast<G3DAddStaticMdlFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(25))));
     auto pG3dAddGenB  = reinterpret_cast<G3DAddGenBldgFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(26))));
@@ -1751,7 +1753,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     float obs1Deg = 340.0f;
     int com1Khz = 118500, com1StbyKhz = 122100, nav1Khz = 110300, nav1StbyKhz = 112700, adfKhz = 350, xpdrCode = 1200;
     int apMaster = 0, apHdgHold = 1, apNavHold = 0, apAprHold = 0, apAltHold = 1, navGpsMode = 0;
-    float apAltTargetFt = 2500.0f;
+    int apAtArm = 0, apSpdHold = 0, apFdActive = 1;
+    float apAltTargetFt = 2500.0f, apSpdTargetKts = 250.0f, apVsTargetFpm = 0.0f;
     bool showGps = false;
     bool showGlassAvionics = false;
     bool glassKeyWasDown = false;
@@ -2005,34 +2008,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         };
 
         // Air traffic is driven strictly by original trafficAircraft.bgl on the background thread (no synthetic AI aircraft).
-        // Spawn airport ground service vehicles patrolling taxiway/apron nodes (Fuel, Catering, Bus, Fire)
-        if (tNodes.size() >= 4) {
-            const int gvSlots[4] = {
-                FsxLivingWorld::kSlotFuel,
-                livingWorld.slotLoaded(FsxLivingWorld::kSlotCatering) ? FsxLivingWorld::kSlotCatering : FsxLivingWorld::kSlotFuel,
-                livingWorld.slotLoaded(FsxLivingWorld::kSlotBus)      ? FsxLivingWorld::kSlotBus      : FsxLivingWorld::kSlotFuel,
-                livingWorld.slotLoaded(FsxLivingWorld::kSlotFire)     ? FsxLivingWorld::kSlotFire     : FsxLivingWorld::kSlotFuel
-            };
-            for (int gv = 0; gv < 4; ++gv) {
-                size_t startN = (gv * (tNodes.size() / 4)) % tNodes.size();
-                size_t endN = (startN + tNodes.size() / 3) % tNodes.size();
-                if (endN == startN) endN = (startN + 1) % tNodes.size();
-                AiTrafficUnit gu = {};
-                gu.slot = gvSlots[gv];
-                gu.phase = 7; // Ground service vehicle patrol
-                gu.wx = tNodes[startN].first;
-                gu.wz = tNodes[startN].second;
-                gu.baseWy = static_cast<float>(apAltM);
-                gu.wy = gu.baseWy;
-                gu.speedMps = 4.2f + gv * 0.6f;
-                gu.taxiWpts = findTaxiPath(tNodes[startN].first, tNodes[startN].second,
-                                           tNodes[endN].first, tNodes[endN].second);
-                gu.taxiIdx = 0;
-                if (gu.taxiWpts.size() >= 2) {
-                    aiUnits.push_back(std::move(gu));
-                }
-            }
-        }
+        // Synthetic airport ground service vehicle patrol removed (vehicles must follow real airport service paths).
         // Populate jetways strictly from large commercial gate parking spots (radius >= 20m) in the airport BGL.
         // Military/GA airports without large gates (e.g. LGAD) get zero jetways.
         {
@@ -2787,20 +2763,50 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     if (vcAct == 3) {
                         const float px = hitU * 1024.0f, py = hitV * 1024.0f;
                         if (px >= 205.0f && px <= 668.0f && py >= 801.0f && py <= 891.0f) {
-                            if (px >= 380.0f && px < 440.0f) {
+                            // Exact autopilot.xml local coordinates (463x90)
+                            const float lx = px - 205.0f, ly = py - 801.0f;
+                            if (lx >= 30.0f && lx <= 66.0f && ly >= 34.0f && ly <= 70.0f) {
                                 _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
-                                            "MCP HDG SEL (%03d) [Click: Toggle, Wheel: +/-5]",
-                                            static_cast<int>(headingBugDeg) % 360);
-                            } else if (px >= 440.0f && px < 485.0f) {
-                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE, "MCP VOR LOC [Click: Toggle]");
-                            } else if (px >= 485.0f && px < 525.0f) {
-                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE, "MCP APP [Click: Toggle]");
-                            } else if (px >= 525.0f && px < 590.0f) {
+                                            "MCP COURSE (%03d) [Click L/R or Wheel: +/-5]", static_cast<int>(obs1Deg) % 360);
+                            } else if (lx >= 62.0f && lx <= 88.0f && ly >= 48.0f && ly <= 88.0f) {
                                 _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
-                                            "MCP ALT HLD (%.0f ft) [Click: Toggle, Wheel: +/-100]", apAltTargetFt);
-                            } else if (px >= 590.0f && px <= 668.0f) {
+                                            "MCP FLIGHT DIRECTOR (%s) [Click: Toggle]", apFdActive ? "ON" : "OFF");
+                            } else if (lx >= 88.0f && lx <= 134.0f && ly >= 4.0f && ly <= 62.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP A/T ARM (%s) [Click: Toggle]", apAtArm ? "ON" : "OFF");
+                            } else if (lx >= 118.0f && lx <= 156.0f && ly >= 62.0f && ly <= 88.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP SPEED (%s) [Click: Toggle]", apSpdHold ? "ON" : "OFF");
+                            } else if (lx >= 158.0f && lx <= 194.0f && ly >= 40.0f && ly <= 72.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP IAS/MACH (%.0f kts) [Click L/R or Wheel: +/-5]", apSpdTargetKts);
+                            } else if (lx >= 198.0f && lx <= 226.0f && ly >= 2.0f && ly <= 44.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP NAV/GPS (%s) [Click: Toggle]", navGpsMode ? "GPS" : "NAV");
+                            } else if (lx >= 248.0f && lx <= 284.0f && ly >= 32.0f && ly <= 62.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP HEADING (%03d) [Click L/R or Wheel: +/-5]", static_cast<int>(headingBugDeg) % 360);
+                            } else if (lx >= 248.0f && lx <= 282.0f && ly >= 62.0f && ly <= 84.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP HDG SEL (%s) [Click: Toggle]", apHdgHold ? "ON" : "OFF");
+                            } else if (lx >= 294.0f && lx <= 326.0f && ly >= 40.0f && ly <= 62.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP VOR LOC (%s) [Click: Toggle]", apNavHold ? "ON" : "OFF");
+                            } else if (lx >= 294.0f && lx <= 326.0f && ly >= 64.0f && ly <= 86.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP APP (%s) [Click: Toggle]", apAprHold ? "ON" : "OFF");
+                            } else if (lx >= 342.0f && lx <= 378.0f && ly >= 30.0f && ly <= 64.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP ALTITUDE (%.0f ft) [Click L/R or Wheel: +/-100]", apAltTargetFt);
+                            } else if (lx >= 342.0f && lx <= 376.0f && ly >= 64.0f && ly <= 86.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP ALT HLD (%s) [Click: Toggle]", apAltHold ? "ON" : "OFF");
+                            } else if (lx >= 378.0f && lx <= 412.0f && ly >= 64.0f && ly <= 86.0f) {
                                 _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
                                             "MCP CMD A (%s) [Click: Toggle AP]", apMaster ? "ON" : "OFF");
+                            } else if (lx >= 424.0f && lx <= 452.0f && ly >= 35.0f && ly <= 85.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP VERT SPD (%.0f fpm) [Wheel/Click: +/-100]", apVsTargetFpm);
                             } else {
                                 _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE, "B737-800 Autopilot MCP");
                             }
@@ -2848,34 +2854,70 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                         if (vcAct == 3) {
                             const float px = hitU * 1024.0f, py = hitV * 1024.0f;
                             if (px >= 205.0f && px <= 668.0f && py >= 801.0f && py <= 891.0f) {
-                                if (wheelSteps != 0) {
-                                    if (px < 460.0f) {
-                                        headingBugDeg = fmodf(headingBugDeg + wheelSteps * 5.0f + 360.0f, 360.0f);
+                                // Exact autopilot.xml local coordinates (463x90)
+                                const float lx = px - 205.0f, ly = py - 801.0f;
+                                if (lx >= 30.0f && lx <= 66.0f && ly >= 34.0f && ly <= 70.0f) {
+                                    int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 48.0f ? 1 : -1) : 0);
+                                    if (dir != 0) obs1Deg = fmodf(obs1Deg + dir * 5.0f + 360.0f, 360.0f);
+                                } else if (lx >= 62.0f && lx <= 88.0f && ly >= 48.0f && ly <= 88.0f && g_lBtnClicked) {
+                                    apFdActive = !apFdActive;
+                                } else if (lx >= 88.0f && lx <= 134.0f && ly >= 4.0f && ly <= 62.0f && g_lBtnClicked) {
+                                    apAtArm = !apAtArm;
+                                    if (!apAtArm) apSpdHold = 0;
+                                } else if (lx >= 118.0f && lx <= 156.0f && ly >= 62.0f && ly <= 88.0f && g_lBtnClicked) {
+                                    // Match FSX autothrottle_arming_required=1: SPEED only engages when A/T ARM is ON
+                                    if (apAtArm) {
+                                        apSpdHold = !apSpdHold;
+                                        if (apSpdHold && bridge.haveState && bridge.state.airspeedKts > 60.0) {
+                                            apSpdTargetKts = floorf(static_cast<float>(bridge.state.airspeedKts) + 0.5f);
+                                        }
                                     } else {
-                                        apAltTargetFt += wheelSteps * 100.0f;
+                                        apSpdHold = 0;
+                                    }
+                                } else if (lx >= 158.0f && lx <= 194.0f && ly >= 40.0f && ly <= 72.0f) {
+                                    int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 176.0f ? 1 : -1) : 0);
+                                    if (dir != 0) {
+                                        apSpdTargetKts += dir * 5.0f;
+                                        if (apSpdTargetKts < 100.0f) apSpdTargetKts = 100.0f;
+                                        if (apSpdTargetKts > 400.0f) apSpdTargetKts = 400.0f;
+                                    }
+                                } else if (lx >= 198.0f && lx <= 226.0f && ly >= 2.0f && ly <= 44.0f && g_lBtnClicked) {
+                                    navGpsMode = !navGpsMode;
+                                } else if (lx >= 248.0f && lx <= 284.0f && ly >= 32.0f && ly <= 62.0f) {
+                                    int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 266.0f ? 1 : -1) : 0);
+                                    if (dir != 0) headingBugDeg = fmodf(headingBugDeg + dir * 5.0f + 360.0f, 360.0f);
+                                } else if (lx >= 248.0f && lx <= 282.0f && ly >= 62.0f && ly <= 84.0f && g_lBtnClicked) {
+                                    apHdgHold = !apHdgHold;
+                                    if (apHdgHold) { apNavHold = 0; apAprHold = 0; }
+                                } else if (lx >= 294.0f && lx <= 326.0f && ly >= 40.0f && ly <= 62.0f && g_lBtnClicked) {
+                                    apNavHold = !apNavHold;
+                                    if (apNavHold) { apHdgHold = 0; apAprHold = 0; }
+                                } else if (lx >= 294.0f && lx <= 326.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
+                                    apAprHold = !apAprHold;
+                                    if (apAprHold) { apHdgHold = 0; apNavHold = 0; }
+                                } else if (lx >= 342.0f && lx <= 378.0f && ly >= 30.0f && ly <= 64.0f) {
+                                    int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 360.0f ? 1 : -1) : 0);
+                                    if (dir != 0) {
+                                        apAltTargetFt += dir * 100.0f;
                                         if (apAltTargetFt < 0.0f) apAltTargetFt = 0.0f;
                                         if (apAltTargetFt > 45000.0f) apAltTargetFt = 45000.0f;
                                     }
-                                } else if (g_lBtnClicked) {
-                                    if (px >= 380.0f && px < 440.0f) {
-                                        apHdgHold = !apHdgHold;
-                                        if (apHdgHold) { apNavHold = 0; apAprHold = 0; }
-                                    } else if (px >= 440.0f && px < 485.0f) {
-                                        apNavHold = !apNavHold;
-                                        if (apNavHold) { apHdgHold = 0; apAprHold = 0; }
-                                    } else if (px >= 485.0f && px < 525.0f) {
-                                        apAprHold = !apAprHold;
-                                        if (apAprHold) { apHdgHold = 0; apNavHold = 0; }
-                                    } else if (px >= 525.0f && px < 590.0f) {
-                                        apAltHold = !apAltHold;
-                                        if (apAltHold && bridge.haveState) {
-                                            apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
-                                        }
-                                    } else {
-                                        apMaster = !apMaster;
-                                        if (apMaster && apAltHold && bridge.haveState) {
-                                            apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
-                                        }
+                                } else if (lx >= 342.0f && lx <= 376.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
+                                    apAltHold = !apAltHold;
+                                    if (apAltHold && bridge.haveState) {
+                                        apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                                    }
+                                } else if (lx >= 378.0f && lx <= 412.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
+                                    apMaster = !apMaster;
+                                    if (apMaster && apAltHold && bridge.haveState) {
+                                        apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                                    }
+                                } else if (lx >= 424.0f && lx <= 452.0f && ly >= 35.0f && ly <= 85.0f) {
+                                    int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (ly < 60.0f ? 1 : -1) : 0);
+                                    if (dir != 0) {
+                                        apVsTargetFpm += dir * 100.0f;
+                                        if (apVsTargetFpm < -4000.0f) apVsTargetFpm = -4000.0f;
+                                        if (apVsTargetFpm > 4000.0f) apVsTargetFpm = 4000.0f;
                                     }
                                 }
                             } else if (px >= 672.0f && px <= 815.0f && py >= 815.0f && py <= 891.0f) {
@@ -2986,6 +3028,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                         } else if (vcAct == 113) { // ANIM_SPOILERS
                             if (wheelSteps != 0) spoilers = (std::max)(0.0, (std::min)(1.0, spoilers + wheelSteps * 0.1));
                             else if (g_lBtnClicked) spoilers = (spoilers < 0.5) ? 1.0 : 0.0;
+                        } else if (vcAct == 114 && g_lBtnClicked) { // ANIM_AT_ARM
+                            apAtArm = !apAtArm;
+                            if (!apAtArm) apSpdHold = 0;
+                        } else if (vcAct == 115 && g_lBtnClicked) { // ANIM_FD_SWITCH (1:1 AUTOPILOT FLIGHT DIRECTOR ACTIVE)
+                            apFdActive = !apFdActive;
                         }
                     }
                 }
@@ -3578,9 +3625,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             }
         }
 
-        // Autopilot closed-loop lateral & vertical guidance (writes back to bridge for next tick)
+        // Autopilot closed-loop lateral & vertical guidance matched 1:1 to FSX B737-800 [autopilot]
+        // (max_pitch=10, max_bank=25, max_bank_velocity=3.0 deg/s, max_pitch_velocity=2.0/1.5 deg/s,
+        //  default_vertical_speed=1800 fpm, autothrottle_arming_required=1, max_throttle_rate=0.10/s, max_rpm=90%)
+        static double s_apCmdBank = 0.0, s_apCmdPitch = 0.0;
+        static double s_apAilI = 0.0, s_apElevI = 0.0;
+        const double apDt = (dt > 0.0 && dt <= 0.05) ? dt : 0.016;
         if (!automatedD3D11 && apMaster && masterBat && avionicsOn && haveState && !onGnd) {
-            double apAil = 0.0, apElev = 0.0;
+            const double altFtNow = st.altMeters * 3.28084;
+            const double maxPitchVel = (altFtNow < 20000.0) ? 2.0 : ((altFtNow > 28000.0) ? 1.5 : (2.0 - 0.5 * (altFtNow - 20000.0) / 8000.0));
+            const double maxBankVel = 3.0;
+
+            // --- Lateral guidance (HDG SEL / VOR LOC / APP) ---
             double desiredHdg = st.headingDeg;
             if (apHdgHold) {
                 desiredHdg = headingBugDeg;
@@ -3590,34 +3646,67 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     if (xteCorr < -40.0) xteCorr = -40.0; else if (xteCorr > 40.0) xteCorr = 40.0;
                     desiredHdg = gpsMap.activeWptDtkDeg + xteCorr;
                 } else if (gState.nav1Ident[0]) {
-                    double cdiCorr = static_cast<double>(gState.nav1Cdi) * 35.0;
-                    desiredHdg = obs1Deg + cdiCorr;
+                    desiredHdg = obs1Deg + static_cast<double>(gState.nav1Cdi) * 35.0;
                 }
             } else if (apAprHold && gState.nav1Ident[0]) {
                 desiredHdg = obs1Deg + static_cast<double>(gState.nav1Cdi) * 35.0;
             }
             double hdgErr = wrap180d(desiredHdg - st.headingDeg);
-            double tgtBank = hdgErr * 0.9;
-            if (tgtBank < -22.0) tgtBank = -22.0; else if (tgtBank > 22.0) tgtBank = 22.0;
-            apAil = (tgtBank - st.bankDeg) * 0.045;
-            if (apAil < -0.55) apAil = -0.55; else if (apAil > 0.55) apAil = 0.55;
+            double tgtBank = hdgErr * 1.2;
+            if (tgtBank < -25.0) tgtBank = -25.0; else if (tgtBank > 25.0) tgtBank = 25.0;
+            double dBank = tgtBank - s_apCmdBank;
+            double maxDBank = maxBankVel * apDt;
+            if (dBank > maxDBank) dBank = maxDBank; else if (dBank < -maxDBank) dBank = -maxDBank;
+            s_apCmdBank += dBank;
+            double bankErr = s_apCmdBank - st.bankDeg;
+            s_apAilI += bankErr * apDt * 0.015;
+            if (s_apAilI < -0.25) s_apAilI = -0.25; else if (s_apAilI > 0.25) s_apAilI = 0.25;
+            double apAil = bankErr * 0.065 + s_apAilI;
+            if (apAil < -0.75) apAil = -0.75; else if (apAil > 0.75) apAil = 0.75;
 
+            // --- Vertical guidance (APP GS / ALT HLD / VS) ---
             double tgtPitch = 0.0;
             if (apAprHold && gState.nav1HasGs) {
                 tgtPitch = -3.0 + static_cast<double>(gState.nav1Gs) * 4.0;
             } else if (apAltHold) {
-                double altErrFt = static_cast<double>(apAltTargetFt) - (st.altMeters * 3.28084);
-                double tgtVs = altErrFt * 3.5;
-                if (tgtVs < -700.0) tgtVs = -700.0; else if (tgtVs > 700.0) tgtVs = 700.0;
-                tgtPitch = (tgtVs - st.verticalSpeedFpm) * 0.006;
+                double altErrFt = static_cast<double>(apAltTargetFt) - altFtNow;
+                double vsCap = (fabs(static_cast<double>(apVsTargetFpm)) > 100.0) ? fabs(static_cast<double>(apVsTargetFpm)) : 1800.0;
+                double tgtVs = altErrFt * 4.0;
+                if (tgtVs < -vsCap) tgtVs = -vsCap; else if (tgtVs > vsCap) tgtVs = vsCap;
+                tgtPitch = (tgtVs - st.verticalSpeedFpm) * 0.008;
+            } else if (fabs(static_cast<double>(apVsTargetFpm)) > 10.0) {
+                tgtPitch = (static_cast<double>(apVsTargetFpm) - st.verticalSpeedFpm) * 0.008;
             }
-            if (tgtPitch < -8.0) tgtPitch = -8.0; else if (tgtPitch > 10.0) tgtPitch = 10.0;
-            apElev = -(tgtPitch - st.pitchDeg) * 0.06;
-            if (apElev < -0.45) apElev = -0.45; else if (apElev > 0.45) apElev = 0.45;
+            if (tgtPitch < -10.0) tgtPitch = -10.0; else if (tgtPitch > 10.0) tgtPitch = 10.0;
+            double dPitch = tgtPitch - s_apCmdPitch;
+            double maxDPitch = maxPitchVel * apDt;
+            if (dPitch > maxDPitch) dPitch = maxDPitch; else if (dPitch < -maxDPitch) dPitch = -maxDPitch;
+            s_apCmdPitch += dPitch;
+            double pitchErr = s_apCmdPitch - st.pitchDeg;
+            s_apElevI += pitchErr * apDt * 0.03;
+            if (s_apElevI < -0.35) s_apElevI = -0.35; else if (s_apElevI > 0.35) s_apElevI = 0.35;
+            double apElev = -(pitchErr * 0.09 + s_apElevI);
+            if (apElev < -0.65) apElev = -0.65; else if (apElev > 0.65) apElev = 0.65;
 
             AcquireSRWLockExclusive(&bridge.lock);
             if (fabs(bridge.aileron) < 0.25)  bridge.aileron  = apAil;
             if (fabs(bridge.elevator) < 0.25) bridge.elevator = apElev;
+            ReleaseSRWLockExclusive(&bridge.lock);
+        } else {
+            if (haveState) { s_apCmdBank = st.bankDeg; s_apCmdPitch = st.pitchDeg; }
+            s_apAilI = 0.0; s_apElevI = 0.0;
+        }
+        // Auto-throttle speed hold (FSX autothrottle_arming_required=1, max_throttle_rate=0.10/s, autothrottle_max_rpm=90%)
+        if (!automatedD3D11 && apAtArm && apSpdHold && masterBat && avionicsOn && haveState && !onGnd) {
+            double spdErr = static_cast<double>(apSpdTargetKts) - st.airspeedKts;
+            double desiredThr = throttle + spdErr * 0.015;
+            if (desiredThr < 0.0) desiredThr = 0.0; else if (desiredThr > 0.90) desiredThr = 0.90;
+            double maxDThr = 0.10 * apDt;
+            double dThr = desiredThr - throttle;
+            if (dThr > maxDThr) dThr = maxDThr; else if (dThr < -maxDThr) dThr = -maxDThr;
+            throttle += dThr;
+            AcquireSRWLockExclusive(&bridge.lock);
+            bridge.throttle = throttle;
             ReleaseSRWLockExclusive(&bridge.lock);
         }
 
@@ -3801,6 +3890,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             uiState.hudOn = showHud ? 1 : 0;
         }
         if (pG3dVcTel) pG3dVcTel(&gState);
+        if (pG3dApExtra) pG3dApExtra(apAtArm, apSpdHold, apSpdTargetKts, apVsTargetFpm, apFdActive);
         const bool isFinalAutoFrame = automatedD3D11 && (renderedFrames + 1 == d3d11Frames);
         if (verifyRender && isFinalAutoFrame && pG2dReqCap) {
             pG2dReqCap();
