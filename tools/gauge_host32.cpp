@@ -309,7 +309,8 @@ struct GaugeCtx {
     int count;
 };
 
-GaugeCtx g_gauges[32];
+constexpr int kMaxGauges = 128;
+GaugeCtx g_gauges[kMaxGauges];
 int g_gaugeCount = 0;
 
 int g_canvasW = 0;
@@ -317,6 +318,181 @@ int g_canvasH = 0;
 HDC g_memDC = nullptr;
 HBITMAP g_dib = nullptr;
 unsigned int* g_dibBits = nullptr;
+HMODULE g_gaugeMod = nullptr;
+
+struct CachedBmp {
+    int w = 0, h = 0;
+    std::vector<unsigned int> bgra; // top-down 0x00RRGGBB
+};
+std::map<int, CachedBmp> g_bmpCache;
+
+const CachedBmp* getGaugeBmp(int resId) {
+    if (!g_gaugeMod || resId <= 0) return nullptr;
+    auto it = g_bmpCache.find(resId);
+    if (it != g_bmpCache.end()) return it->second.bgra.empty() ? nullptr : &it->second;
+    CachedBmp cb;
+    HBITMAP hbm = reinterpret_cast<HBITMAP>(
+        LoadImageA(g_gaugeMod, MAKEINTRESOURCEA(resId), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
+    if (hbm) {
+        BITMAP bm = {};
+        if (GetObject(hbm, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0 && bm.bmWidth <= 2048 && bm.bmHeight <= 2048) {
+            cb.w = bm.bmWidth;
+            cb.h = bm.bmHeight;
+            cb.bgra.resize(static_cast<size_t>(cb.w) * cb.h);
+            BITMAPINFO bi = {};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = cb.w;
+            bi.bmiHeader.biHeight = -cb.h; // top-down
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            HDC screen = GetDC(nullptr);
+            GetDIBits(screen, hbm, 0, static_cast<UINT>(cb.h), cb.bgra.data(), &bi, DIB_RGB_COLORS);
+            ReleaseDC(nullptr, screen);
+        }
+        DeleteObject(hbm);
+    }
+    auto res = g_bmpCache.emplace(resId, std::move(cb));
+    return res.first->second.bgra.empty() ? nullptr : &res.first->second;
+}
+
+void blitBmpKeyed(const CachedBmp* bmp, float dstX, float dstY, float sx, float sy, bool skipBlack) {
+    if (!bmp || !g_dibBits || bmp->w <= 0 || bmp->h <= 0) return;
+    int dw = static_cast<int>(bmp->w * sx + 0.5f);
+    int dh = static_cast<int>(bmp->h * sy + 0.5f);
+    if (dw <= 0 || dh <= 0) return;
+    int x0 = static_cast<int>(dstX + 0.5f);
+    int y0 = static_cast<int>(dstY + 0.5f);
+    for (int y = 0; y < dh; ++y) {
+        int dy = y0 + y;
+        if (dy < 0 || dy >= g_canvasH) continue;
+        int srcY = (y * bmp->h) / dh;
+        const unsigned int* srcRow = bmp->bgra.data() + srcY * bmp->w;
+        unsigned int* dstRow = g_dibBits + dy * g_canvasW;
+        for (int x = 0; x < dw; ++x) {
+            int dx = x0 + x;
+            if (dx < 0 || dx >= g_canvasW) continue;
+            int srcX = (x * bmp->w) / dw;
+            unsigned int c = srcRow[srcX] & 0x00FFFFFFu;
+            if (skipBlack && c == 0u) continue;
+            dstRow[dx] = c | 0xFF000000u;
+        }
+    }
+}
+
+void blitBmpRotated(const CachedBmp* bmp, float pivotX, float pivotY, float refX, float refY,
+                    float deg, float sx, float sy) {
+    if (!bmp || !g_dibBits || bmp->w <= 0 || bmp->h <= 0) return;
+    const float rad = deg * 3.14159265f / 180.0f;
+    const float cs = cosf(rad), sn = sinf(rad);
+    const float maxR = sqrtf(static_cast<float>(bmp->w * bmp->w + bmp->h * bmp->h)) * (sx > sy ? sx : sy);
+    int x0 = static_cast<int>(floorf(pivotX - maxR));
+    int x1 = static_cast<int>(ceilf(pivotX + maxR));
+    int y0 = static_cast<int>(floorf(pivotY - maxR));
+    int y1 = static_cast<int>(ceilf(pivotY + maxR));
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 > g_canvasW) x1 = g_canvasW; if (y1 > g_canvasH) y1 = g_canvasH;
+    const float invSx = (sx > 1e-4f) ? (1.0f / sx) : 1.0f;
+    const float invSy = (sy > 1e-4f) ? (1.0f / sy) : 1.0f;
+    for (int dy = y0; dy < y1; ++dy) {
+        float vy = static_cast<float>(dy) - pivotY;
+        unsigned int* dstRow = g_dibBits + dy * g_canvasW;
+        for (int dx = x0; dx < x1; ++dx) {
+            float vx = static_cast<float>(dx) - pivotX;
+            float srcX = ( vx * cs + vy * sn) * invSx + refX;
+            float srcY = (-vx * sn + vy * cs) * invSy + refY;
+            int ix = static_cast<int>(srcX + 0.5f);
+            int iy = static_cast<int>(srcY + 0.5f);
+            if (ix < 0 || ix >= bmp->w || iy < 0 || iy >= bmp->h) continue;
+            unsigned int c = bmp->bgra[iy * bmp->w + ix] & 0x00FFFFFFu;
+            if (c == 0u) continue;
+            dstRow[dx] = c | 0xFF000000u;
+        }
+    }
+}
+
+float evalNeedleAngleDeg(PELEMENT_NEEDLE n) {
+    if (!n) return 0.0f;
+    double val = n->update_cb ? n->update_cb(n) : n->source_var.var_value.n;
+    if (n->nonlinearity_table && n->nonlinearity_table_size >= 2) {
+        const auto* tbl = n->nonlinearity_table;
+        const UINT32 cnt = n->nonlinearity_table_size;
+        if (val <= tbl[0].value) return static_cast<float>(tbl[0].degrees);
+        for (UINT32 i = 1; i < cnt; ++i) {
+            if (val <= tbl[i].value) {
+                double span = tbl[i].value - tbl[i - 1].value;
+                double t = (fabs(span) > 1e-9) ? ((val - tbl[i - 1].value) / span) : 0.0;
+                return static_cast<float>(tbl[i - 1].degrees + (tbl[i].degrees - tbl[i - 1].degrees) * t);
+            }
+        }
+        return static_cast<float>(tbl[cnt - 1].degrees);
+    }
+    return static_cast<float>(n->theta);
+}
+
+void renderElementTree(PELEMENT_HEADER e, float ox, float oy, float sx, float sy, int depth) {
+    if (!e || depth > 12) return;
+    const float px = ox + static_cast<float>(e->position.x) * sx;
+    const float py = oy + static_cast<float>(e->position.y) * sy;
+    switch (e->element_type) {
+    case ELEMENT_TYPE_STATIC_IMAGE: {
+        const CachedBmp* bmp = getGaugeBmp(e->resource_id);
+        blitBmpKeyed(bmp, px, py, sx, sy, depth > 0);
+        break;
+    }
+    case ELEMENT_TYPE_NEEDLE: {
+        auto* n = reinterpret_cast<PELEMENT_NEEDLE>(e);
+        const CachedBmp* bmp = getGaugeBmp(n->resource_id);
+        if (bmp) {
+            float deg = evalNeedleAngleDeg(n);
+            float refX = static_cast<float>(n->reference.x);
+            float refY = static_cast<float>(n->reference.y);
+            if (refX == 0.0f && refY == 0.0f) { refX = bmp->w * 0.5f; refY = bmp->h * 0.5f; }
+            blitBmpRotated(bmp, px, py, refX, refY, deg, sx, sy);
+        }
+        break;
+    }
+    case ELEMENT_TYPE_ICON: {
+        auto* ic = reinterpret_cast<PELEMENT_ICON>(e);
+        double val = ic->update_cb ? ic->update_cb(ic) : ic->source_var.var_value.n;
+        int idx = static_cast<int>(val * (ic->scale != 0.0 ? ic->scale : 1.0)) + ic->offset;
+        if (idx < 0) idx = 0;
+        if (ic->num_icons > 0 && idx >= ic->num_icons) idx = ic->num_icons - 1;
+        const CachedBmp* bmp = getGaugeBmp(ic->resource_id + idx);
+        blitBmpKeyed(bmp, px, py, sx, sy, true);
+        break;
+    }
+    case ELEMENT_TYPE_STRING: {
+        auto* s = reinterpret_cast<PELEMENT_STRING>(e);
+        if (s->update_cb) s->update_cb(s);
+        if (s->string && s->string[0] && g_memDC) {
+            SetBkMode(g_memDC, TRANSPARENT);
+            SetTextColor(g_memDC, s->fg_color ? s->fg_color : RGB(240, 240, 240));
+            TextOutA(g_memDC, static_cast<int>(px), static_cast<int>(py),
+                     s->string, static_cast<int>(strlen(s->string)));
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    if (e->next_element) {
+        for (int i = 0; i < 64 && e->next_element[i]; ++i) {
+            renderElementTree(e->next_element[i], px, py, sx, sy, depth + 1);
+        }
+    }
+}
+
+void renderGaugeElements(GAUGEHDR* gauge) {
+    if (!gauge || !gauge->elements_list) return;
+    float gw = static_cast<float>(gauge->size.x);
+    float gh = static_cast<float>(gauge->size.y);
+    float sx = (gw > 1.0f) ? (static_cast<float>(g_canvasW) / gw) : 1.0f;
+    float sy = (gh > 1.0f) ? (static_cast<float>(g_canvasH) / gh) : 1.0f;
+    for (int i = 0; i < 64 && gauge->elements_list[i]; ++i) {
+        renderElementTree(gauge->elements_list[i], 0.0f, 0.0f, sx, sy, 0);
+    }
+}
 
 bool createCanvas(int w, int h) {
     BITMAPINFO bi = {};
@@ -405,6 +581,7 @@ int main(int argc, char** argv) {
                     "LoadLibrary failed (%lu)", GetLastError());
         return 6;
     }
+    g_gaugeMod = mod;
 
     auto* importTable = reinterpret_cast<GAUGESIMPORT*>(GetProcAddress(mod, "ImportTable"));
     if (importTable) importTable->PANELSentry.fnptr = &g_panels;
@@ -412,7 +589,7 @@ int main(int argc, char** argv) {
     auto* linkage = reinterpret_cast<GAUGESLINKAGE*>(GetProcAddress(mod, "Linkage"));
     int linkageCount = 0;
     if (linkage) {
-        for (int i = 0; i < 32 && linkage->gauge_header_ptr[i]; ++i) {
+        for (int i = 0; i < kMaxGauges && linkage->gauge_header_ptr[i]; ++i) {
             g_gauges[g_gaugeCount].header = linkage->gauge_header_ptr[i];
             ++g_gaugeCount;
             ++linkageCount;
@@ -464,6 +641,7 @@ int main(int argc, char** argv) {
                     dispatch(g, PANEL_SERVICE_PRE_UPDATE);
                     if (g->update_routine) g->update_routine();
                     dispatch(g, PANEL_SERVICE_POST_UPDATE);
+                    renderGaugeElements(g);
                     dispatch(g, PANEL_SERVICE_PRE_DRAW);
                     if (g->draw_routine) g->draw_routine();
                     dispatch(g, PANEL_SERVICE_POST_DRAW);

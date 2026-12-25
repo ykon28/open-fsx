@@ -39,6 +39,44 @@ volatile LONG g_audioStop = 0;
 HANDLE g_audioThread = nullptr;
 std::mutex g_soundMutex;
 
+struct SoundLayer {
+    std::vector<int16_t> wav;
+    int    viewpoint = 0; // 0 = both, 1 = interior, 2 = exterior
+    bool   hasRparams = false;
+    double rX0 = 0.0, rY0 = 1.0, rX1 = 1.0, rY1 = 1.0;
+    bool   hasVparams = false;
+    double vX[8] = {}, vY[8] = {};
+    int    vCount = 0;
+    double pos = 0.0;
+    double smoothGain = 0.0;
+
+    double evalRate(double norm) const {
+        if (!hasRparams) return 1.0;
+        if (norm <= rX0 || rX1 <= rX0) return rY0;
+        if (norm >= rX1) return rY1;
+        double t = (norm - rX0) / (rX1 - rX0);
+        double r = rY0 + t * (rY1 - rY0);
+        if (r < 0.4) r = 0.4;
+        if (r > 2.5) r = 2.5;
+        return r;
+    }
+
+    double evalVol(double norm) const {
+        if (!hasVparams || vCount < 2) return 0.5;
+        if (norm <= vX[0]) return vY[0] * 0.01;
+        if (norm >= vX[vCount - 1]) return vY[vCount - 1] * 0.01;
+        for (int i = 0; i + 1 < vCount; ++i) {
+            if (norm >= vX[i] && norm <= vX[i + 1]) {
+                double dx = vX[i + 1] - vX[i];
+                double t = (dx > 1e-6) ? ((norm - vX[i]) / dx) : 0.0;
+                return (vY[i] + t * (vY[i + 1] - vY[i])) * 0.01;
+            }
+        }
+        return 0.0;
+    }
+};
+
+std::vector<SoundLayer> g_engineLayers;
 std::vector<int16_t> g_rpmWavs[4];
 std::vector<int16_t> g_stallWav;
 std::vector<int16_t> g_flapsWav;
@@ -62,7 +100,9 @@ bool load_pcm_wav_mono(const char* path, std::vector<int16_t>& outMono) {
     fclose(fp);
 
     if (memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "WAVE", 4) != 0) return false;
-    uint16_t fmtTag = 0, channels = 0, bits = 0;
+    uint16_t fmtTag = 0, channels = 0, blockAlign = 0, bits = 0;
+    uint16_t adpcmNumCoefs = 0;
+    int16_t adpcmCoef1[16] = {}, adpcmCoef2[16] = {};
     size_t pos = 12;
     const uint8_t* pcmData = nullptr;
     uint32_t pcmBytes = 0;
@@ -73,24 +113,98 @@ bool load_pcm_wav_mono(const char* path, std::vector<int16_t>& outMono) {
         if (memcmp(&buf[pos], "fmt ", 4) == 0 && csz >= 16) {
             memcpy(&fmtTag, &buf[pos + 8], 2);
             memcpy(&channels, &buf[pos + 10], 2);
+            memcpy(&blockAlign, &buf[pos + 20], 2);
             memcpy(&bits, &buf[pos + 22], 2);
+            if (fmtTag == 2 && csz >= 22) {
+                memcpy(&adpcmNumCoefs, &buf[pos + 28], 2);
+                if (adpcmNumCoefs > 16) adpcmNumCoefs = 16;
+                for (uint16_t ci = 0; ci < adpcmNumCoefs && (size_t)(22 + (ci + 1) * 4) <= csz; ++ci) {
+                    memcpy(&adpcmCoef1[ci], &buf[pos + 8 + 22 + ci * 4], 2);
+                    memcpy(&adpcmCoef2[ci], &buf[pos + 8 + 22 + ci * 4 + 2], 2);
+                }
+            }
         } else if (memcmp(&buf[pos], "data", 4) == 0) {
             pcmData = &buf[pos + 8];
             pcmBytes = csz;
         }
         pos += 8 + csz + (csz & 1u);
     }
-    if (fmtTag != 1 || bits != 16 || (channels != 1 && channels != 2) || !pcmData || pcmBytes < 4) return false;
+    if ((channels != 1 && channels != 2) || !pcmData || pcmBytes < 4) return false;
 
-    size_t frames = pcmBytes / (2u * channels);
-    outMono.resize(frames);
-    const int16_t* s = reinterpret_cast<const int16_t*>(pcmData);
-    for (size_t i = 0; i < frames; ++i) {
-        if (channels == 2) {
-            outMono[i] = static_cast<int16_t>((static_cast<int32_t>(s[i * 2]) + static_cast<int32_t>(s[i * 2 + 1])) / 2);
-        } else {
-            outMono[i] = s[i];
+    if (fmtTag == 1 && bits == 16) {
+        size_t frames = pcmBytes / (2u * channels);
+        outMono.resize(frames);
+        const int16_t* s = reinterpret_cast<const int16_t*>(pcmData);
+        for (size_t i = 0; i < frames; ++i) {
+            if (channels == 2) {
+                outMono[i] = static_cast<int16_t>((static_cast<int32_t>(s[i * 2]) + static_cast<int32_t>(s[i * 2 + 1])) / 2);
+            } else {
+                outMono[i] = s[i];
+            }
         }
+    } else if (fmtTag == 2 && bits == 4 && blockAlign >= 7u * channels) {
+        // Standard Microsoft ADPCM (used by FSX B737-800 and most jet/prop sound sets)
+        static const int32_t kAdaptTable[16] = {
+            230, 230, 230, 230, 307, 409, 512, 614,
+            768, 614, 512, 409, 307, 230, 230, 230
+        };
+        static const int16_t kDefaultC1[7] = {256, 512, 0, 192, 240, 460, 392};
+        static const int16_t kDefaultC2[7] = {0, -256, 0, 64, 0, -208, -232};
+        auto getCoef = [&](int pred, int which) -> int32_t {
+            if (pred < 0) pred = 0;
+            if (pred < adpcmNumCoefs) return which == 0 ? adpcmCoef1[pred] : adpcmCoef2[pred];
+            if (pred < 7) return which == 0 ? kDefaultC1[pred] : kDefaultC2[pred];
+            return 0;
+        };
+        auto clamp16 = [](int32_t v) -> int16_t {
+            if (v > 32767) return 32767;
+            if (v < -32768) return -32768;
+            return static_cast<int16_t>(v);
+        };
+        outMono.clear();
+        size_t numBlocks = pcmBytes / blockAlign;
+        outMono.reserve(numBlocks * (blockAlign * 2));
+        for (size_t bi = 0; bi < numBlocks; ++bi) {
+            const uint8_t* blk = pcmData + bi * blockAlign;
+            size_t hdrBytes = 7u * channels;
+            if (hdrBytes > blockAlign) break;
+            int pred[2] = {0, 0};
+            int32_t delta[2] = {16, 16};
+            int16_t s1[2] = {0, 0}, s2[2] = {0, 0};
+            size_t hp = 0;
+            for (uint16_t c = 0; c < channels; ++c) pred[c] = blk[hp++];
+            for (uint16_t c = 0; c < channels; ++c) { int16_t d = 0; memcpy(&d, blk + hp, 2); hp += 2; delta[c] = d; }
+            for (uint16_t c = 0; c < channels; ++c) { memcpy(&s1[c], blk + hp, 2); hp += 2; }
+            for (uint16_t c = 0; c < channels; ++c) { memcpy(&s2[c], blk + hp, 2); hp += 2; }
+            // Initial two samples per channel (s2 is older, s1 is newer)
+            outMono.push_back(channels == 2 ? static_cast<int16_t>((static_cast<int32_t>(s2[0]) + s2[1]) / 2) : s2[0]);
+            outMono.push_back(channels == 2 ? static_cast<int16_t>((static_cast<int32_t>(s1[0]) + s1[1]) / 2) : s1[0]);
+            int ch = 0;
+            for (size_t p = hdrBytes; p < blockAlign; ++p) {
+                uint8_t byte = blk[p];
+                for (int nb = 0; nb < 2; ++nb) {
+                    int nibble = (nb == 0) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
+                    int signedN = (nibble >= 8) ? (nibble - 16) : nibble;
+                    int32_t c1 = getCoef(pred[ch], 0);
+                    int32_t c2 = getCoef(pred[ch], 1);
+                    int32_t predictor = (static_cast<int32_t>(s1[ch]) * c1 + static_cast<int32_t>(s2[ch]) * c2) / 256;
+                    int32_t sample = predictor + signedN * delta[ch];
+                    int16_t clamped = clamp16(sample);
+                    s2[ch] = s1[ch];
+                    s1[ch] = clamped;
+                    delta[ch] = (kAdaptTable[nibble] * delta[ch]) / 256;
+                    if (delta[ch] < 16) delta[ch] = 16;
+                    if (channels == 1) {
+                        outMono.push_back(clamped);
+                    } else if (ch == 1) {
+                        outMono.push_back(static_cast<int16_t>((static_cast<int32_t>(s1[0]) + s1[1]) / 2));
+                    }
+                    ch = (ch + 1) % channels;
+                }
+            }
+        }
+    } else {
+        return false;
     }
     // Crossfade tail into head so loop wrap-around is 100% click-free
     constexpr size_t kXfade = 2048;
@@ -140,14 +254,41 @@ void load_sound_set_dir(const char* soundDir) {
     _snprintf_s(c172Dir, sizeof(c172Dir), _TRUNCATE, "%s\\SimObjects\\Airplanes\\C172\\sound", root);
     std::string activeDir = (soundDir && *soundDir) ? soundDir : c172Dir;
 
-    // Parse sound.cfg (handles [FLTSIM] alias=... and COMBUSTION / JET_WHINE / STARTER / FLAPS / STALL / TOUCHDOWN / WIND)
+    // Parse sound.cfg (handles [FLTSIM] alias=... and full COMBUSTION / JET_WHINE layers with vparams/rparams/viewpoint)
+    struct RawLayerSpec {
+        std::string filename;
+        int viewpoint = 0;
+        bool hasRparams = false;
+        double rX0 = 0.0, rY0 = 1.0, rX1 = 1.0, rY1 = 1.0;
+        bool hasVparams = false;
+        double vX[8] = {}, vY[8] = {};
+        int vCount = 0;
+    };
+    auto parseCsvDoubles = [](const char* s, double* out, int maxN) -> int {
+        int n = 0;
+        const char* p = s;
+        while (*p && n < maxN) {
+            while (*p && (*p == ' ' || *p == '\t' || *p == ',')) ++p;
+            if (!*p) break;
+            char* endp = nullptr;
+            out[n++] = strtod(p, &endp);
+            if (endp == p) break;
+            p = endp;
+        }
+        return n;
+    };
     char cfgPath[MAX_PATH] = {};
     _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\sound.cfg", activeDir.c_str());
     std::string rpmNames[4], starterName, flapsName, stallName, touchName, windName, gearName;
+    std::vector<RawLayerSpec> layerSpecs;
     for (int pass = 0; pass < 2; ++pass) {
         FILE* fp = nullptr;
         if (fopen_s(&fp, cfgPath, "r") != 0 || !fp) break;
         char line[512] = {}, sec[64] = {}, aliasDir[256] = {};
+        int curLayerIdx = -1;
+        auto isEngLayerSec = [](const char* s) -> bool {
+            return (strncmp(s, "combustion.1.", 13) == 0 || strncmp(s, "jet_whine.1.", 12) == 0);
+        };
         while (fgets(line, sizeof(line), fp)) {
             if (char* sc = strchr(line, ';')) *sc = '\0';
             if (char* sl = strstr(line, "//")) *sl = '\0';
@@ -161,6 +302,12 @@ void load_sound_set_dir(const char* soundDir) {
                     *rb = '\0';
                     _snprintf_s(sec, sizeof(sec), _TRUNCATE, "%s", p + 1);
                     for (char* c = sec; *c; ++c) *c = static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+                    if (isEngLayerSec(sec) && layerSpecs.size() < 24) {
+                        layerSpecs.emplace_back();
+                        curLayerIdx = static_cast<int>(layerSpecs.size()) - 1;
+                    } else {
+                        curLayerIdx = -1;
+                    }
                 }
                 continue;
             }
@@ -177,12 +324,35 @@ void load_sound_set_dir(const char* soundDir) {
                 _snprintf_s(aliasDir, sizeof(aliasDir), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s", root, v);
                 break;
             }
+            if (curLayerIdx >= 0) {
+                RawLayerSpec& sp = layerSpecs[static_cast<size_t>(curLayerIdx)];
+                if (_stricmp(k, "filename") == 0 && *v) sp.filename = v;
+                else if (_stricmp(k, "viewpoint") == 0) sp.viewpoint = atoi(v);
+                else if (_stricmp(k, "rparams") == 0) {
+                    double vals[4] = {};
+                    if (parseCsvDoubles(v, vals, 4) == 4) {
+                        sp.hasRparams = true;
+                        sp.rX0 = vals[0]; sp.rY0 = vals[1]; sp.rX1 = vals[2]; sp.rY1 = vals[3];
+                    }
+                } else if (_stricmp(k, "vparams") == 0) {
+                    double vals[16] = {};
+                    int cnt = parseCsvDoubles(v, vals, 16) / 2;
+                    if (cnt >= 2) {
+                        sp.hasVparams = true;
+                        sp.vCount = cnt;
+                        for (int vi = 0; vi < cnt; ++vi) {
+                            sp.vX[vi] = vals[vi * 2];
+                            sp.vY[vi] = vals[vi * 2 + 1];
+                        }
+                    }
+                }
+            }
             if (_stricmp(k, "filename") != 0 || !*v) continue;
             if ((strncmp(sec, "combustion.1.", 13) == 0 || strncmp(sec, "jet_whine.1.", 12) == 0)) {
                 const char* dot = strrchr(sec, '.');
                 int idx = dot ? atoi(dot + 1) : 0;
                 if (idx >= 0 && idx < 4 && rpmNames[idx].empty()) rpmNames[idx] = v;
-            } else if (strcmp(sec, "starter") == 0 && starterName.empty()) starterName = v;
+            } else if ((strcmp(sec, "starter") == 0 || strcmp(sec, "startera") == 0) && starterName.empty()) starterName = v;
             else if ((strcmp(sec, "flaps") == 0 || strcmp(sec, "flaps.0") == 0) && flapsName.empty()) flapsName = v;
             else if (strcmp(sec, "stall_warning") == 0 && stallName.empty()) stallName = v;
             else if (strcmp(sec, "touchdown") == 0 && touchName.empty()) touchName = v;
@@ -191,6 +361,7 @@ void load_sound_set_dir(const char* soundDir) {
         }
         fclose(fp);
         if (aliasDir[0] && pass == 0) {
+            layerSpecs.clear();
             activeDir = aliasDir;
             _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\sound.cfg", activeDir.c_str());
         } else {
@@ -198,14 +369,29 @@ void load_sound_set_dir(const char* soundDir) {
         }
     }
 
+    std::vector<SoundLayer> nextLayers;
+    for (const auto& sp : layerSpecs) {
+        if (sp.filename.empty()) continue;
+        SoundLayer lay;
+        if (load_sound_file_with_fallback(activeDir.c_str(), sp.filename.c_str(), lay.wav) && !lay.wav.empty()) {
+            lay.viewpoint = sp.viewpoint;
+            lay.hasRparams = sp.hasRparams;
+            lay.rX0 = sp.rX0; lay.rY0 = sp.rY0; lay.rX1 = sp.rX1; lay.rY1 = sp.rY1;
+            lay.hasVparams = sp.hasVparams;
+            lay.vCount = sp.vCount;
+            for (int vi = 0; vi < sp.vCount; ++vi) { lay.vX[vi] = sp.vX[vi]; lay.vY[vi] = sp.vY[vi]; }
+            nextLayers.push_back(std::move(lay));
+        }
+    }
+
     std::vector<int16_t> nextRpm[4], nextStall, nextFlaps, nextWind, nextTouch, nextStart, nextGear;
     for (int i = 0; i < 4; ++i) {
         if (!rpmNames[i].empty()) load_sound_file_with_fallback(activeDir.c_str(), rpmNames[i].c_str(), nextRpm[i]);
     }
-    if (nextRpm[0].empty()) {
+    if (nextRpm[0].empty() && nextLayers.empty()) {
         static const char* kDef[4] = {"c172_rpm1", "c172_rpm2", "c172_rpm3", "c172_rpm4"};
         for (int i = 0; i < 4; ++i) load_sound_file_with_fallback(c172Dir, kDef[i], nextRpm[i]);
-    } else {
+    } else if (!nextRpm[0].empty()) {
         for (int i = 1; i < 4; ++i) {
             if (nextRpm[i].empty()) nextRpm[i] = nextRpm[i - 1];
         }
@@ -223,6 +409,7 @@ void load_sound_set_dir(const char* soundDir) {
     if (!gearName.empty()) load_sound_file_with_fallback(activeDir.c_str(), gearName.c_str(), nextGear);
 
     std::lock_guard<std::mutex> lock(g_soundMutex);
+    g_engineLayers.swap(nextLayers);
     for (int i = 0; i < 4; ++i) g_rpmWavs[i].swap(nextRpm[i]);
     g_stallWav.swap(nextStall);
     g_flapsWav.swap(nextFlaps);
@@ -237,7 +424,7 @@ void load_sound_set_dir(const char* soundDir) {
 void ensure_c172_wavs_loaded() {
     {
         std::lock_guard<std::mutex> lock(g_soundMutex);
-        if (!g_rpmWavs[0].empty()) return;
+        if (!g_engineLayers.empty() || !g_rpmWavs[0].empty()) return;
     }
     load_sound_set_dir(nullptr);
 }
@@ -333,7 +520,30 @@ DWORD WINAPI engine_audio_thread(LPVOID) {
             if (startupRamp < 1.0) { startupRamp += 0.0004; if (startupRamp > 1.0) startupRamp = 1.0; }
             smoothVol += 0.001 * (targetVol - smoothVol);
             double center = 0.0;
-            if (haveRealWavs) {
+            if (!g_engineLayers.empty()) {
+                double mixed = 0.0;
+                double activeSum = 0.0;
+                for (auto& lay : g_engineLayers) {
+                    bool viewMatch = (lay.viewpoint == 0) ||
+                                     (interior && lay.viewpoint == 1) ||
+                                     (!interior && lay.viewpoint == 2);
+                    double tg = viewMatch ? lay.evalVol(norm) : 0.0;
+                    lay.smoothGain += 0.0012 * (tg - lay.smoothGain);
+                    if (lay.smoothGain > 0.001 && !lay.wav.empty()) {
+                        size_t sz = lay.wav.size();
+                        size_t i0 = static_cast<size_t>(lay.pos) % sz;
+                        size_t i1 = (i0 + 1) % sz;
+                        double frac = lay.pos - floor(lay.pos);
+                        double smp = (1.0 - frac) * lay.wav[i0] + frac * lay.wav[i1];
+                        mixed += smp * lay.smoothGain;
+                        activeSum += lay.smoothGain;
+                        lay.pos += lay.evalRate(norm);
+                        if (lay.pos >= static_cast<double>(sz)) lay.pos -= static_cast<double>(sz);
+                    }
+                }
+                double normScale = (activeSum > 1.25) ? (1.25 / activeSum) : 1.0;
+                center = mixed * normScale * smoothVol * startupRamp;
+            } else if (haveRealWavs) {
                 double mixed = 0.0;
                 for (int i = 0; i < 4; ++i) {
                     smoothW[i] += 0.0008 * (targetW[i] - smoothW[i]);

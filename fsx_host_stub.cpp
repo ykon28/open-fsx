@@ -2784,8 +2784,149 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                           mixture, propPitch, pitchTrim, masterBat != 0, avionicsOn != 0,
                                           magnetos, parkBrakeOn != 0, fuelSelector, lightMask,
                                           pitotHeat != 0, spoilers, tipTel, vcTooltipText, sizeof(vcTooltipText));
+                    if (vcAct == 3) {
+                        const float px = hitU * 1024.0f, py = hitV * 1024.0f;
+                        if (px >= 205.0f && px <= 668.0f && py >= 801.0f && py <= 891.0f) {
+                            if (px >= 380.0f && px < 440.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP HDG SEL (%03d) [Click: Toggle, Wheel: +/-5]",
+                                            static_cast<int>(headingBugDeg) % 360);
+                            } else if (px >= 440.0f && px < 485.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE, "MCP VOR LOC [Click: Toggle]");
+                            } else if (px >= 485.0f && px < 525.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE, "MCP APP [Click: Toggle]");
+                            } else if (px >= 525.0f && px < 590.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP ALT HLD (%.0f ft) [Click: Toggle, Wheel: +/-100]", apAltTargetFt);
+                            } else if (px >= 590.0f && px <= 668.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP CMD A (%s) [Click: Toggle AP]", apMaster ? "ON" : "OFF");
+                            } else {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE, "B737-800 Autopilot MCP");
+                            }
+                        } else if (px >= 672.0f && px <= 815.0f && py >= 815.0f && py <= 891.0f) {
+                            if (px < 743.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "EFIS BARO (%.0f hPa) [Click: STD 1013, Wheel: +/-1]", kollsmanHpa);
+                            } else {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "EFIS NAV/GPS (%s) [Click: Toggle]", navGpsMode ? "GPS" : "NAV");
+                            }
+                        } else if (px >= 589.0f && px <= 779.0f && py >= 4.0f && py <= 534.0f) {
+                            if (py < 82.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "XPDR (%04d) [Wheel: +/-1]", xpdrCode);
+                            } else if (py < 246.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "NAV (%03d.%02d) [Click: Swap, Wheel: +/-50kHz]", nav1Khz / 1000, (nav1Khz % 1000) / 10);
+                            } else if (py < 408.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "COM (%03d.%03d) [Click: Swap, Wheel: +/-25kHz]", com1Khz / 1000, com1Khz % 1000);
+                            } else if (py >= 454.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "ADF (%d kHz) [Wheel: +/-1]", adfKhz);
+                            } else {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE, "Radio Audio Panel");
+                            }
+                        } else if (px >= 4.0f && px <= 585.0f && py >= 4.0f && py <= 533.0f) {
+                            if (py >= 410.0f && px >= 390.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "Overhead Lights (%s) [Click: Toggle]", panelLightsOn ? "ON" : "OFF");
+                            } else if (py >= 260.0f && px < 200.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "Overhead Battery (%s) [Click: Toggle]", masterBat ? "ON" : "OFF");
+                            } else if (py >= 260.0f && px < 390.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "Overhead Avionics/Bus (%s) [Click: Toggle]", avionicsOn ? "ON" : "OFF");
+                            } else {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "Overhead Pitot/Anti-Ice (%s) [Click: Toggle]", pitotHeat ? "ON" : "OFF");
+                            }
+                        }
+                    }
                     if (g_lBtnClicked || g_rBtnClicked || wheelSteps != 0) {
-                        if (vcAct == 1 || vcAct == 2) {
+                        if (vcAct == 3) {
+                            const float px = hitU * 1024.0f, py = hitV * 1024.0f;
+                            if (px >= 205.0f && px <= 668.0f && py >= 801.0f && py <= 891.0f) {
+                                if (wheelSteps != 0) {
+                                    if (px < 460.0f) {
+                                        headingBugDeg = fmodf(headingBugDeg + wheelSteps * 5.0f + 360.0f, 360.0f);
+                                    } else {
+                                        apAltTargetFt += wheelSteps * 100.0f;
+                                        if (apAltTargetFt < 0.0f) apAltTargetFt = 0.0f;
+                                        if (apAltTargetFt > 45000.0f) apAltTargetFt = 45000.0f;
+                                    }
+                                } else if (g_lBtnClicked) {
+                                    if (px >= 380.0f && px < 440.0f) {
+                                        apHdgHold = !apHdgHold;
+                                        if (apHdgHold) { apNavHold = 0; apAprHold = 0; }
+                                    } else if (px >= 440.0f && px < 485.0f) {
+                                        apNavHold = !apNavHold;
+                                        if (apNavHold) { apHdgHold = 0; apAprHold = 0; }
+                                    } else if (px >= 485.0f && px < 525.0f) {
+                                        apAprHold = !apAprHold;
+                                        if (apAprHold) { apHdgHold = 0; apNavHold = 0; }
+                                    } else if (px >= 525.0f && px < 590.0f) {
+                                        apAltHold = !apAltHold;
+                                        if (apAltHold && bridge.haveState) {
+                                            apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                                        }
+                                    } else {
+                                        apMaster = !apMaster;
+                                        if (apMaster && apAltHold && bridge.haveState) {
+                                            apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                                        }
+                                    }
+                                }
+                            } else if (px >= 672.0f && px <= 815.0f && py >= 815.0f && py <= 891.0f) {
+                                if (px < 743.0f) {
+                                    if (wheelSteps != 0) {
+                                        kollsmanHpa += wheelSteps * 1.0f;
+                                        if (kollsmanHpa < 950.0f) kollsmanHpa = 950.0f;
+                                        if (kollsmanHpa > 1050.0f) kollsmanHpa = 1050.0f;
+                                    } else if (g_lBtnClicked) {
+                                        kollsmanHpa = 1013.25f;
+                                    }
+                                } else if (g_lBtnClicked) {
+                                    navGpsMode = !navGpsMode;
+                                }
+                            } else if (px >= 589.0f && px <= 779.0f && py >= 4.0f && py <= 534.0f) {
+                                if (py < 82.0f && wheelSteps != 0) {
+                                    xpdrCode = (xpdrCode + wheelSteps + 7778) % 7778;
+                                } else if (py >= 87.0f && py < 246.0f) {
+                                    if (wheelSteps != 0) {
+                                        nav1Khz += wheelSteps * 50;
+                                        if (nav1Khz < 108000) nav1Khz = 108000;
+                                        if (nav1Khz > 117950) nav1Khz = 117950;
+                                    } else if (g_lBtnClicked) {
+                                        std::swap(nav1Khz, nav1StbyKhz);
+                                    }
+                                } else if (py >= 249.0f && py < 408.0f) {
+                                    if (wheelSteps != 0) {
+                                        com1Khz += wheelSteps * 25;
+                                        if (com1Khz < 118000) com1Khz = 118000;
+                                        if (com1Khz > 136975) com1Khz = 136975;
+                                    } else if (g_lBtnClicked) {
+                                        std::swap(com1Khz, com1StbyKhz);
+                                    }
+                                } else if (py >= 454.0f && wheelSteps != 0) {
+                                    adfKhz += wheelSteps;
+                                    if (adfKhz < 190) adfKhz = 190;
+                                    if (adfKhz > 1750) adfKhz = 1750;
+                                }
+                            } else if (px >= 4.0f && px <= 585.0f && py >= 4.0f && py <= 533.0f && g_lBtnClicked) {
+                                if (py >= 410.0f && px >= 390.0f) {
+                                    panelLightsOn = !panelLightsOn;
+                                    lightMask ^= 4;
+                                } else if (py >= 260.0f && px < 200.0f) {
+                                    masterBat = !masterBat;
+                                } else if (py >= 260.0f && px < 390.0f) {
+                                    avionicsOn = !avionicsOn;
+                                } else {
+                                    pitotHeat = !pitotHeat;
+                                }
+                            }
+                        } else if (vcAct == 1 || vcAct == 2) {
                             if (wheelSteps != 0) {
                                 if (vcAct == 1) {
                                     if (hitU > 0.72f) obs1Deg = fmodf(obs1Deg + wheelSteps * 5.0f + 360.0f, 360.0f);

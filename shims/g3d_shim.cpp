@@ -158,8 +158,6 @@ float2 computeWaterBumpUV(float2 xz, float rotDeg, float uvScale, float sx, floa
 float4 PS_Main(PS_IN input) : SV_TARGET {
     float3 sun = normalize(sunDir.xyz);
     float3 wPos = input.worldPos;
-    if (texFlags.w > 0.5f && texFlags.w < 1.5f) wPos += float3(camPos.x, camPos.y - 400.0f, camPos.z);
-    else if (texFlags.w > 1.5f && texFlags.w < 2.5f) wPos += float3(camPos.x, 0.0f, camPos.z);
     float3 viewVec = wPos - camPos.xyz;
     float  viewDist = max(length(viewVec), 0.001f);
     float3 viewDir = viewVec / viewDist;
@@ -257,10 +255,13 @@ float4 PS_Main(PS_IN input) : SV_TARGET {
         float3 zenithNight = float3(0.012f, 0.020f, 0.055f);
         float3 zenithCol   = lerp(zenithNight, zenithDay, dayFactor);
         float3 horizonCol  = fogColor.rgb;
-        float3 skyGrad     = lerp(horizonCol, zenithCol, pow(elev, 0.55f));
+        // Smooth zero-slope horizon transition (eliminates the sharp pow(elev, 0.55) crease at elev=0)
+        float tSky = smoothstep(0.0f, 0.82f, elev);
+        float3 skyGrad     = lerp(horizonCol, zenithCol, pow(tSky, 0.72f));
         if (texFlags.x > 0.5f && dayFactor > 0.05f) {
             float3 texSky = g_tex.Sample(g_samp, input.uv).rgb;
-            skyGrad = lerp(skyGrad, texSky, 0.35f * dayFactor);
+            // Fade sky texture in smoothly above horizon so elev=0 matches fogColor.rgb exactly (no hard horizon seam)
+            skyGrad = lerp(skyGrad, texSky, 0.35f * dayFactor * smoothstep(0.0f, 0.16f, elev));
         }
         float sunCos = saturate(dot(viewDir, sun));
         float sunVis = smoothstep(-0.08f, 0.08f, sun.y) * (1.0f - texFlags.y);
@@ -388,13 +389,13 @@ const char* kCleanRoomHlsl2 = R"(
         return float4(finalCol, cloudAlpha * distFade);
     }
 
-    float blueDom = min(input.col.b - input.col.g * 1.12f, input.col.b - input.col.r * 1.45f);
+    float blueDom = (texFlags.y < -0.5f) ? -1.0f : min(input.col.b - input.col.g * 1.12f, input.col.b - input.col.r * 1.45f);
     if (terrainRect.w > 0.5f) {
         float2 maskUV = (input.worldPos.xz - terrainRect.xy) * terrainRect.z;
         float vecMask = g_waterMask.Sample(g_clampSamp, maskUV).r;
         blueDom = (vecMask - 0.5f) * 2.0f;
     }
-    float shoreZone = saturate(1.0f - abs(blueDom) * 2.2f);
+    float shoreZone = (texFlags.y < -0.5f) ? 0.0f : saturate(1.0f - abs(blueDom) * 2.2f);
     if (terrainRect.w > 0.5f) {
         // Prevent CVX water mask / animated surf from climbing steep coastal cliffs.
         shoreZone *= 1.0f - smoothstep(2.0f, 8.0f, input.worldPos.y);
@@ -403,10 +404,10 @@ const char* kCleanRoomHlsl2 = R"(
                  + (noise2D(input.worldPos.xz * 0.0220f) - 0.5f) * 0.05f;
     float bluePerturbed = blueDom + cNoise * shoreZone;
     float aaWidth = max(fwidth(bluePerturbed) * 2.0f, 0.045f);
-    float waterMask = smoothstep(-aaWidth, aaWidth, bluePerturbed);
+    float waterMask = (texFlags.y < -0.5f) ? 0.0f : smoothstep(-aaWidth, aaWidth, bluePerturbed);
     if (terrainRect.w > 0.5f) {
-        // Keep sea water clamped near sea level (fixes water climbing mountains/cliffs).
-        waterMask *= 1.0f - smoothstep(1.2f, 5.5f, input.worldPos.y);
+        // Keep sea water off steep coastal cliffs while avoiding 200m mesh-grid stairstepping on low flats (e.g. LGAD).
+        waterMask *= 1.0f - smoothstep(3.5f, 11.0f, input.worldPos.y);
     }
 
     float4 texCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -580,6 +581,7 @@ ID3D11RasterizerState*   g_rsMarkings   = nullptr;
 ID3D11DepthStencilState* g_dsWorld      = nullptr;
 ID3D11DepthStencilState* g_dsHud        = nullptr;
 ID3D11BlendState*        g_bsAlpha      = nullptr;
+ID3D11BlendState*        g_bsAdditive   = nullptr;
 ID3D11SamplerState*      g_texSamp      = nullptr;
 ID3D11ShaderResourceView* g_terrainSrv  = nullptr;
 ID3D11ShaderResourceView* g_rwyTexSrv      = nullptr;
@@ -677,6 +679,49 @@ struct FSX_SkyState {
 using WeatherGetSkyFn = int(__cdecl*)(FSX_SkyState*);
 HMODULE         g_hWeather    = nullptr;
 WeatherGetSkyFn g_pGetSky     = nullptr;
+
+struct FSX_VfxState {
+    double x, y, z;
+    double size;
+    double alpha;
+    int    type;
+    float  r, g, b;
+};
+using VfxInitFn   = int(__cdecl*)(int);
+using VfxDeinitFn = void(__cdecl*)(void);
+using VfxEmitFn   = int(__cdecl*)(int, double, double, double, double, double, double, int, double, double, double, double);
+using VfxTickFn   = int(__cdecl*)(double);
+using VfxCountFn  = int(__cdecl*)(void);
+using VfxGetFn    = int(__cdecl*)(int, FSX_VfxState*);
+HMODULE       g_hVfx          = nullptr;
+VfxInitFn     g_pVfxInit      = nullptr;
+VfxDeinitFn   g_pVfxDeinit    = nullptr;
+VfxEmitFn     g_pVfxEmit      = nullptr;
+VfxTickFn     g_pVfxTick      = nullptr;
+VfxCountFn    g_pVfxCount     = nullptr;
+VfxGetFn      g_pVfxGet       = nullptr;
+ID3D11Buffer* g_vfxVb         = nullptr;
+double        g_vfxLastTime   = -1.0;
+double        g_vfxLastSpray  = -10.0;
+bool          g_vfxWasOnGround = true;
+
+// Real FSX Effects\*.fx definitions parsed from the active aircraft's aircraft.cfg [EFFECTS] section
+struct FsxFxDef {
+    bool   loaded    = false;
+    bool   additive  = false;
+    float  lifeMin   = 1.0f, lifeMax = 2.0f;
+    float  scale0    = 1.0f, scale1  = 6.0f;
+    float  velY      = 2.0f;
+    float  fadeIn    = 0.05f, fadeOut = 0.5f;
+    float  u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+    float  r0 = 0.9f, g0 = 0.9f, b0 = 0.9f, a0 = 0.5f;
+    float  r1 = 0.9f, g1 = 0.9f, b1 = 0.9f, a1 = 0.0f;
+    int    emitCount = 8;
+    ID3D11ShaderResourceView* srv = nullptr;
+};
+FsxFxDef g_fxTouchdown;
+FsxFxDef g_fxWater;
+std::unordered_map<std::string, ID3D11ShaderResourceView*> g_fxTexCache;
 double          g_worldTimeSec = 0.0;
 
 enum AnimChannel {
@@ -739,6 +784,7 @@ struct MdlPartBatch {
     bool     isAlpha;
     bool     alphaClip;
     ID3D11ShaderResourceView* lmSrv = nullptr;
+    bool     isAdditive = false;
 };
 std::vector<ID3D11ShaderResourceView*> g_mdlSrvs;
 std::vector<MdlPartBatch>              g_mdlBatches;
@@ -887,8 +933,41 @@ ID3D11RenderTargetView*   g_vcRtv3 = nullptr;
 ID3D11ShaderResourceView* g_vcSrv3 = nullptr;
 ID3D11RenderTargetView*   g_vcRtv4 = nullptr;
 ID3D11ShaderResourceView* g_vcSrv4 = nullptr;
+ID3D11RenderTargetView*   g_vcB737Rtv = nullptr;
+ID3D11ShaderResourceView* g_vcB737Srv = nullptr;
 ID3D11ShaderResourceView* g_kaDecalsSrv = nullptr;
-enum VcAircraftKind { VC_KIND_GENERIC = 0, VC_KIND_C172 = 1, VC_KIND_KINGAIR = 2 };
+struct B737CabTexSet {
+    bool loaded = false;
+    ID3D11ShaderResourceView* overhead = nullptr;
+    ID3D11ShaderResourceView* pfd = nullptr;
+    ID3D11ShaderResourceView* mfd = nullptr;
+    ID3D11ShaderResourceView* eicas = nullptr;
+    ID3D11ShaderResourceView* autopilot = nullptr;
+    ID3D11ShaderResourceView* efis = nullptr;
+    ID3D11ShaderResourceView* trim = nullptr;
+    ID3D11ShaderResourceView* ann1 = nullptr;
+    ID3D11ShaderResourceView* annGear = nullptr;
+    ID3D11ShaderResourceView* annLeFlaps = nullptr;
+    ID3D11ShaderResourceView* annAutoBrake = nullptr;
+    ID3D11ShaderResourceView* annAntiSkid = nullptr;
+    ID3D11ShaderResourceView* annSpdBrk = nullptr;
+    ID3D11ShaderResourceView* annBelowGs = nullptr;
+    ID3D11ShaderResourceView* flapBg = nullptr;
+    ID3D11ShaderResourceView* compassBg = nullptr;
+    ID3D11ShaderResourceView* clockBg = nullptr;
+    ID3D11ShaderResourceView* attBackup = nullptr;
+    ID3D11ShaderResourceView* altAsiBackup = nullptr;
+    ID3D11ShaderResourceView* adfVorBackup = nullptr;
+    void release() {
+        loaded = false;
+        auto rel = [](ID3D11ShaderResourceView*& p) { if (p) { p->Release(); p = nullptr; } };
+        rel(overhead); rel(pfd); rel(mfd); rel(eicas); rel(autopilot); rel(efis); rel(trim);
+        rel(ann1); rel(annGear); rel(annLeFlaps); rel(annAutoBrake); rel(annAntiSkid);
+        rel(annSpdBrk); rel(annBelowGs); rel(flapBg); rel(compassBg); rel(clockBg);
+        rel(attBackup); rel(altAsiBackup); rel(adfVorBackup);
+    }
+} g_b737Tex;
+enum VcAircraftKind { VC_KIND_GENERIC = 0, VC_KIND_C172 = 1, VC_KIND_KINGAIR = 2, VC_KIND_B737 = 3 };
 VcAircraftKind            g_vcKind = VC_KIND_GENERIC;
 ID3D11VertexShader*       g_vc2dVs = nullptr;
 ID3D11PixelShader*        g_vc2dPs = nullptr;
@@ -1591,6 +1670,11 @@ int __cdecl G3D_Init(void) {
     bsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     g_dev->CreateBlendState(&bsDesc, &g_bsAlpha);
 
+    D3D11_BLEND_DESC addDesc = bsDesc;
+    addDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+    addDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+    g_dev->CreateBlendState(&addDesc, &g_bsAdditive);
+
     D3D11_SAMPLER_DESC sampDesc = {};
     sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -1645,6 +1729,19 @@ int __cdecl G3D_Init(void) {
     if (g_hWeather) {
         g_pGetSky = reinterpret_cast<WeatherGetSkyFn>(reinterpret_cast<void*>(GetProcAddress(g_hWeather, MAKEINTRESOURCEA(41))));
     }
+    g_hVfx = LoadLibraryA("visualfx.dll");
+    if (g_hVfx) {
+        g_pVfxInit   = reinterpret_cast<VfxInitFn>(reinterpret_cast<void*>(GetProcAddress(g_hVfx, MAKEINTRESOURCEA(1))));
+        g_pVfxDeinit = reinterpret_cast<VfxDeinitFn>(reinterpret_cast<void*>(GetProcAddress(g_hVfx, MAKEINTRESOURCEA(2))));
+        g_pVfxEmit   = reinterpret_cast<VfxEmitFn>(reinterpret_cast<void*>(GetProcAddress(g_hVfx, MAKEINTRESOURCEA(4))));
+        g_pVfxTick   = reinterpret_cast<VfxTickFn>(reinterpret_cast<void*>(GetProcAddress(g_hVfx, MAKEINTRESOURCEA(5))));
+        g_pVfxCount  = reinterpret_cast<VfxCountFn>(reinterpret_cast<void*>(GetProcAddress(g_hVfx, MAKEINTRESOURCEA(6))));
+        g_pVfxGet    = reinterpret_cast<VfxGetFn>(reinterpret_cast<void*>(GetProcAddress(g_hVfx, MAKEINTRESOURCEA(7))));
+        if (g_pVfxInit) g_pVfxInit(1024);
+    }
+    g_vfxLastTime = -1.0;
+    g_vfxLastSpray = -10.0;
+    g_vfxWasOnGround = true;
     g_terrainSrv     = load_fsx_rel_srv("Scenery\\World\\Texture\\027b2su1.bmp");
     g_detTexSrv      = load_fsx_rel_srv("Scenery\\World\\Texture\\detail1.bmp");
     g_rwyTexSrv      = load_fsx_rel_srv("Texture\\taxi_asphalt.dds");
@@ -1946,6 +2043,14 @@ void __cdecl G3D_Deinit(void) {
     if (g_vecVb) { g_vecVb->Release(); g_vecVb = nullptr; }
     if (g_detTexSrv) { g_detTexSrv->Release(); g_detTexSrv = nullptr; }
     g_hasWaterMask = false;
+    if (g_vfxVb) { g_vfxVb->Release(); g_vfxVb = nullptr; }
+    for (auto& kv : g_fxTexCache) if (kv.second) kv.second->Release();
+    g_fxTexCache.clear();
+    g_fxTouchdown = {}; g_fxWater = {};
+    if (g_pVfxDeinit) g_pVfxDeinit();
+    if (g_hVfx) { FreeLibrary(g_hVfx); g_hVfx = nullptr; }
+    g_pVfxInit = nullptr; g_pVfxDeinit = nullptr; g_pVfxEmit = nullptr;
+    g_pVfxTick = nullptr; g_pVfxCount = nullptr; g_pVfxGet = nullptr;
     if (g_hTerr) { FreeLibrary(g_hTerr); g_hTerr = nullptr; }
     for (auto& kv : g_lcSrvCache) if (kv.second) kv.second->Release();
     g_lcSrvCache.clear();
@@ -2015,6 +2120,7 @@ void __cdecl G3D_Deinit(void) {
     if (g_taxiTexSrv)  { g_taxiTexSrv->Release();  g_taxiTexSrv = nullptr; }
     if (g_rwyTexSrv)   { g_rwyTexSrv->Release();   g_rwyTexSrv = nullptr; }
     if (g_terrainSrv)  { g_terrainSrv->Release();  g_terrainSrv = nullptr; }
+    g_b737Tex.release();
     g_vcGauges.release();
     if (g_vcTexSamp)     { g_vcTexSamp->Release();     g_vcTexSamp = nullptr; }
     if (g_vcTex2dVb)     { g_vcTex2dVb->Release();     g_vcTex2dVb = nullptr; }
@@ -2026,6 +2132,8 @@ void __cdecl G3D_Deinit(void) {
     if (g_vc2dPs)        { g_vc2dPs->Release();        g_vc2dPs = nullptr; }
     if (g_vc2dVs)        { g_vc2dVs->Release();        g_vc2dVs = nullptr; }
     if (g_kaDecalsSrv)   { g_kaDecalsSrv->Release();   g_kaDecalsSrv = nullptr; }
+    if (g_vcB737Srv)     { g_vcB737Srv->Release();     g_vcB737Srv = nullptr; }
+    if (g_vcB737Rtv)     { g_vcB737Rtv->Release();     g_vcB737Rtv = nullptr; }
     if (g_vcSrv4)        { g_vcSrv4->Release();        g_vcSrv4 = nullptr; }
     if (g_vcRtv4)        { g_vcRtv4->Release();        g_vcRtv4 = nullptr; }
     if (g_vcSrv3)        { g_vcSrv3->Release();        g_vcSrv3 = nullptr; }
@@ -2035,6 +2143,7 @@ void __cdecl G3D_Deinit(void) {
     if (g_vcSrv1)        { g_vcSrv1->Release();        g_vcSrv1 = nullptr; }
     if (g_vcRtv1)        { g_vcRtv1->Release();        g_vcRtv1 = nullptr; }
     if (g_texSamp)    { g_texSamp->Release();    g_texSamp = nullptr; }
+    if (g_bsAdditive) { g_bsAdditive->Release(); g_bsAdditive = nullptr; }
     if (g_bsAlpha)    { g_bsAlpha->Release();    g_bsAlpha = nullptr; }
     if (g_dsHud)      { g_dsHud->Release();      g_dsHud = nullptr; }
     if (g_dsWorld)   { g_dsWorld->Release();   g_dsWorld = nullptr; }
@@ -3238,27 +3347,29 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
         } else {
             fillWmRows(0, wmN);
         }
-        // Smooth binary CVX water mask (1-pass separable 3-tap blur) to remove stairsteps
-        // without bleeding ocean water hundreds of meters onto steep coastal cliffs.
+        // Smooth binary CVX water mask (2-pass separable 3-tap blur) to remove stairsteps
+        // without bleeding ocean water onto steep coastal cliffs.
         std::vector<uint8_t> wmTmp(static_cast<size_t>(wmN * wmN));
-        for (int py = 0; py < wmN; ++py) {
-            const uint8_t* srcRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
-            uint8_t* dstRow = &wmTmp[static_cast<size_t>(py * wmN)];
-            for (int px = 0; px < wmN; ++px) {
-                int sx0 = (px > 0) ? (px - 1) : 0;
-                int sx2 = (px + 1 < wmN) ? (px + 1) : (wmN - 1);
-                dstRow[px] = static_cast<uint8_t>((srcRow[sx0] + srcRow[px] + srcRow[sx2]) / 3);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int py = 0; py < wmN; ++py) {
+                const uint8_t* srcRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
+                uint8_t* dstRow = &wmTmp[static_cast<size_t>(py * wmN)];
+                for (int px = 0; px < wmN; ++px) {
+                    int sx0 = (px > 0) ? (px - 1) : 0;
+                    int sx2 = (px + 1 < wmN) ? (px + 1) : (wmN - 1);
+                    dstRow[px] = static_cast<uint8_t>((srcRow[sx0] + srcRow[px] + srcRow[sx2]) / 3);
+                }
             }
-        }
-        for (int py = 0; py < wmN; ++py) {
-            int sy0 = (py > 0) ? (py - 1) : 0;
-            int sy2 = (py + 1 < wmN) ? (py + 1) : (wmN - 1);
-            uint8_t* dstRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
-            for (int px = 0; px < wmN; ++px) {
-                dstRow[px] = static_cast<uint8_t>(
-                    (wmTmp[static_cast<size_t>(sy0 * wmN + px)] +
-                     wmTmp[static_cast<size_t>(py * wmN + px)] +
-                     wmTmp[static_cast<size_t>(sy2 * wmN + px)]) / 3);
+            for (int py = 0; py < wmN; ++py) {
+                int sy0 = (py > 0) ? (py - 1) : 0;
+                int sy2 = (py + 1 < wmN) ? (py + 1) : (wmN - 1);
+                uint8_t* dstRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
+                for (int px = 0; px < wmN; ++px) {
+                    dstRow[px] = static_cast<uint8_t>(
+                        (wmTmp[static_cast<size_t>(sy0 * wmN + px)] +
+                         wmTmp[static_cast<size_t>(py * wmN + px)] +
+                         wmTmp[static_cast<size_t>(sy2 * wmN + px)]) / 3);
+                }
             }
         }
         res.hasWaterMask = true;
@@ -4200,6 +4311,20 @@ static void ensure_vc_gauge_resources() {
     makeRt(&g_vcRtv2, &g_vcSrv2);
     makeRt(&g_vcRtv3, &g_vcSrv3);
     makeRt(&g_vcRtv4, &g_vcSrv4);
+    if (!g_vcB737Rtv || !g_vcB737Srv) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = 1024; td.Height = 1024; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(g_dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
+            g_dev->CreateRenderTargetView(tex, nullptr, &g_vcB737Rtv);
+            g_dev->CreateShaderResourceView(tex, nullptr, &g_vcB737Srv);
+            tex->Release();
+        }
+    }
     if (!g_kaDecalsSrv) {
         g_kaDecalsSrv = load_fsx_rel_srv("SimObjects\\Airplanes\\Beech_King_Air_350\\panel\\Kingair_Panel_Decals.bmp");
     }
@@ -4282,6 +4407,53 @@ float4 PS_VcTex2d(PS_IN i) : SV_TARGET {
         sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         g_dev->CreateSamplerState(&sd, &g_vcTexSamp);
+    }
+    if (!g_b737Tex.loaded && g_vcKind == VC_KIND_B737) {
+        g_b737Tex.loaded = true;
+        char tmpRoot[MAX_PATH] = {}, cabDir[MAX_PATH] = {}, cabPath[MAX_PATH] = {};
+        if (GetTempPathA(sizeof(tmpRoot), tmpRoot) > 0) {
+            _snprintf_s(cabDir, sizeof(cabDir), _TRUNCATE, "%sopenfsx_b737_cab", tmpRoot);
+            CreateDirectoryA(cabDir, nullptr);
+            _snprintf_s(cabPath, sizeof(cabPath), _TRUNCATE, "%s\\SimObjects\\Airplanes\\B737_800\\panel\\B737_800.cab", get_fsx_root());
+            char probe[MAX_PATH] = {};
+            _snprintf_s(probe, sizeof(probe), _TRUNCATE, "%s\\autopilot_background.bmp", cabDir);
+            if (GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(cabPath) != INVALID_FILE_ATTRIBUTES) {
+                char cmd[1024] = {};
+                _snprintf_s(cmd, sizeof(cmd), _TRUNCATE, "expand.exe -F:*.bmp \"%s\" \"%s\"", cabPath, cabDir);
+                STARTUPINFOA si = {}; si.cb = sizeof(si);
+                PROCESS_INFORMATION pi = {};
+                if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    WaitForSingleObject(pi.hProcess, 8000);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+            auto loadCab = [&](const char* nm) -> ID3D11ShaderResourceView* {
+                char fp[MAX_PATH] = {};
+                _snprintf_s(fp, sizeof(fp), _TRUNCATE, "%s\\%s", cabDir, nm);
+                return load_fsx_texture_srv(fp);
+            };
+            g_b737Tex.overhead     = loadCab("overhead_popup_background.bmp");
+            g_b737Tex.pfd          = loadCab("pfd_background_on.bmp");
+            g_b737Tex.mfd          = loadCab("mfd_centered_background.bmp");
+            g_b737Tex.eicas        = loadCab("eicas_background.bmp");
+            g_b737Tex.autopilot    = loadCab("autopilot_background.bmp");
+            g_b737Tex.efis         = loadCab("efis_control_panel_background.bmp");
+            g_b737Tex.trim         = loadCab("trim_popup_background.bmp");
+            g_b737Tex.ann1         = loadCab("annunciator_panel_1_background.bmp");
+            g_b737Tex.annGear      = loadCab("annunciator_panel_background.bmp");
+            g_b737Tex.annLeFlaps   = loadCab("annunciator_le_flaps_background.bmp");
+            g_b737Tex.annAutoBrake = loadCab("annunciator_auto_brake_disarm_off.bmp");
+            g_b737Tex.annAntiSkid  = loadCab("annunciator_anti_skid_inop_off.bmp");
+            g_b737Tex.annSpdBrk    = loadCab("annunciator_speed_brake_armed_off.bmp");
+            g_b737Tex.annBelowGs   = loadCab("annunciator_below_glideslope_off.bmp");
+            g_b737Tex.flapBg       = loadCab("flap_indicator_background.bmp");
+            g_b737Tex.compassBg    = loadCab("compass_background.bmp");
+            g_b737Tex.clockBg      = loadCab("clock_background.bmp");
+            g_b737Tex.attBackup    = loadCab("attitude_backup_background.bmp");
+            g_b737Tex.altAsiBackup = loadCab("alti_and_asi_backup_background.bmp");
+            g_b737Tex.adfVorBackup = loadCab("adf_vor_backup_background.bmp");
+        }
     }
     if (!g_vcGauges.loaded) {
         g_vcGauges.load(g_dev, get_fsx_root());
@@ -5109,7 +5281,421 @@ static void render_vc_cockpit_textures() {
         }
     };
 
-    if (g_vcKind == VC_KIND_KINGAIR) {
+    auto renderB737Sheet = [&](ID3D11RenderTargetView* rtv) {
+        if (!rtv) return;
+        const float W = 1024.0f, H = 1024.0f;
+        const float bg[4] = {0.09f, 0.10f, 0.12f, 1.0f};
+        g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        g_ctx->ClearRenderTargetView(rtv, bg);
+        D3D11_VIEWPORT vp = {0.0f, 0.0f, W, H, 0.0f, 1.0f};
+        g_ctx->RSSetViewports(1, &vp);
+        g_ctx->RSSetState(g_rsSolid);
+        g_ctx->OMSetDepthStencilState(g_dsHud, 0);
+        g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+
+        std::vector<Vc2dVert> tris, lines;
+        tris.reserve(8192);
+        lines.reserve(4096);
+        auto bX = [&](float x) { return (x / W) * 2.0f - 1.0f; };
+        auto bY = [&](float y) { return 1.0f - (y / H) * 2.0f; };
+        auto bQuad = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a = 1.0f) {
+            float l = bX(x0), rt = bX(x1), t = bY(y0), bt = bY(y1);
+            tris.push_back({l, t, r, g, b, a}); tris.push_back({rt, t, r, g, b, a}); tris.push_back({rt, bt, r, g, b, a});
+            tris.push_back({l, t, r, g, b, a}); tris.push_back({rt, bt, r, g, b, a}); tris.push_back({l, bt, r, g, b, a});
+        };
+        auto bLine = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a = 1.0f) {
+            lines.push_back({bX(x0), bY(y0), r, g, b, a});
+            lines.push_back({bX(x1), bY(y1), r, g, b, a});
+        };
+        auto bRect = [&](float x0, float y0, float x1, float y1, float r, float g, float b, float a = 1.0f) {
+            bLine(x0, y0, x1, y0, r, g, b, a); bLine(x1, y0, x1, y1, r, g, b, a);
+            bLine(x1, y1, x0, y1, r, g, b, a); bLine(x0, y1, x0, y0, r, g, b, a);
+        };
+        auto bArc = [&](float cx, float cy, float rad, float a0, float a1, int segs, float r, float g, float b) {
+            for (int i = 0; i < segs; ++i) {
+                float t0 = a0 + (a1 - a0) * (float)i / segs;
+                float t1 = a0 + (a1 - a0) * (float)(i + 1) / segs;
+                bLine(cx + sinf(t0) * rad, cy - cosf(t0) * rad, cx + sinf(t1) * rad, cy - cosf(t1) * rad, r, g, b);
+            }
+        };
+        auto bCircle = [&](float cx, float cy, float rad, float r, float g, float b) {
+            bArc(cx, cy, rad, 0.0f, 6.2831853f, 24, r, g, b);
+        };
+        auto bSegDigit = [&](float x, float y, float w, float h, int d, float r, float g, float b) {
+            static const uint8_t kSeg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+            if (d < 0 || d > 9) return;
+            uint8_t m = kSeg[d];
+            float t = (w < h ? w : h) * 0.22f; if (t < 1.5f) t = 1.5f;
+            float ym = y + h * 0.5f;
+            if (m & 0x01) bQuad(x + t * 0.5f, y, x + w - t * 0.5f, y + t, r, g, b);
+            if (m & 0x02) bQuad(x + w - t, y + t * 0.5f, x + w, ym, r, g, b);
+            if (m & 0x04) bQuad(x + w - t, ym, x + w, y + h - t * 0.5f, r, g, b);
+            if (m & 0x08) bQuad(x + t * 0.5f, y + h - t, x + w - t * 0.5f, y + h, r, g, b);
+            if (m & 0x10) bQuad(x, ym, x + t, y + h - t * 0.5f, r, g, b);
+            if (m & 0x20) bQuad(x, y + t * 0.5f, x + t, ym, r, g, b);
+            if (m & 0x40) bQuad(x + t * 0.5f, ym - t * 0.5f, x + w - t * 0.5f, ym + t * 0.5f, r, g, b);
+        };
+        auto bNumber = [&](float x, float y, float dw, float dh, float gap, int val, int digits, float r, float g, float b) {
+            if (val < 0) val = 0;
+            for (int i = digits - 1; i >= 0; --i) {
+                bSegDigit(x + i * (dw + gap), y, dw, dh, val % 10, r, g, b);
+                val /= 10;
+            }
+        };
+        auto bDialNeedle = [&](float cx, float cy, float len, float angRad, float r, float g, float b) {
+            bLine(cx, cy, cx + sinf(angRad) * len, cy - cosf(angRad) * len, r, g, b);
+            bLine(cx + 1.0f, cy, cx + 1.0f + sinf(angRad) * len, cy - cosf(angRad) * len, r, g, b);
+        };
+
+        const bool pwr = (tel.masterBat != 0);
+        const bool avn = pwr && (tel.avionicsOn != 0);
+        const float kPi = 3.14159265f;
+        const float altFt = tel.altMeters * 3.28084f;
+        const float iasKts = tel.airspeedKts;
+        const bool gearDown = g_animOnGround || (altFt < 300.0f);
+        const float n1Pct = (tel.throttle > 0.0) ? static_cast<float>(20.0 + tel.throttle * 78.0) : 20.0f;
+
+        // Draw real FSX B737_800.cab bitmaps at exact [VCockpit01] coordinates before live vector overlays
+        auto drawB737Tex = [&](ID3D11ShaderResourceView* srv, float x, float y, float w, float h) {
+            if (!srv || !g_vcTex2dVs || !g_vcTex2dPs || !g_vcTex2dLayout || !g_vcTex2dVb || !g_vcTexSamp) return;
+            float l = bX(x), rt = bX(x + w), t = bY(y), bt = bY(y + h);
+            VcTex2dVert q[6] = {
+                {l, t, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+                {rt, t, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+                {rt, bt, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+                {l, t, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+                {rt, bt, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+                {l, bt, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+            };
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            if (SUCCEEDED(g_ctx->Map(g_vcTex2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                memcpy(m.pData, q, sizeof(q));
+                g_ctx->Unmap(g_vcTex2dVb, 0);
+                UINT s2 = sizeof(VcTex2dVert), o2 = 0;
+                g_ctx->IASetInputLayout(g_vcTex2dLayout);
+                g_ctx->VSSetShader(g_vcTex2dVs, nullptr, 0);
+                g_ctx->PSSetShader(g_vcTex2dPs, nullptr, 0);
+                g_ctx->PSSetSamplers(0, 1, &g_vcTexSamp);
+                g_ctx->PSSetShaderResources(0, 1, &srv);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vcTex2dVb, &s2, &o2);
+                g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                g_ctx->Draw(6, 0);
+            }
+        };
+        drawB737Tex(g_b737Tex.overhead,     4,   4,   581, 529);
+        drawB737Tex(g_b737Tex.pfd,          6,   536, 260, 260);
+        drawB737Tex(g_b737Tex.trim,         6,   801, 194, 154);
+        drawB737Tex(g_b737Tex.annSpdBrk,    6,   961, 51,  28);
+        drawB737Tex(g_b737Tex.annBelowGs,   6,   994, 52,  27);
+        drawB737Tex(g_b737Tex.ann1,         64,  961, 132, 40);
+        drawB737Tex(g_b737Tex.mfd,          347, 536, 260, 260);
+        drawB737Tex(g_b737Tex.autopilot,    205, 801, 463, 90);
+        drawB737Tex(g_b737Tex.annGear,      205, 895, 66,  71);
+        drawB737Tex(g_b737Tex.annLeFlaps,   204, 974, 100, 28);
+        drawB737Tex(g_b737Tex.annAutoBrake, 275, 895, 47,  27);
+        drawB737Tex(g_b737Tex.annAntiSkid,  275, 925, 37,  27);
+        drawB737Tex(g_b737Tex.flapBg,       308, 960, 59,  59);
+        drawB737Tex(g_b737Tex.compassBg,    325, 895, 91,  62);
+        drawB737Tex(g_b737Tex.compassBg,    370, 960, 50,  50);
+        drawB737Tex(g_b737Tex.clockBg,      424, 896, 105, 105);
+        drawB737Tex(g_b737Tex.attBackup,    533, 896, 104, 105);
+        drawB737Tex(g_b737Tex.altAsiBackup, 641, 909, 103, 103);
+        drawB737Tex(g_b737Tex.eicas,        704, 541, 260, 260);
+        drawB737Tex(g_b737Tex.adfVorBackup, 757, 908, 104, 105);
+        drawB737Tex(g_b737Tex.efis,         672, 815, 143, 76);
+
+        // 1. Overhead Panel (4, 4, 581, 529) - keep fallback only if bitmap missing
+        if (!g_b737Tex.overhead) {
+            bQuad(4, 4, 585, 533, 0.24f, 0.26f, 0.29f);
+            for (int c = 0; c < 4; ++c) {
+                float sx = 18.0f + c * 140.0f;
+                bRect(sx, 18, sx + 126, 515, 0.14f, 0.15f, 0.17f);
+                for (int r = 0; r < 6; ++r) {
+                    float sy = 36.0f + r * 76.0f;
+                    bQuad(sx + 18, sy, sx + 108, sy + 24, 0.12f, 0.13f, 0.15f);
+                    bool on = (c == 0 && r == 0) ? pwr : (c == 1 && r == 1) ? avn : (c == 2 && r == 2) ? (tel.panelLightsOn != 0) : false;
+                    bQuad(sx + 26, sy + 34, sx + 48, sy + 46, on ? 0.15f : 0.28f, on ? 0.85f : 0.30f, on ? 0.22f : 0.32f);
+                    bQuad(sx + 68, sy + 30, sx + 88, sy + 56, 0.45f, 0.47f, 0.50f);
+                }
+            }
+        }
+
+        // 2. Radio Stack (589, 4..534, 190x530)
+        static const float kRadioY[7] = {4, 87, 169, 249, 330, 411, 454};
+        static const float kRadioH[7] = {78, 78, 77, 78, 78, 40, 80};
+        for (int ri = 0; ri < 7; ++ri) {
+            float ry = kRadioY[ri], rh = kRadioH[ri];
+            bQuad(589, ry, 779, ry + rh, 0.11f, 0.12f, 0.14f);
+            bRect(591, ry + 2, 777, ry + rh - 2, 0.30f, 0.32f, 0.35f);
+            if (ri != 5) {
+                bQuad(602, ry + 16, 682, ry + 42, 0.03f, 0.03f, 0.04f);
+                bQuad(694, ry + 16, 766, ry + 42, 0.03f, 0.03f, 0.04f);
+                if (avn) {
+                    int val = (ri == 0) ? 1200 : (ri == 1) ? 11340 : (ri == 2) ? 11050 : (ri == 3) ? 12150 : (ri == 4) ? 12830 : 340;
+                    bNumber(608, ry + 20, 8, 18, 4, val, (ri == 0 || ri == 5) ? 4 : 5, 1.0f, 0.55f, 0.08f);
+                }
+            }
+        }
+
+        // 3. PFD (6, 536, 260, 260)
+        if (!g_b737Tex.pfd) {
+            bQuad(6, 536, 266, 796, 0.02f, 0.03f, 0.05f);
+            bRect(7, 537, 265, 795, 0.25f, 0.27f, 0.30f);
+        }
+        if (avn) {
+            // FMA top mode strip
+            bQuad(12, 542, 260, 566, 0.06f, 0.08f, 0.10f);
+            if (tel.apMaster)  bQuad(18, 546, 70, 562, 0.12f, 0.88f, 0.25f);
+            if (tel.apHdgHold) bQuad(92, 546, 152, 562, 0.12f, 0.88f, 0.25f);
+            if (tel.apNavHold) bQuad(92, 546, 152, 562, 0.15f, 0.85f, 0.90f);
+            if (tel.apAltHold) bQuad(178, 546, 250, 562, 0.12f, 0.88f, 0.25f);
+
+            // Artificial Horizon box (62..204, 580..722)
+            float hcx = 133.0f, hcy = 651.0f;
+            float pitchOff = tel.pitchDeg * 2.2f;
+            if (pitchOff > 52.0f) pitchOff = 52.0f;
+            if (pitchOff < -52.0f) pitchOff = -52.0f;
+            float bankR = -tel.bankDeg * (kPi / 180.0f);
+            float splitY = hcy + pitchOff;
+            if (splitY < 582.0f) splitY = 582.0f;
+            if (splitY > 720.0f) splitY = 720.0f;
+            bQuad(62, 580, 204, splitY, 0.10f, 0.44f, 0.78f);
+            bQuad(62, splitY, 204, 722, 0.44f, 0.26f, 0.10f);
+            float hx = cosf(bankR) * 66.0f, hy = sinf(bankR) * 66.0f;
+            bLine(hcx - hx, splitY - hy, hcx + hx, splitY + hy, 1.0f, 1.0f, 1.0f);
+            // Fixed pitch ladder & aircraft symbol
+            for (int p = -20; p <= 20; p += 10) {
+                if (p == 0) continue;
+                float py = splitY - p * 2.2f;
+                if (py >= 584.0f && py <= 718.0f) bLine(hcx - 18, py, hcx + 18, py, 0.92f, 0.92f, 0.95f);
+            }
+            bQuad(hcx - 32, hcy - 2, hcx - 12, hcy + 3, 0.98f, 0.88f, 0.12f);
+            bQuad(hcx + 12, hcy - 2, hcx + 32, hcy + 3, 0.98f, 0.88f, 0.12f);
+            bQuad(hcx - 3, hcy - 3, hcx + 3, hcy + 3, 0.98f, 0.88f, 0.12f);
+            bArc(hcx, hcy, 62.0f, -0.85f, 0.85f, 16, 0.92f, 0.92f, 0.95f);
+
+            // Airspeed Tape (12..54, 578..728)
+            bQuad(12, 578, 54, 728, 0.16f, 0.18f, 0.22f);
+            bQuad(10, 640, 56, 664, 0.02f, 0.02f, 0.03f);
+            bRect(10, 640, 56, 664, 0.95f, 0.95f, 0.98f);
+            bNumber(14, 644, 9, 16, 3, static_cast<int>(iasKts < 0 ? 0 : iasKts), 3, 0.95f, 0.98f, 0.95f);
+
+            // Altitude Tape (212..258, 578..728)
+            bQuad(212, 578, 258, 728, 0.16f, 0.18f, 0.22f);
+            bQuad(208, 640, 260, 664, 0.02f, 0.02f, 0.03f);
+            bRect(208, 640, 260, 664, 0.95f, 0.95f, 0.98f);
+            bNumber(211, 645, 7, 14, 2, static_cast<int>(altFt < 0 ? 0 : altFt), 5, 0.95f, 0.98f, 0.95f);
+            // Selected alt box (magenta)
+            bNumber(211, 568, 7, 10, 2, static_cast<int>(tel.apAltTargetFt), 5, 0.95f, 0.25f, 0.95f);
+
+            // Heading Arc bottom
+            bArc(133, 790, 56, -0.95f, 0.95f, 16, 0.90f, 0.92f, 0.95f);
+            bQuad(113, 738, 153, 756, 0.02f, 0.02f, 0.03f);
+            bRect(113, 738, 153, 756, 0.85f, 0.88f, 0.90f);
+            int hdgInt = ((static_cast<int>(tel.headingDeg) % 360) + 360) % 360;
+            bNumber(117, 741, 8, 12, 3, hdgInt, 3, 0.20f, 0.95f, 0.35f);
+        }
+
+        // 4. MFD / Navigation Display (347, 536, 260, 260)
+        if (!g_b737Tex.mfd) {
+            bQuad(347, 536, 607, 796, 0.02f, 0.03f, 0.05f);
+            bRect(348, 537, 606, 795, 0.25f, 0.27f, 0.30f);
+        }
+        if (avn) {
+            float mcx = 477.0f, mcy = 720.0f;
+            bArc(mcx, mcy, 60.0f, -1.1f, 1.1f, 18, 0.78f, 0.82f, 0.86f);
+            bArc(mcx, mcy, 115.0f, -1.05f, 1.05f, 22, 0.78f, 0.82f, 0.86f);
+            bArc(mcx, mcy, 156.0f, -0.95f, 0.95f, 24, 0.92f, 0.94f, 0.96f);
+            // Aircraft triangle
+            bLine(mcx, mcy - 12, mcx - 9, mcy + 8, 0.98f, 0.98f, 1.0f);
+            bLine(mcx, mcy - 12, mcx + 9, mcy + 8, 0.98f, 0.98f, 1.0f);
+            bLine(mcx - 9, mcy + 8, mcx + 9, mcy + 8, 0.98f, 0.98f, 1.0f);
+            // Heading bug line (magenta)
+            float hBugDiff = (tel.headingBugDeg - tel.headingDeg) * (kPi / 180.0f);
+            bLine(mcx, mcy, mcx + sinf(hBugDiff) * 154.0f, mcy - cosf(hBugDiff) * 154.0f, 0.95f, 0.22f, 0.95f);
+            // Top HDG & GS digital readouts
+            int hdgInt = ((static_cast<int>(tel.headingDeg) % 360) + 360) % 360;
+            bNumber(456, 544, 9, 15, 3, hdgInt, 3, 0.20f, 0.95f, 0.35f);
+            bNumber(356, 544, 8, 14, 2, static_cast<int>(iasKts < 0 ? 0 : iasKts), 3, 0.92f, 0.95f, 0.98f);
+        }
+
+        // 5. Upper EICAS (704, 541, 260, 260)
+        if (!g_b737Tex.eicas) {
+            bQuad(704, 541, 964, 801, 0.02f, 0.03f, 0.05f);
+            bRect(705, 542, 963, 800, 0.25f, 0.27f, 0.30f);
+        }
+        if (avn) {
+            for (int e = 0; e < 2; ++e) {
+                float ecx = 768.0f + e * 96.0f;
+                // N1 dial
+                bArc(ecx, 610.0f, 34.0f, -1.6f, 2.2f, 18, 0.86f, 0.88f, 0.92f);
+                float n1Ang = -1.6f + (n1Pct / 105.0f) * 3.8f;
+                bDialNeedle(ecx, 610.0f, 32.0f, n1Ang, 0.95f, 0.98f, 0.95f);
+                bRect(ecx - 18, 594, ecx + 22, 614, 0.70f, 0.75f, 0.80f);
+                bNumber(ecx - 14, 597, 8, 14, 2, static_cast<int>(n1Pct), 3, 0.20f, 0.95f, 0.35f);
+                // EGT dial
+                float egt = 380.0f + n1Pct * 4.4f;
+                bArc(ecx, 700.0f, 30.0f, -1.6f, 2.0f, 16, 0.86f, 0.88f, 0.92f);
+                float egtAng = -1.6f + ((egt - 200.0f) / 800.0f) * 3.6f;
+                bDialNeedle(ecx, 700.0f, 28.0f, egtAng, (egt > 880.0f) ? 0.95f : 0.92f, (egt > 880.0f) ? 0.20f : 0.95f, 0.20f);
+                bNumber(ecx - 16, 688, 8, 13, 2, static_cast<int>(egt), 3, 0.95f, 0.95f, 0.98f);
+            }
+            // Gear status top right
+            bQuad(910, 560, 954, 580, gearDown ? 0.12f : 0.85f, gearDown ? 0.88f : 0.18f, 0.18f);
+            // Flaps bar
+            bRect(910, 620, 952, 740, 0.70f, 0.72f, 0.76f);
+            float flpY = 622.0f + static_cast<float>(tel.flaps) * 110.0f;
+            bQuad(912, 622, 950, flpY, 0.15f, 0.85f, 0.35f);
+        }
+
+        // 6. Autopilot MCP (205, 801, 463, 90)
+        if (!g_b737Tex.autopilot) {
+            bQuad(205, 801, 668, 891, 0.22f, 0.25f, 0.29f);
+            bRect(206, 802, 667, 890, 0.40f, 0.43f, 0.47f);
+        }
+        // LED windows (CRS, IAS, HDG, ALT, VS)
+        bQuad(222, 814, 272, 836, 0.04f, 0.04f, 0.05f);
+        bQuad(296, 814, 356, 836, 0.04f, 0.04f, 0.05f);
+        bQuad(382, 814, 438, 836, 0.04f, 0.04f, 0.05f);
+        bQuad(512, 814, 588, 836, 0.04f, 0.04f, 0.05f);
+        bQuad(600, 814, 658, 836, 0.04f, 0.04f, 0.05f);
+        if (avn) {
+            bNumber(228, 817, 9, 15, 3, static_cast<int>(tel.obs1Deg) % 360, 3, 1.0f, 0.62f, 0.12f);
+            bNumber(304, 817, 9, 15, 3, static_cast<int>(iasKts < 0 ? 0 : iasKts), 3, 1.0f, 0.62f, 0.12f);
+            bNumber(388, 817, 9, 15, 3, static_cast<int>(tel.headingBugDeg) % 360, 3, 1.0f, 0.62f, 0.12f);
+            bNumber(518, 817, 9, 15, 3, static_cast<int>(tel.apAltTargetFt), 5, 1.0f, 0.62f, 0.12f);
+        }
+        // MCP Mode buttons: FD/AT, N1/SPD, HDG SEL, VOR LOC, APP, ALT HLD, CMD A
+        auto mcpBtn = [&](float bx, float by, float bw, float bh, bool lit) {
+            bQuad(bx, by, bx + bw, by + bh, 0.14f, 0.16f, 0.18f);
+            bRect(bx, by, bx + bw, by + bh, 0.50f, 0.52f, 0.56f);
+            bQuad(bx + 4, by + bh - 8, bx + bw - 4, by + bh - 3, lit ? 0.18f : 0.18f, lit ? 0.95f : 0.24f, lit ? 0.22f : 0.18f);
+        };
+        mcpBtn(222, 850, 44, 28, pwr);
+        mcpBtn(296, 850, 44, 28, false);
+        mcpBtn(386, 850, 46, 28, tel.apHdgHold != 0);
+        mcpBtn(440, 850, 40, 28, tel.apNavHold != 0);
+        mcpBtn(486, 850, 38, 28, tel.apAprHold != 0);
+        mcpBtn(530, 850, 52, 28, tel.apAltHold != 0);
+        mcpBtn(596, 850, 60, 28, tel.apMaster != 0);
+
+        // 7. EFIS panel (672, 815, 143, 76)
+        if (!g_b737Tex.efis) {
+            bQuad(672, 815, 815, 891, 0.20f, 0.22f, 0.25f);
+            bCircle(705, 850, 18, 0.65f, 0.68f, 0.72f);
+            bCircle(775, 850, 18, 0.65f, 0.68f, 0.72f);
+        }
+
+        // 8. Trim popup (6, 801, 194, 154)
+        if (!g_b737Tex.trim) {
+            bQuad(6, 801, 200, 955, 0.12f, 0.13f, 0.16f);
+            bRect(8, 803, 198, 953, 0.35f, 0.37f, 0.40f);
+            bQuad(60, 825, 140, 935, 0.04f, 0.04f, 0.05f);
+            bQuad(72, 870, 128, 882, 0.90f, 0.92f, 0.95f);
+        }
+
+        // 9. Gear & Annunciators
+        if (!g_b737Tex.annGear) bQuad(205, 895, 271, 966, 0.08f, 0.09f, 0.11f);
+        bQuad(228, 905, 248, 922, gearDown ? 0.12f : 0.88f, gearDown ? 0.90f : 0.16f, 0.16f);
+        bQuad(211, 932, 231, 949, gearDown ? 0.12f : 0.88f, gearDown ? 0.90f : 0.16f, 0.16f);
+        bQuad(245, 932, 265, 949, gearDown ? 0.12f : 0.88f, gearDown ? 0.90f : 0.16f, 0.16f);
+        if (!g_b737Tex.annSpdBrk)    bQuad(6, 961, 57, 989, 0.10f, 0.11f, 0.13f);
+        if (!g_b737Tex.annBelowGs)   bQuad(6, 994, 58, 1021, 0.10f, 0.11f, 0.13f);
+        if (!g_b737Tex.ann1)         bQuad(64, 961, 196, 1001, 0.14f, 0.15f, 0.18f);
+        if (!g_b737Tex.annLeFlaps)   bQuad(204, 974, 304, 1002, 0.10f, 0.11f, 0.13f);
+        if (!g_b737Tex.annAutoBrake) bQuad(275, 895, 322, 922, 0.10f, 0.11f, 0.13f);
+        if (!g_b737Tex.annAntiSkid)  bQuad(275, 925, 312, 952, 0.10f, 0.11f, 0.13f);
+
+        // 10. Flap indicator (308, 960, 59, 59)
+        if (!g_b737Tex.flapBg) {
+            bQuad(308, 960, 367, 1019, 0.05f, 0.06f, 0.08f);
+            bCircle(337.5f, 989.5f, 24.0f, 0.85f, 0.86f, 0.88f);
+        }
+        bDialNeedle(337.5f, 989.5f, 20.0f, static_cast<float>(tel.flaps) * 2.2f, 0.95f, 0.95f, 0.98f);
+
+        // 11. Compass (325, 895, 91, 62) & (370, 960, 50, 50)
+        if (!g_b737Tex.compassBg) {
+            bQuad(325, 895, 416, 957, 0.06f, 0.07f, 0.09f);
+            bQuad(370, 960, 420, 1010, 0.06f, 0.07f, 0.09f);
+            bCircle(395, 985, 20, 0.82f, 0.84f, 0.86f);
+        }
+        bLine(370, 899, 370, 953, 0.95f, 0.25f, 0.20f);
+
+        // 12. Clock (424, 896, 105, 105)
+        if (!g_b737Tex.clockBg) {
+            bQuad(424, 896, 529, 1001, 0.05f, 0.06f, 0.08f);
+            bCircle(476.5f, 948.5f, 44.0f, 0.85f, 0.86f, 0.88f);
+        }
+        bDialNeedle(476.5f, 948.5f, 34.0f, 0.8f, 0.95f, 0.95f, 0.98f);
+        bDialNeedle(476.5f, 948.5f, 22.0f, 2.1f, 0.95f, 0.95f, 0.98f);
+
+        // 13. Backup Attitude (533, 896, 104, 105)
+        if (!g_b737Tex.attBackup) bQuad(533, 896, 637, 1001, 0.05f, 0.06f, 0.08f);
+        float bpy = 948.5f + (tel.pitchDeg * 0.9f);
+        if (bpy < 912.0f) bpy = 912.0f;
+        if (bpy > 985.0f) bpy = 985.0f;
+        bQuad(545, 908, 625, bpy, 0.10f, 0.42f, 0.76f);
+        bQuad(545, bpy, 625, 989, 0.42f, 0.25f, 0.10f);
+        bLine(552, 948.5f, 618, 948.5f, 0.98f, 0.88f, 0.12f);
+        bCircle(585, 948.5f, 42, 0.88f, 0.90f, 0.92f);
+
+        // 14. Backup Altimeter/ASI (641, 909, 103, 103)
+        if (!g_b737Tex.altAsiBackup) {
+            bQuad(641, 909, 744, 1012, 0.05f, 0.06f, 0.08f);
+            bCircle(692.5f, 960.5f, 42.0f, 0.85f, 0.86f, 0.88f);
+        }
+        bDialNeedle(692.5f, 960.5f, 34.0f, (altFt / 1000.0f) * 2.0f * kPi, 0.95f, 0.95f, 0.98f);
+        bDialNeedle(692.5f, 960.5f, 24.0f, (iasKts / 400.0f) * 2.0f * kPi, 0.95f, 0.65f, 0.15f);
+
+        // 15. Backup ADF/VOR RMI (757, 908, 104, 105)
+        if (!g_b737Tex.adfVorBackup) {
+            bQuad(757, 908, 861, 1013, 0.05f, 0.06f, 0.08f);
+            bCircle(809.0f, 960.5f, 42.0f, 0.85f, 0.86f, 0.88f);
+        }
+        bDialNeedle(809.0f, 960.5f, 34.0f, (tel.headingDeg * kPi / 180.0f), 0.25f, 0.95f, 0.35f);
+
+        // Flush B737 vector sheet
+        g_ctx->IASetInputLayout(g_vc2dLayout);
+        g_ctx->VSSetShader(g_vc2dVs, nullptr, 0);
+        g_ctx->PSSetShader(g_vc2dPs, nullptr, 0);
+        UINT stride2d = sizeof(Vc2dVert), off2d = 0;
+        if (!tris.empty()) {
+            size_t off = 0;
+            while (off < tris.size()) {
+                size_t cnt = tris.size() - off;
+                if (cnt > 16000) cnt = 16000;
+                D3D11_MAPPED_SUBRESOURCE m = {};
+                if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    memcpy(m.pData, tris.data() + off, cnt * sizeof(Vc2dVert));
+                    g_ctx->Unmap(g_vc2dVb, 0);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &stride2d, &off2d);
+                    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    g_ctx->Draw(static_cast<UINT>(cnt), 0);
+                }
+                off += cnt;
+            }
+        }
+        if (!lines.empty()) {
+            size_t off = 0;
+            while (off < lines.size()) {
+                size_t cnt = lines.size() - off;
+                if (cnt > 16000) cnt = 16000;
+                D3D11_MAPPED_SUBRESOURCE m = {};
+                if (SUCCEEDED(g_ctx->Map(g_vc2dVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    memcpy(m.pData, lines.data() + off, cnt * sizeof(Vc2dVert));
+                    g_ctx->Unmap(g_vc2dVb, 0);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vc2dVb, &stride2d, &off2d);
+                    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+                    g_ctx->Draw(static_cast<UINT>(cnt), 0);
+                }
+                off += cnt;
+            }
+        }
+    };
+
+    if (g_vcKind == VC_KIND_B737) {
+        renderB737Sheet(g_vcB737Rtv);
+    } else if (g_vcKind == VC_KIND_KINGAIR) {
         renderKingAirSheet(g_vcRtv1, 1);
         renderKingAirSheet(g_vcRtv2, 2);
         renderKingAirSheet(g_vcRtv3, 3);
@@ -5202,7 +5788,14 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
             uint32_t anibBytes = 0;
             const uint8_t* lodtPtr = nullptr;
             uint32_t lodtBytes = 0;
-            struct MateInfo { int32_t tidx; float r, g, b, a; };
+            struct MateInfo {
+                int32_t  tidx;
+                float    r, g, b, a;
+                uint32_t srcBlend;
+                uint32_t dstBlend;
+                uint32_t matFlags;
+                float    finalAlpha;
+            };
             std::vector<MateInfo> mates;
 
             struct RawVert { float x, y, z, nx, ny, nz, u, v; };
@@ -5228,6 +5821,7 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 else if (_stricmp(nm, "$KINGAIR_2") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv2; }
                                 else if (_stricmp(nm, "$KINGAIR_3") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv3; }
                                 else if (_stricmp(nm, "$KINGAIR_4") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv4; }
+                                else if (_stricmp(nm, "$737_1") == 0) { g_vcKind = VC_KIND_B737; vcSrv = g_vcB737Srv; }
                                 else vcSrv = nullptr;
                                 if (vcSrv) vcSrv->AddRef();
                                 outSrvs.push_back(vcSrv);
@@ -5244,11 +5838,18 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                     }
                 } else if (memcmp(&data[p2], "MATE", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
                     uint32_t mc = scsz / 120;
-                    mates.resize(mc, {-1, 1.0f, 1.0f, 1.0f, 1.0f});
+                    mates.resize(mc, {-1, 1.0f, 1.0f, 1.0f, 1.0f, 2u, 1u, 0u, 1.0f});
                     for (uint32_t mi = 0; mi < mc; ++mi) {
                         const uint8_t* mb = &data[p2 + 8 + mi * 120];
+                        memcpy(&mates[mi].matFlags, mb + 0, 4);
                         memcpy(&mates[mi].tidx, mb + 8, 4);
                         memcpy(&mates[mi].r, mb + 36, 16);
+                        memcpy(&mates[mi].srcBlend, mb + 100, 4);
+                        memcpy(&mates[mi].dstBlend, mb + 104, 4);
+                        float fa = 1.0f;
+                        memcpy(&fa, mb + 116, 4);
+                        if (!(fa >= 0.0f && fa <= 1.0f)) fa = 1.0f;
+                        mates[mi].finalAlpha = fa;
                     }
                 } else if (memcmp(&data[p2], "INDE", 4) == 0 && p2 + 8 + scsz <= mdldEnd) {
                     indePtr = &data[p2 + 8];
@@ -5525,32 +6126,71 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 ID3D11ShaderResourceView* partSrv = nullptr;
                                 ID3D11ShaderResourceView* partLmSrv = nullptr;
                                 float cr = 0.96f, cg = 0.96f, cb = 0.96f, ca = 1.0f;
-                                bool partAlpha = false;
-                                bool partClip  = false;
+                                bool partAlpha    = false;
+                                bool partClip     = false;
+                                bool partAdditive = false;
                                 if (mateIdx < mates.size()) {
                                     const auto& mi = mates[mateIdx];
+                                    std::string upperTex;
                                     if (mi.tidx >= 0 && static_cast<size_t>(mi.tidx) < outSrvs.size()) {
                                         partSrv = outSrvs[static_cast<size_t>(mi.tidx)];
                                     }
-                                    if (mi.a > 0.01f && mi.a < 0.99f) {
-                                        // Tinted translucent glass (e.g. C172 windshield & windows)
-                                        cr = (mi.r * 1.25f > 0.14f) ? mi.r * 1.25f : 0.14f;
-                                        cg = (mi.g * 1.25f > 0.20f) ? mi.g * 1.25f : 0.20f;
-                                        cb = (mi.b * 1.25f > 0.24f) ? mi.b * 1.25f : 0.24f;
-                                        ca = mi.a * 0.55f;
-                                        partAlpha = true;
-                                    } else if (!isStaticScenery && (mi.tidx == 5 || mi.tidx == 8)) {
-                                        partAlpha = true;
+                                    if (mi.tidx >= 0 && static_cast<size_t>(mi.tidx) < texNames.size()) {
+                                        upperTex = texNames[static_cast<size_t>(mi.tidx)];
+                                        for (char& ch : upperTex) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
                                     }
-                                    if (isStaticScenery && mi.tidx >= 0 && static_cast<size_t>(mi.tidx) < texNames.size()) {
-                                        std::string upperNm = texNames[static_cast<size_t>(mi.tidx)];
-                                        for (char& ch : upperNm) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
-                                        if (upperNm.find("_ALPHA") != std::string::npos || upperNm.find("FENCE") != std::string::npos) {
+                                    // True FSX MDLX blend state: 5/6 (SRCALPHA/INVSRCALPHA), 5/4 (SRCALPHA/INVSRCCOLOR), 2/2 or 5/2 = ADDITIVE
+                                    const bool hasSrcAlphaBlend = (mi.srcBlend == 5u && (mi.dstBlend == 6u || mi.dstBlend == 4u));
+                                    const bool hasAdditiveBlend = ((mi.srcBlend == 2u && mi.dstBlend == 2u) || (mi.srcBlend == 5u && mi.dstBlend == 2u));
+                                    const float effAlpha = mi.a * mi.finalAlpha;
+                                    const bool isPropOrDecal = (upperTex.find("PROP") != std::string::npos ||
+                                                                upperTex.find("ROTOR") != std::string::npos ||
+                                                                upperTex.find("DECAL") != std::string::npos ||
+                                                                upperTex.find("NNUMBER") != std::string::npos);
+                                    const bool isReflectionTex = (upperTex.find("REFLECT") != std::string::npos);
+                                    if (!isStaticScenery && hasAdditiveBlend) {
+                                        partAlpha = true;
+                                        partAdditive = true;
+                                        cr = 1.0f; cg = 1.0f; cb = 1.0f; ca = 1.0f;
+                                    } else if (!isStaticScenery && (hasSrcAlphaBlend || isPropOrDecal || isReflectionTex || (effAlpha > 0.01f && effAlpha < 0.99f))) {
+                                        partAlpha = true;
+                                        if (isReflectionTex) {
+                                            // Keep FSX *_REFLECTION.DDS glass reflection overlays barely visible
+                                            // (many aircraft author diff.a * finalAlpha <= 0.015 which would hide them)
+                                            cr = 1.0f; cg = 1.0f; cb = 1.0f;
+                                            float reflA = effAlpha * 0.45f;
+                                            if (reflA < 0.045f) reflA = 0.045f;
+                                            if (reflA > 0.085f) reflA = 0.085f;
+                                            ca = reflA;
+                                        } else if (effAlpha <= 0.015f) {
+                                            // Fully transparent helper/proxy material (e.g. King Air m0)
+                                            ca = 0.0f;
+                                        } else if (isPropOrDecal) {
+                                            // Keep true neutral color so prop blur discs & registration decals render cleanly
+                                            cr = 1.0f; cg = 1.0f; cb = 1.0f;
+                                            ca = effAlpha;
+                                        } else if (effAlpha < 0.99f) {
+                                            // Tinted translucent aircraft glass (exterior & VC canopy/HUD using diffuse.a * finalAlpha)
+                                            cr = (mi.r * 1.25f > 0.14f) ? mi.r * 1.25f : 0.14f;
+                                            cg = (mi.g * 1.25f > 0.20f) ? mi.g * 1.25f : 0.20f;
+                                            cb = (mi.b * 1.25f > 0.24f) ? mi.b * 1.25f : 0.24f;
+                                            ca = effAlpha * 0.55f;
+                                        } else {
+                                            // Texture-driven alpha (e.g. PROP_C172.DDS, transparent cut-outs)
+                                            cr = 1.0f; cg = 1.0f; cb = 1.0f;
+                                            ca = 1.0f;
+                                        }
+                                    } else if (isStaticScenery && (hasSrcAlphaBlend || (effAlpha > 0.01f && effAlpha < 0.99f))) {
+                                        partAlpha = true;
+                                        cr = mi.r; cg = mi.g; cb = mi.b; ca = effAlpha;
+                                    }
+                                    if (isStaticScenery && !upperTex.empty()) {
+                                        if (upperTex.find("_ALPHA") != std::string::npos || upperTex.find("FENCE") != std::string::npos) {
                                             partClip = true;
                                         }
                                         const std::string& origNm = texNames[static_cast<size_t>(mi.tidx)];
                                         size_t dotPos = origNm.find_last_of('.');
-                                        if (dotPos != std::string::npos && upperNm.find("_LM") == std::string::npos) {
+                                        if (dotPos != std::string::npos && upperTex.find("_LM") == std::string::npos) {
                                             std::string lmNm = origNm.substr(0, dotPos) + "_LM" + origNm.substr(dotPos);
                                             partLmSrv = load_scenery_tex_cached(lmNm.c_str(), texDir.c_str());
                                             if (!partLmSrv) {
@@ -5609,7 +6249,7 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 if (addedIdx > 0) {
                                     VisCond vcond = (!isStaticScenery && nodeIdx < outScen.size()) ? outScen[nodeIdx].vis : VIS_ALWAYS;
                                     if (vcond == VIS_PROP_BLUR || vcond == VIS_PROP_SLOW) partAlpha = true;
-                                    newBatches.push_back({startIdx, addedIdx, partSrv, isStaticScenery ? 0u : nodeIdx, vcond, partAlpha, partClip, partLmSrv});
+                                    newBatches.push_back({startIdx, addedIdx, partSrv, isStaticScenery ? 0u : nodeIdx, vcond, partAlpha, partClip, partLmSrv, partAdditive});
                                 }
                             }
                         }
@@ -5650,6 +6290,158 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
     return static_cast<int>(*outIdxCount / 3);
 }
 
+static bool parse_fsx_fx_file(const char* fxBaseName, FsxFxDef& out) {
+    out = {};
+    if (!fxBaseName || !*fxBaseName) return false;
+    std::string clean(fxBaseName);
+    size_t comma = clean.find(',');
+    if (comma != std::string::npos) clean = clean.substr(0, comma);
+    while (!clean.empty() && isspace(static_cast<unsigned char>(clean.back()))) clean.pop_back();
+    while (!clean.empty() && isspace(static_cast<unsigned char>(clean.front()))) clean.erase(clean.begin());
+    if (clean.empty()) return false;
+    if (clean.size() < 3 || _stricmp(clean.c_str() + clean.size() - 3, ".fx") != 0) clean += ".fx";
+
+    char fxPath[MAX_PATH] = {};
+    _snprintf_s(fxPath, sizeof(fxPath), _TRUNCATE, "%s\\Effects\\%s", get_fsx_root(), clean.c_str());
+    FILE* f = nullptr;
+    if (fopen_s(&f, fxPath, "r") != 0 || !f) return false;
+
+    char line[512];
+    std::string sec;
+    std::string texName;
+    bool gotEmitter0 = false, gotPart0 = false, gotAttr0 = false;
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\r' || *p == '\n' || *p == '\0' || *p == ';') continue;
+        if (*p == '[') {
+            char* end = strchr(p, ']');
+            if (end) sec.assign(p + 1, static_cast<size_t>(end - p - 1));
+            continue;
+        }
+        char* eq = strchr(p, '=');
+        if (!eq) continue;
+        std::string key(p, static_cast<size_t>(eq - p));
+        while (!key.empty() && isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+        const char* val = eq + 1;
+        while (*val == ' ' || *val == '\t') ++val;
+        if (_stricmp(sec.c_str(), "Emitter.0") == 0) {
+            gotEmitter0 = true;
+            if (_stricmp(key.c_str(), "Y Particle Velocity") == 0) {
+                float a = 0, b = 0;
+                if (sscanf_s(val, "%f , %f", &a, &b) >= 1) out.velY = (b > a) ? 0.5f * (a + b) : a;
+            } else if (_stricmp(key.c_str(), "Rate") == 0) {
+                float a = 0, b = 0;
+                if (sscanf_s(val, "%f , %f", &a, &b) >= 1) {
+                    int cnt = static_cast<int>((a + (b > a ? b : a)) * 0.08f);
+                    out.emitCount = (cnt < 4) ? 4 : (cnt > 24 ? 24 : cnt);
+                }
+            }
+        } else if (_stricmp(sec.c_str(), "Particle.0") == 0) {
+            gotPart0 = true;
+            if (_stricmp(key.c_str(), "Lifetime") == 0) {
+                float a = 1, b = 2;
+                if (sscanf_s(val, "%f , %f", &a, &b) >= 1) {
+                    out.lifeMin = (a > 0.1f) ? a : 0.1f;
+                    out.lifeMax = (b >= out.lifeMin) ? b : out.lifeMin;
+                }
+            } else if (_stricmp(key.c_str(), "X Scale") == 0) {
+                float a = 1, b = 1;
+                if (sscanf_s(val, "%f , %f", &a, &b) >= 1) out.scale0 = (a + (b > a ? b : a)) * 0.5f;
+            } else if (_stricmp(key.c_str(), "Fade In") == 0) {
+                float a = 0;
+                if (sscanf_s(val, "%f", &a) == 1) out.fadeIn = a;
+            } else if (_stricmp(key.c_str(), "Fade Out") == 0) {
+                float a = 0.5f;
+                if (sscanf_s(val, "%f", &a) == 1) out.fadeOut = a;
+            }
+        } else if (_stricmp(sec.c_str(), "ParticleAttributes.0") == 0) {
+            gotAttr0 = true;
+            if (_stricmp(key.c_str(), "Blend Mode") == 0) {
+                out.additive = (atoi(val) == 2);
+            } else if (_stricmp(key.c_str(), "Texture") == 0) {
+                texName = val;
+                while (!texName.empty() && isspace(static_cast<unsigned char>(texName.back()))) texName.pop_back();
+            } else if (_stricmp(key.c_str(), "Color Start") == 0) {
+                int r=255, g=255, b=255, a=180;
+                if (sscanf_s(val, "%d , %d , %d , %d", &r, &g, &b, &a) == 4) {
+                    out.r0 = r / 255.0f; out.g0 = g / 255.0f; out.b0 = b / 255.0f; out.a0 = a / 255.0f;
+                }
+            } else if (_stricmp(key.c_str(), "Color End") == 0) {
+                int r=255, g=255, b=255, a=0;
+                if (sscanf_s(val, "%d , %d , %d , %d", &r, &g, &b, &a) == 4) {
+                    out.r1 = r / 255.0f; out.g1 = g / 255.0f; out.b1 = b / 255.0f; out.a1 = a / 255.0f;
+                }
+            } else if (_stricmp(key.c_str(), "uv1") == 0) {
+                float u=0, v=0;
+                if (sscanf_s(val, "%f , %f", &u, &v) == 2) { out.u0 = u; out.v0 = v; }
+            } else if (_stricmp(key.c_str(), "uv2") == 0) {
+                float u=1, v=1;
+                if (sscanf_s(val, "%f , %f", &u, &v) == 2) { out.u1 = u; out.v1 = v; }
+            } else if (_stricmp(key.c_str(), "X Scale Goal") == 0) {
+                float g = 0;
+                if (sscanf_s(val, "%f", &g) == 1 && g > 0.01f) out.scale1 = g;
+            }
+        }
+    }
+    fclose(f);
+    if (!gotEmitter0 || !gotPart0 || !gotAttr0) return false;
+    if (out.scale1 < out.scale0) out.scale1 = out.scale0 * 1.5f;
+    if (!texName.empty()) {
+        std::string keyLow = texName;
+        for (char& ch : keyLow) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+        auto it = g_fxTexCache.find(keyLow);
+        if (it != g_fxTexCache.end()) {
+            out.srv = it->second;
+        } else {
+            char tPath[MAX_PATH] = {};
+            _snprintf_s(tPath, sizeof(tPath), _TRUNCATE, "%s\\Effects\\Texture\\%s", get_fsx_root(), texName.c_str());
+            ID3D11ShaderResourceView* srv = load_fsx_texture_srv(tPath);
+            g_fxTexCache[keyLow] = srv;
+            out.srv = srv;
+        }
+    }
+    out.loaded = (out.srv != nullptr);
+    return out.loaded;
+}
+
+static void load_aircraft_effects_cfg(const std::string& aircraftDir) {
+    g_fxTouchdown = {};
+    g_fxWater = {};
+    if (aircraftDir.empty()) return;
+    std::string cfgPath = aircraftDir + "aircraft.cfg";
+    FILE* f = nullptr;
+    if (fopen_s(&f, cfgPath.c_str(), "r") != 0 || !f) return;
+    char line[512];
+    bool inEffects = false;
+    std::string tdFx, waterFx;
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '\r' || *p == '\n' || *p == '\0' || *p == ';') continue;
+        if (*p == '[') {
+            char* end = strchr(p, ']');
+            if (end) {
+                std::string sec(p + 1, static_cast<size_t>(end - p - 1));
+                inEffects = (_stricmp(sec.c_str(), "EFFECTS") == 0);
+            }
+            continue;
+        }
+        if (!inEffects) continue;
+        char* eq = strchr(p, '=');
+        if (!eq) continue;
+        std::string key(p, static_cast<size_t>(eq - p));
+        while (!key.empty() && isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+        const char* val = eq + 1;
+        while (*val == ' ' || *val == '\t') ++val;
+        if (_stricmp(key.c_str(), "touchdown") == 0) tdFx = val;
+        else if (_stricmp(key.c_str(), "water") == 0) waterFx = val;
+    }
+    fclose(f);
+    if (!tdFx.empty()) parse_fsx_fx_file(tdFx.c_str(), g_fxTouchdown);
+    if (!waterFx.empty()) parse_fsx_fx_file(waterFx.c_str(), g_fxWater);
+}
+
 int __cdecl G3D_LoadAircraftMDL(const char* mdlPath) {
     if (!mdlPath) return -1;
     FILE* f = fopen(mdlPath, "rb");
@@ -5659,9 +6451,16 @@ int __cdecl G3D_LoadAircraftMDL(const char* mdlPath) {
     std::vector<uint8_t> data(static_cast<size_t>(fsize));
     fread(data.data(), 1, data.size(), f);
     fclose(f);
-    std::string mp(mdlPath), texDir;
+    std::string mp(mdlPath), acDir, texDir;
     size_t s1 = mp.find_last_of("\\/");
-    if (s1 != std::string::npos) { size_t s2 = mp.find_last_of("\\/", s1 - 1); if (s2 != std::string::npos) texDir = mp.substr(0, s2 + 1) + "texture\\"; }
+    if (s1 != std::string::npos) {
+        size_t s2 = mp.find_last_of("\\/", s1 - 1);
+        if (s2 != std::string::npos) {
+            acDir = mp.substr(0, s2 + 1);
+            texDir = acDir + "texture\\";
+        }
+    }
+    load_aircraft_effects_cfg(acDir);
     return load_mdl_from_buffer(data.data(), data.size(), texDir.c_str(), false,
                                 &g_mdlVb, &g_mdlIb, &g_mdlIdxCount, &g_mdlMinY,
                                 g_mdlSrvs, g_mdlBatches, g_mdlScen, g_mdlBaseTrans, g_mdlStreams, g_mdlNodeMats,
@@ -5785,6 +6584,7 @@ int __cdecl G3D_RaycastCockpit(int mouseX, int mouseY, int winW, int winH,
         int act = 0;
         if (b.srv == g_vcSrv1 && g_vcSrv1 != nullptr) act = 1;
         else if (b.srv == g_vcSrv2 && g_vcSrv2 != nullptr) act = 2;
+        else if (b.srv == g_vcB737Srv && g_vcB737Srv != nullptr) act = 3;
         else if (b.nodeIdx < g_vcScen.size()) {
             int16_t sid = g_vcScen[b.nodeIdx].streamId;
             if (sid >= 0 && static_cast<size_t>(sid) < g_vcStreams.size()) {
@@ -5947,8 +6747,8 @@ int __cdecl G3D_RenderFrame(void) {
     float visM = static_cast<float>(skyState.visibilityMeters);
     if (visM < 4000.0f) visM = 4000.0f;
     if (visM > 18500.0f) visM = 18500.0f;
-    float fogStart = visM * 0.40f;
-    float fogRange = visM * 0.56f;
+    float fogStart = visM * 0.36f;
+    float fogRange = visM * 0.54f;
 
     float sunY = static_cast<float>(skyState.sunDirY);
     float dayT = (sunY + 0.12f) / 0.37f;
@@ -5994,6 +6794,17 @@ int __cdecl G3D_RenderFrame(void) {
     if (g_clampSamp) g_ctx->PSSetSamplers(1, 1, &g_clampSamp);
     ID3D11ShaderResourceView* waterSrvs[7] = {g_waterTexSrv, g_waterTex2Srv, g_waterTex3Srv, g_waterDetSrv, g_waterCapSrv, g_waterMaskSrv, g_detTexSrv};
     g_ctx->PSSetShaderResources(4, 7, waterSrvs);
+
+    // Clear render target to current atmospheric horizon/fog color so pixels past terrain mesh never show a dark navy band
+    {
+        ID3D11RenderTargetView* curRtv = nullptr;
+        g_ctx->OMGetRenderTargets(1, &curRtv, nullptr);
+        if (curRtv) {
+            const float bgCol[4] = {fogR, fogG, fogB, 1.0f};
+            g_ctx->ClearRenderTargetView(curRtv, bgCol);
+            curRtv->Release();
+        }
+    }
 
     // Bucket 0a: Sky Dome (sun disc, Rayleigh horizon gradient, FSX sky texture)
     if (g_skyVb && g_skyVertCount > 0) {
@@ -6599,7 +7410,10 @@ int __cdecl G3D_RenderFrame(void) {
         if (!g_mdlBatches.empty()) {
             for (int pass = 0; pass < 2; ++pass) {
                 bool wantAlphaPass = (pass == 1);
-                if (wantAlphaPass) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                if (wantAlphaPass) {
+                    if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                    if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+                }
                 for (const auto& b : g_mdlBatches) {
                     if (b.isAlpha != wantAlphaPass) continue;
                     bool show = true;
@@ -6613,16 +7427,24 @@ int __cdecl G3D_RenderFrame(void) {
                     default: break;
                     }
                     if (!show) continue;
+                    if (wantAlphaPass) {
+                        ID3D11BlendState* bs = (b.isAdditive && g_bsAdditive) ? g_bsAdditive : g_bsAlpha;
+                        if (bs) g_ctx->OMSetBlendState(bs, nullptr, 0xffffffff);
+                    }
                     XMMATRIX nm = (b.nodeIdx < g_mdlNodeMats.size()) ? g_mdlNodeMats[b.nodeIdx] : XMMatrixIdentity();
                     XMMATRIX mw = nm * mdlDrawWorld;
                     XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mw * view * proj));
                     XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(mw));
-                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                    // texFlags.y = -1.0f disables terrain waterMask shader on aircraft glass & blue liveries
+                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, -1.0f, 0.0f, 0.0f);
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                     if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
                     g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
                 }
-                if (wantAlphaPass) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                if (wantAlphaPass) {
+                    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                    if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+                }
             }
             XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
         } else {
@@ -6683,6 +7505,124 @@ int __cdecl G3D_RenderFrame(void) {
                             g_ctx->Draw(static_cast<UINT>(sv.size()), 0);
                             g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
                             g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Authentic FSX Effects\*.fx particles declared in this aircraft's own aircraft.cfg [EFFECTS] section
+        if (g_pVfxEmit && g_pVfxTick && g_pVfxCount && g_pVfxGet && (g_fxTouchdown.loaded || g_fxWater.loaded)) {
+            double dtVfx = (g_vfxLastTime >= 0.0) ? (g_worldTimeSec - g_vfxLastTime) : 0.0;
+            g_vfxLastTime = g_worldTimeSec;
+            if (dtVfx > 0.0 && dtVfx < 0.5) {
+                float hdgRad = g_mdlHeading * kDegToRad;
+                float fwdX = sinf(hdgRad), fwdZ = cosf(hdgRad);
+                float rgtX = cosf(hdgRad), rgtZ = -sinf(hdgRad);
+                float spanOff = (std::max)(1.6f, g_mdlRadius * 0.28f);
+                float aftOff  = (std::max)(2.2f, g_mdlRadius * 0.45f);
+                float agl = mdlDrawY - groundH;
+
+                // 1. aircraft.cfg [EFFECTS] touchdown=... (air -> ground transition)
+                if (g_fxTouchdown.loaded && !g_vfxWasOnGround && g_animOnGround && g_animSpeedKts > 18.0) {
+                    int perSide = (std::max)(2, g_fxTouchdown.emitCount / 2);
+                    double life = 0.5 * (g_fxTouchdown.lifeMin + g_fxTouchdown.lifeMax);
+                    g_pVfxEmit(0, g_mdlX - rgtX * spanOff - fwdX * 0.5, groundH + 0.35, g_mdlZ - rgtZ * spanOff - fwdZ * 0.5,
+                               0.0, g_fxTouchdown.velY, 0.0, perSide, 1.0, life, g_fxTouchdown.scale0, g_fxTouchdown.scale1);
+                    g_pVfxEmit(0, g_mdlX + rgtX * spanOff - fwdX * 0.5, groundH + 0.35, g_mdlZ + rgtZ * spanOff - fwdZ * 0.5,
+                               0.0, g_fxTouchdown.velY, 0.0, perSide, 1.0, life, g_fxTouchdown.scale0, g_fxTouchdown.scale1);
+                }
+                g_vfxWasOnGround = g_animOnGround;
+
+                // 2. aircraft.cfg [EFFECTS] water=... (low over CVX water)
+                if (g_fxWater.loaded && agl < 14.0f && g_animSpeedKts > 18.0 && g_pTerrIsWater && (g_worldTimeSec - g_vfxLastSpray) >= 0.07) {
+                    double mPerDegLon = 111320.0 * cos(g_originLat * kDegToRad);
+                    if (mPerDegLon < 1000.0) mPerDegLon = 1000.0;
+                    double acLat = g_originLat + static_cast<double>(g_mdlZ) / 111130.55;
+                    double acLon = g_originLon + static_cast<double>(g_mdlX) / mPerDegLon;
+                    if (g_pTerrIsWater(acLat, acLon)) {
+                        g_vfxLastSpray = g_worldTimeSec;
+                        double life = 0.5 * (g_fxWater.lifeMin + g_fxWater.lifeMax);
+                        g_pVfxEmit(3, g_mdlX - rgtX * (spanOff * 0.8) - fwdX * aftOff, groundH + 0.5, g_mdlZ - rgtZ * (spanOff * 0.8) - fwdZ * aftOff,
+                                   -fwdX * 3.0, g_fxWater.velY, -fwdZ * 3.0, 2, 1.4, life, g_fxWater.scale0, g_fxWater.scale1);
+                        g_pVfxEmit(3, g_mdlX + rgtX * (spanOff * 0.8) - fwdX * aftOff, groundH + 0.5, g_mdlZ + rgtZ * (spanOff * 0.8) - fwdZ * aftOff,
+                                   -fwdX * 3.0, g_fxWater.velY, -fwdZ * 3.0, 2, 1.4, life, g_fxWater.scale0, g_fxWater.scale1);
+                    }
+                }
+
+                g_pVfxTick(dtVfx);
+            }
+
+            int vfxCount = g_pVfxCount();
+            if (vfxCount > 0) {
+                constexpr int kMaxVfxDraw = 1024;
+                if (vfxCount > kMaxVfxDraw) vfxCount = kMaxVfxDraw;
+                if (!g_vfxVb) {
+                    D3D11_BUFFER_DESC vbd = {};
+                    vbd.ByteWidth = static_cast<UINT>(kMaxVfxDraw * 6 * sizeof(VertexPosColor));
+                    vbd.Usage = D3D11_USAGE_DYNAMIC;
+                    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                    vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                    g_dev->CreateBuffer(&vbd, nullptr, &g_vfxVb);
+                }
+                if (g_vfxVb) {
+                    XMFLOAT3 eyeP = {};
+                    XMStoreFloat3(&eyeP, eye);
+                    // Draw touchdown and water batches with their exact FSX Effects\Texture\fx_*.bmp textures & UV rects
+                    for (int kind = 0; kind < 2; ++kind) {
+                        const int wantType = (kind == 0) ? 0 : 3;
+                        const FsxFxDef& fx = (kind == 0) ? g_fxTouchdown : g_fxWater;
+                        if (!fx.loaded || !fx.srv) continue;
+                        std::vector<VertexPosColor> pVerts;
+                        pVerts.reserve(static_cast<size_t>(vfxCount) * 6);
+                        for (int pi = 0; pi < vfxCount; ++pi) {
+                            FSX_VfxState vs = {};
+                            if (g_pVfxGet(pi, &vs) != 0 || vs.type != wantType || vs.alpha < 0.01) continue;
+                            float px = static_cast<float>(vs.x);
+                            float py = static_cast<float>(vs.y);
+                            float pz = static_cast<float>(vs.z);
+                            float vx = px - eyeP.x, vy = py - eyeP.y, vz = pz - eyeP.z;
+                            float d = sqrtf(vx * vx + vy * vy + vz * vz);
+                            if (d < 0.5f || d > 18000.0f) continue;
+                            float invD = 1.0f / d;
+                            float fxD = vx * invD, fyD = vy * invD, fzD = vz * invD;
+                            float rx = fzD, rz = -fxD;
+                            float rlen = sqrtf(rx * rx + rz * rz);
+                            if (rlen < 1e-4f) { rx = 1.0f; rz = 0.0f; rlen = 1.0f; }
+                            rx /= rlen; rz /= rlen;
+                            float ux = fyD * rz, uy = fzD * rx - fxD * rz, uz = -fyD * rx;
+                            float h = static_cast<float>(vs.size) * 0.5f;
+                            float tLife = 1.0f - static_cast<float>(vs.alpha / 0.62);
+                            if (tLife < 0.0f) tLife = 0.0f; else if (tLife > 1.0f) tLife = 1.0f;
+                            float cr = fx.r0 + (fx.r1 - fx.r0) * tLife;
+                            float cg = fx.g0 + (fx.g1 - fx.g0) * tLife;
+                            float cb = fx.b0 + (fx.b1 - fx.b0) * tLife;
+                            float ca = (fx.a0 + (fx.a1 - fx.a0) * tLife) * static_cast<float>(vs.alpha / 0.62);
+                            VertexPosColor v0 = {px - rx * h - ux * h, py - uy * h, pz - rz * h - uz * h, cr, cg, cb, ca, fx.u0, fx.v1};
+                            VertexPosColor v1 = {px + rx * h - ux * h, py - uy * h, pz + rz * h - uz * h, cr, cg, cb, ca, fx.u1, fx.v1};
+                            VertexPosColor v2 = {px + rx * h + ux * h, py + uy * h, pz + rz * h + uz * h, cr, cg, cb, ca, fx.u1, fx.v0};
+                            VertexPosColor v3 = {px - rx * h + ux * h, py + uy * h, pz - rz * h + uz * h, cr, cg, cb, ca, fx.u0, fx.v0};
+                            pVerts.push_back(v0); pVerts.push_back(v1); pVerts.push_back(v2);
+                            pVerts.push_back(v0); pVerts.push_back(v2); pVerts.push_back(v3);
+                        }
+                        D3D11_MAPPED_SUBRESOURCE vMap = {};
+                        if (!pVerts.empty() && SUCCEEDED(g_ctx->Map(g_vfxVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &vMap))) {
+                            memcpy(vMap.pData, pVerts.data(), pVerts.size() * sizeof(VertexPosColor));
+                            g_ctx->Unmap(g_vfxVb, 0);
+                            XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+                            XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+                            fc.texFlags = XMFLOAT4(1.0f, -1.0f, 0.0f, 8.0f);
+                            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                            g_ctx->PSSetShaderResources(0, 1, &fx.srv);
+                            if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
+                            if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+                            ID3D11BlendState* bs = (fx.additive && g_bsAdditive) ? g_bsAdditive : g_bsAlpha;
+                            if (bs) g_ctx->OMSetBlendState(bs, nullptr, 0xffffffff);
+                            g_ctx->IASetVertexBuffers(0, 1, &g_vfxVb, &stride, &offset);
+                            g_ctx->Draw(static_cast<UINT>(pVerts.size()), 0);
+                            g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                            if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+                            ++g_bucketDraws[BUCKET_ALPHA];
                         }
                     }
                 }
@@ -7226,7 +8166,10 @@ int __cdecl G3D_RenderFrame(void) {
         if (!g_vcBatches.empty()) {
             for (int pass = 0; pass < 2; ++pass) {
                 bool wantAlphaPass = (pass == 1);
-                if (wantAlphaPass) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                if (wantAlphaPass) {
+                    if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                    if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+                }
                 for (const auto& b : g_vcBatches) {
                     if (b.isAlpha != wantAlphaPass) continue;
                     bool show = true;
@@ -7238,16 +8181,24 @@ int __cdecl G3D_RenderFrame(void) {
                     default: break;
                     }
                     if (!show) continue;
+                    if (wantAlphaPass) {
+                        ID3D11BlendState* bs = (b.isAdditive && g_bsAdditive) ? g_bsAdditive : g_bsAlpha;
+                        if (bs) g_ctx->OMSetBlendState(bs, nullptr, 0xffffffff);
+                    }
                     XMMATRIX nm = (b.nodeIdx < g_vcNodeMats.size()) ? g_vcNodeMats[b.nodeIdx] : XMMatrixIdentity();
                     XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(nm * mdlRotOnly * viewVc * projVc));
                     XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(nm * mdlRotOnly));
                     fc.fogColor.w = 1e9f;
-                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                    // texFlags.y = -1.0f disables terrain waterMask shader on VC glass & blue gauges
+                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, -1.0f, 0.0f, 0.0f);
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                     if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
                     g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
                 }
-                if (wantAlphaPass) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                if (wantAlphaPass) {
+                    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                    if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+                }
             }
         }
         ++g_bucketDraws[BUCKET_OPAQUE];

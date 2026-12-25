@@ -810,15 +810,21 @@ void convert_gauges_for_aircraft(const AircraftSpec& s, const fs::path& fsxRoot,
 
 std::string find_official_jsbsim_model(const std::string& id) {
     if (id.find("b737") != std::string::npos) return "737";
+    if (id.find("crj") != std::string::npos || id.find("md_83") != std::string::npos) return "fokker100";
     if (id.find("a321") != std::string::npos || id.find("a320") != std::string::npos) return "A320";
     if (id.find("b747") != std::string::npos) return "B747";
     if (id.find("lear45") != std::string::npos) return "global5000";
-    if (id.find("fa_18") != std::string::npos || id.find("f18") != std::string::npos) return "f16";
+    if (id.find("fa_18") != std::string::npos || id.find("f18") != std::string::npos) return "f15";
     if (id.find("p51") != std::string::npos) return "p51d";
     if (id.find("baron") != std::string::npos) return "c310";
-    if (id.find("king_air") != std::string::npos || id.find("dash8") != std::string::npos || id.find("dc3") != std::string::npos) return "DHC6";
+    if (id.find("dash8") != std::string::npos) return "fokker50";
+    if (id.find("king_air") != std::string::npos || id.find("dc3") != std::string::npos) return "DHC6";
+    if (id.find("goose") != std::string::npos) return "Short_S23";
+    if (id.find("extra") != std::string::npos) return "pc7";
+    if (id.find("mooney") != std::string::npos || id.find("c208") != std::string::npos ||
+        id.find("beaver") != std::string::npos || id.find("maule") != std::string::npos) return "c182";
     if (id.find("pa28") != std::string::npos) return "pa28";
-    if (id.find("j3cub") != std::string::npos) return "J3Cub";
+    if (id.find("j3cub") != std::string::npos || id.find("aircreation") != std::string::npos) return "J3Cub";
     if (id.find("dg808") != std::string::npos) return "sgs233";
     if (id == "c172") return "c172r";
     return "";

@@ -162,17 +162,21 @@ const char* map_cfg_to_jsbsim_model(const char* cfgPath, int isJet, int isGlider
         }
     }
     if (isHelo || strstr(low, "bell") || strstr(low, "206") || strstr(low, "eh101") || strstr(low, "r22") || strstr(low, "ah1")) return "ah1s";
-    if (strstr(low, "b737") || strstr(low, "md_83") || strstr(low, "crj")) return "737";
+    if (strstr(low, "b737")) return "737";
+    if (strstr(low, "crj") || strstr(low, "md_83")) return "fokker100";
     if (strstr(low, "a321") || strstr(low, "a320")) return "A320";
     if (strstr(low, "b747") || strstr(low, "747")) return "B747";
     if (strstr(low, "lear45")) return "global5000";
-    if (strstr(low, "fa-18") || strstr(low, "f18")) return "f16";
+    if (strstr(low, "fa-18") || strstr(low, "f18")) return "f15";
     if (strstr(low, "p51")) return "p51d";
     if (strstr(low, "baron")) return "c310";
-    if (strstr(low, "king_air") || strstr(low, "dash8") || strstr(low, "dc3")) return "DHC6";
-    if (strstr(low, "mooney") || strstr(low, "c208") || strstr(low, "extra")) return "c182";
+    if (strstr(low, "dash8")) return "fokker50";
+    if (strstr(low, "king_air") || strstr(low, "dc3")) return "DHC6";
+    if (strstr(low, "goose")) return "Short_S23";
+    if (strstr(low, "extra")) return "pc7";
+    if (strstr(low, "mooney") || strstr(low, "c208") || strstr(low, "beaver") || strstr(low, "maule")) return "c182";
     if (strstr(low, "pa28")) return "pa28";
-    if (strstr(low, "j3cub") || strstr(low, "maule") || strstr(low, "beaver")) return "J3Cub";
+    if (strstr(low, "j3cub") || strstr(low, "aircreation")) return "J3Cub";
     if (strstr(low, "dg808") || isGlider) return "sgs233";
     if (isJet) return (engineCount >= 4) ? "B747" : "737";
     if (engineCount >= 2) return "c310";
