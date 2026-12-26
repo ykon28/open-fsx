@@ -545,7 +545,7 @@ public:
         m_context->OMSetRenderTargets(1, &targetRtv, m_dsv);
         m_context->ClearRenderTargetView(targetRtv, color);
         if (m_dsv) {
-            m_context->ClearDepthStencilView(m_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+            m_context->ClearDepthStencilView(m_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
         }
         D3D11_VIEWPORT vp = {0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f};
         m_context->RSSetViewports(1, &vp);
@@ -2485,7 +2485,7 @@ private:
         depthDesc.Height = height;
         depthDesc.MipLevels = 1;
         depthDesc.ArraySize = 1;
-        depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        depthDesc.Format = DXGI_FORMAT_D32_FLOAT;
         depthDesc.SampleDesc.Count = m_ssaaRtv ? 4 : 1;
         depthDesc.SampleDesc.Quality = 0;
         depthDesc.Usage = D3D11_USAGE_DEFAULT;
@@ -2494,7 +2494,7 @@ private:
         hr = m_device->CreateTexture2D(&depthDesc, nullptr, &m_depthTex);
         if (SUCCEEDED(hr) && m_depthTex) {
             D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-            dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
             dsvDesc.ViewDimension = m_ssaaRtv ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
             m_device->CreateDepthStencilView(m_depthTex, &dsvDesc, &m_dsv);
         }

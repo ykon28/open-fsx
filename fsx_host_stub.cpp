@@ -7,6 +7,7 @@
 #include "fsx_multi_gauge.h"
 #include "fsx_glass_avionics.h"
 #include "fsx_living_world.h"
+#include "AFDSController.hpp"
 #include "fsx_traffic_engine.h"
 #include <windows.h>
 #include <shlobj.h>
@@ -1754,7 +1755,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     int com1Khz = 118500, com1StbyKhz = 122100, nav1Khz = 110300, nav1StbyKhz = 112700, adfKhz = 350, xpdrCode = 1200;
     int apMaster = 0, apHdgHold = 1, apNavHold = 0, apAprHold = 0, apAltHold = 1, navGpsMode = 0;
     int apAtArm = 0, apSpdHold = 0, apFdActive = 1;
-    float apAltTargetFt = 2500.0f, apSpdTargetKts = 250.0f, apVsTargetFpm = 0.0f;
+    float apAltTargetFt = 2500.0f, afdsHeldAltFt = 2500.0f, apSpdTargetKts = 250.0f, apVsTargetFpm = 0.0f;
+    double apOutElev = 0.0, apOutAil = 0.0;
+    bool   apServosActive = false;
+    openfsx::afds::AFDSController afdsCtrl;
+    afdsCtrl.setFlightDirector(true);
+    afdsCtrl.adjustAltitude(static_cast<int>(apAltTargetFt) - afdsCtrl.mcp().altitudeFt);
     bool showGps = false;
     bool showGlassAvionics = false;
     bool glassKeyWasDown = false;
@@ -2450,25 +2456,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             bool zd = ((GetAsyncKeyState('Z') & 0x8000) != 0) && !ctrlHeld;
             if (zd && !zWas) {
                 apMaster = !apMaster;
-                if (apMaster && apAltHold && bridge.haveState) {
-                    apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                // CMD only gates servo application; snapshot held altitude only if ALT HLD was already armed with no snapshot
+                if (apMaster && apAltHold && afdsHeldAltFt <= 0.0f && bridge.haveState) {
+                    afdsHeldAltFt = static_cast<float>(bridge.state.altMeters * 3.28084);
                 }
             }
             zWas = zd;
             bool ahd = ((GetAsyncKeyState('H') & 0x8000) != 0) && ctrlHeld;
-            if (ahd && !apHdgWas) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } }
+            if (ahd && !apHdgWas && (apFdActive || apMaster)) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } }
             apHdgWas = ahd;
             bool and_ = ((GetAsyncKeyState('N') & 0x8000) != 0) && ctrlHeld;
-            if (and_ && !apNavWas) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } }
+            if (and_ && !apNavWas && (apFdActive || apMaster)) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } }
             apNavWas = and_;
             bool apd = ((GetAsyncKeyState('A') & 0x8000) != 0) && ctrlHeld;
-            if (apd && !apAprWas) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; } }
+            if (apd && !apAprWas && (apFdActive || apMaster)) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; } }
             apAprWas = apd;
             bool azd = ((GetAsyncKeyState('Z') & 0x8000) != 0) && ctrlHeld;
-            if (azd && !apAltWas) {
+            if (azd && !apAltWas && (apFdActive || apMaster)) {
                 apAltHold = !apAltHold;
                 if (apAltHold && bridge.haveState) {
-                    apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                    const double curAlt = bridge.state.altMeters * 3.28084;
+                    afdsHeldAltFt = (fabs(static_cast<double>(apAltTargetFt) - curAlt) > 200.0)
+                                  ? apAltTargetFt : static_cast<float>(curAlt);
                 }
             }
             apAltWas = azd;
@@ -2622,12 +2631,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     xpdrCode = (xpdrCode + ((px >= 579.0f) ? 1 : 7776)) % 7778;
                 } else if (px >= 519.0f && px <= 640.0f && py >= 377.0f && py <= 412.0f) {
                     if (px < 537.0f) { apMaster = !apMaster; }
-                    else if (px < 554.0f) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } }
-                    else if (px < 570.0f) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } }
-                    else if (px < 586.0f) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; } }
+                    else if (px < 554.0f) { if (apFdActive) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } } }
+                    else if (px < 570.0f) { if (apFdActive) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } } }
+                    else if (px < 586.0f) { if (apFdActive) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; } } }
                     else if (px < 604.0f) {
-                        apAltHold = !apAltHold;
-                        if (apAltHold && bridge.haveState) apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                        if (apFdActive) {
+                            apAltHold = !apAltHold;
+                            if (apAltHold && bridge.haveState) afdsHeldAltFt = static_cast<float>(bridge.state.altMeters * 3.28084);
+                        }
                     } else {
                         apAltTargetFt += (px >= 622.0f) ? 100.0f : -100.0f;
                         if (apAltTargetFt < 500.0f) apAltTargetFt = 500.0f;
@@ -2887,30 +2898,52 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                     int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 266.0f ? 1 : -1) : 0);
                                     if (dir != 0) headingBugDeg = fmodf(headingBugDeg + dir * 5.0f + 360.0f, 360.0f);
                                 } else if (lx >= 248.0f && lx <= 282.0f && ly >= 62.0f && ly <= 84.0f && g_lBtnClicked) {
-                                    apHdgHold = !apHdgHold;
-                                    if (apHdgHold) { apNavHold = 0; apAprHold = 0; }
+                                    if (apFdActive || apMaster) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } }
                                 } else if (lx >= 294.0f && lx <= 326.0f && ly >= 40.0f && ly <= 62.0f && g_lBtnClicked) {
-                                    apNavHold = !apNavHold;
-                                    if (apNavHold) { apHdgHold = 0; apAprHold = 0; }
+                                    if (apFdActive || apMaster) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } }
                                 } else if (lx >= 294.0f && lx <= 326.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
-                                    apAprHold = !apAprHold;
-                                    if (apAprHold) { apHdgHold = 0; apNavHold = 0; }
+                                    if (apFdActive || apMaster) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; } }
                                 } else if (lx >= 342.0f && lx <= 378.0f && ly >= 30.0f && ly <= 64.0f) {
                                     int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 360.0f ? 1 : -1) : 0);
                                     if (dir != 0) {
                                         apAltTargetFt += dir * 100.0f;
                                         if (apAltTargetFt < 0.0f) apAltTargetFt = 0.0f;
                                         if (apAltTargetFt > 45000.0f) apAltTargetFt = 45000.0f;
+                                        if (bridge.haveState) {
+                                            const double curAlt = bridge.state.altMeters * 3.28084;
+                                            const double diff = static_cast<double>(apAltTargetFt) - curAlt;
+                                            if (diff > 200.0 && apVsTargetFpm <= 0.0f) {
+                                                apVsTargetFpm = 2100.0f;
+                                                afdsHeldAltFt = apAltTargetFt;
+                                            } else if (diff < -200.0 && apVsTargetFpm >= 0.0f) {
+                                                apVsTargetFpm = -2000.0f;
+                                                afdsHeldAltFt = apAltTargetFt;
+                                            }
+                                        }
                                     }
                                 } else if (lx >= 342.0f && lx <= 376.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
-                                    apAltHold = !apAltHold;
-                                    if (apAltHold && bridge.haveState) {
-                                        apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                                    if (apFdActive || apMaster) {
+                                        apAltHold = !apAltHold;
+                                        if (apAltHold && bridge.haveState) {
+                                            const double curAlt = bridge.state.altMeters * 3.28084;
+                                            const double diff = static_cast<double>(apAltTargetFt) - curAlt;
+                                            // FSX 737 MCP has no LVL CHG button: climb/descend to MCP altitude if >200 ft away
+                                            if (diff > 200.0) {
+                                                afdsHeldAltFt = apAltTargetFt;
+                                                if (apVsTargetFpm <= 0.0f) apVsTargetFpm = 2100.0f;
+                                            } else if (diff < -200.0) {
+                                                afdsHeldAltFt = apAltTargetFt;
+                                                if (apVsTargetFpm >= 0.0f) apVsTargetFpm = -2000.0f;
+                                            } else {
+                                                afdsHeldAltFt = static_cast<float>(curAlt);
+                                                apVsTargetFpm = 0.0f;
+                                            }
+                                        }
                                     }
                                 } else if (lx >= 378.0f && lx <= 412.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
                                     apMaster = !apMaster;
-                                    if (apMaster && apAltHold && bridge.haveState) {
-                                        apAltTargetFt = floorf(static_cast<float>(bridge.state.altMeters * 3.28084) / 100.0f + 0.5f) * 100.0f;
+                                    if (apMaster && apAltHold && afdsHeldAltFt <= 0.0f && bridge.haveState) {
+                                        afdsHeldAltFt = static_cast<float>(bridge.state.altMeters * 3.28084);
                                     }
                                 } else if (lx >= 424.0f && lx <= 452.0f && ly >= 35.0f && ly <= 85.0f) {
                                     int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (ly < 60.0f ? 1 : -1) : 0);
@@ -3248,8 +3281,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
 
             AcquireSRWLockExclusive(&bridge.lock);
             bridge.throttle = throttle;
-            bridge.elevator = elevator;
-            bridge.aileron = aileron;
+            // Preserve AP servo outputs when CMD is active and manual yoke is neutral
+            bridge.elevator = (apServosActive && fabs(elevator) < 0.25) ? apOutElev : elevator;
+            bridge.aileron = (apServosActive && fabs(aileron) < 0.25) ? apOutAil : aileron;
             bridge.rudder = rudder;
             bridge.flaps = flapsSetting;
             bridge.brakes = brakesOn;
@@ -3625,13 +3659,81 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             }
         }
 
-        // Autopilot closed-loop lateral & vertical guidance matched 1:1 to FSX B737-800 [autopilot]
-        // (max_pitch=10, max_bank=25, max_bank_velocity=3.0 deg/s, max_pitch_velocity=2.0/1.5 deg/s,
-        //  default_vertical_speed=1800 fpm, autothrottle_arming_required=1, max_throttle_rate=0.10/s, max_rpm=90%)
-        static double s_apCmdBank = 0.0, s_apCmdPitch = 0.0;
-        static double s_apAilI = 0.0, s_apElevI = 0.0;
+        // 64-bit native Boeing 737-800 AFDS & MCP controller (strict FSX MCP hardware scope)
         const double apDt = (dt > 0.0 && dt <= 0.05) ? dt : 0.016;
-        if (!automatedD3D11 && apMaster && masterBat && avionicsOn && haveState && !onGnd) {
+        if (!automatedD3D11 && haveState) {
+            openfsx::afds::AFDSSimInputs ain;
+            ain.dt = apDt;
+            ain.indicatedAltFt = st.altMeters * 3.28084;
+            ain.radioAltFt = st.altMeters * 3.28084;
+            ain.airspeedKts = st.airspeedKts;
+            ain.mach = st.airspeedKts / 661.47;
+            ain.headingDeg = st.headingDeg;
+            ain.pitchDeg = st.pitchDeg;
+            ain.bankDeg = st.bankDeg;
+            ain.vsFpm = st.verticalSpeedFpm;
+            ain.onGround = onGnd;
+            ain.hasPower = (masterBat && avionicsOn);
+            // Feed TRUE manual yoke inputs (not AP's own written bridge.elevator/aileron)
+            ain.yokePitch = elevator;
+            ain.yokeRoll = aileron;
+            ain.nav1FreqMhz = nav1Khz * 0.001;
+            ain.nav2FreqMhz = nav1Khz * 0.001;
+            ain.nav1HasSignal = (gState.nav1Ident[0] != '\0');
+            ain.nav1IsIls = (gState.nav1HasGs != 0);
+            ain.nav1HasGs = (gState.nav1HasGs != 0);
+            ain.nav1CdiNorm = gState.nav1Cdi;
+            ain.nav1GsNorm = gState.nav1Gs;
+            ain.gpsHasActiveLeg = (gpsMap.activeWptIdent[0] != '\0');
+            ain.gpsDesiredTrkDeg = gpsMap.activeWptDtkDeg;
+            ain.gpsXteNm = gpsMap.activeWptXteNm;
+
+            // Keep AFDS state synced from host controls (handles keyboard/2D/3D click inputs uniformly)
+            afdsCtrl.setFlightDirector(apFdActive != 0);
+            afdsCtrl.setAtArm(apAtArm != 0);
+            afdsCtrl.setNavGpsSwitch(navGpsMode != 0);
+            afdsCtrl.adjustCourse(static_cast<int>(obs1Deg) - afdsCtrl.mcp().courseDeg);
+            afdsCtrl.adjustHeading(static_cast<int>(headingBugDeg) - afdsCtrl.mcp().headingDeg);
+            afdsCtrl.adjustAltitude(static_cast<int>(apAltTargetFt) - afdsCtrl.mcp().altitudeFt);
+            if (!afdsCtrl.mcp().machMode) {
+                afdsCtrl.adjustSpeed(static_cast<double>(apSpdTargetKts) - afdsCtrl.mcp().iasTargetKt);
+            }
+            if (apMaster && !afdsCtrl.isCmdEngaged()) {
+                afdsCtrl.pressCmd(ain);
+            } else if (!apMaster && afdsCtrl.isCmdEngaged()) {
+                afdsCtrl.disconnectAP();
+            }
+            auto aout = afdsCtrl.update(ain, throttle);
+            if (aout.applyThrottle) {
+                throttle = aout.throttleCmd;
+                AcquireSRWLockExclusive(&bridge.lock);
+                bridge.throttle = throttle;
+                ReleaseSRWLockExclusive(&bridge.lock);
+            }
+        }
+        // Autopilot cascaded lateral & vertical controller (F/D computes guidance; CMD only gates servo writes).
+        // sim1_shim.cpp convention: bridge.elevator > 0 = pull back / nose up (negated internally for JSBSim).
+        static double s_apCmdBank = 0.0, s_apCmdPitch = 0.0;
+        static double s_apAilI = 0.0, s_apAilPrevErr = 0.0;
+        static double s_apElevI = 0.0, s_apElevPrevErr = 0.0;
+        static int    s_prevApMaster = 0, s_prevPitchMode = 0;
+        static double s_apLogTimer = 0.0;
+        const int pitchMode = (apAprHold && gState.nav1HasGs) ? 1
+                            : (apAltHold ? 2
+                            : (fabs(static_cast<double>(apVsTargetFpm)) > 10.0 ? 3 : 0));
+
+        // Reset PID integrators & previous errors on CMD OFF->ON transition or pitch mode change
+        const bool cmdRising = (apMaster != 0 && s_prevApMaster == 0);
+        const bool modeChanged = (pitchMode != s_prevPitchMode);
+        if (cmdRising || modeChanged) {
+            s_apAilI = 0.0; s_apAilPrevErr = 0.0;
+            s_apElevI = 0.0; s_apElevPrevErr = 0.0;
+            if (haveState) { s_apCmdBank = st.bankDeg; s_apCmdPitch = st.pitchDeg; }
+        }
+        s_prevApMaster = apMaster;
+        s_prevPitchMode = pitchMode;
+
+        if (!automatedD3D11 && (apFdActive || apMaster) && masterBat && avionicsOn && haveState && !onGnd) {
             const double altFtNow = st.altMeters * 3.28084;
             const double maxPitchVel = (altFtNow < 20000.0) ? 2.0 : ((altFtNow > 28000.0) ? 1.5 : (2.0 - 0.5 * (altFtNow - 20000.0) / 8000.0));
             const double maxBankVel = 3.0;
@@ -3659,55 +3761,117 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             if (dBank > maxDBank) dBank = maxDBank; else if (dBank < -maxDBank) dBank = -maxDBank;
             s_apCmdBank += dBank;
             double bankErr = s_apCmdBank - st.bankDeg;
+            double bankDeriv = (bankErr - s_apAilPrevErr) / apDt;
+            s_apAilPrevErr = bankErr;
             s_apAilI += bankErr * apDt * 0.015;
             if (s_apAilI < -0.25) s_apAilI = -0.25; else if (s_apAilI > 0.25) s_apAilI = 0.25;
-            double apAil = bankErr * 0.065 + s_apAilI;
-            if (apAil < -0.75) apAil = -0.75; else if (apAil > 0.75) apAil = 0.75;
+            double aileronCmd = bankErr * 0.065 + s_apAilI + bankDeriv * 0.005;
+            if (aileronCmd < -0.75) aileronCmd = -0.75; else if (aileronCmd > 0.75) aileronCmd = 0.75;
 
-            // --- Vertical guidance (APP GS / ALT HLD / VS) ---
-            double tgtPitch = 0.0;
-            if (apAprHold && gState.nav1HasGs) {
-                tgtPitch = -3.0 + static_cast<double>(gState.nav1Gs) * 4.0;
-            } else if (apAltHold) {
-                double altErrFt = static_cast<double>(apAltTargetFt) - altFtNow;
-                double vsCap = (fabs(static_cast<double>(apVsTargetFpm)) > 100.0) ? fabs(static_cast<double>(apVsTargetFpm)) : 1800.0;
-                double tgtVs = altErrFt * 4.0;
-                if (tgtVs < -vsCap) tgtVs = -vsCap; else if (tgtVs > vsCap) tgtVs = vsCap;
-                tgtPitch = (tgtVs - st.verticalSpeedFpm) * 0.008;
-            } else if (fabs(static_cast<double>(apVsTargetFpm)) > 10.0) {
-                tgtPitch = (static_cast<double>(apVsTargetFpm) - st.verticalSpeedFpm) * 0.008;
+            // --- Cascaded vertical guidance: alt_error -> target_vs [-1500,+1500] -> target_pitch [-8,+12] -> elevator_cmd [-0.5,+0.5] ---
+            double tgtVsFpm = 0.0;
+            double tgtPitchDeg = st.pitchDeg;
+            if (pitchMode == 1) { // APP GS
+                tgtPitchDeg = -3.0 + static_cast<double>(gState.nav1Gs) * 4.0;
+            } else if (pitchMode == 2) { // ALT HLD / ALT ACQ toward MCP altitude if >200 ft away
+                double targetAltNow = (fabs(static_cast<double>(apAltTargetFt) - altFtNow) > 200.0)
+                                    ? static_cast<double>(apAltTargetFt)
+                                    : static_cast<double>(afdsHeldAltFt);
+                double altErrFt = targetAltNow - altFtNow;
+                if (fabs(altErrFt) <= 100.0) {
+                    apVsTargetFpm = 0.0f;
+                } else if (altErrFt > 200.0 && apVsTargetFpm <= 0.0f) {
+                    apVsTargetFpm = 2100.0f;
+                } else if (altErrFt < -200.0 && apVsTargetFpm >= 0.0f) {
+                    apVsTargetFpm = -2000.0f;
+                }
+                bool   hasUserVs = (fabs(static_cast<double>(apVsTargetFpm)) >= 100.0);
+                double climbCap = hasUserVs ? fabs(static_cast<double>(apVsTargetFpm)) : 2100.0;
+                double descCap  = hasUserVs ? fabs(static_cast<double>(apVsTargetFpm)) : 2000.0;
+                tgtVsFpm = altErrFt * 3.0;
+                if (tgtVsFpm < -descCap) tgtVsFpm = -descCap; else if (tgtVsFpm > climbCap) tgtVsFpm = climbCap;
+                tgtPitchDeg = (tgtVsFpm - st.verticalSpeedFpm) * 0.008;
+            } else if (pitchMode == 3) { // VS hold
+                tgtVsFpm = static_cast<double>(apVsTargetFpm);
+                if (tgtVsFpm < -2500.0) tgtVsFpm = -2500.0; else if (tgtVsFpm > 2500.0) tgtVsFpm = 2500.0;
+                tgtPitchDeg = (tgtVsFpm - st.verticalSpeedFpm) * 0.008;
             }
-            if (tgtPitch < -10.0) tgtPitch = -10.0; else if (tgtPitch > 10.0) tgtPitch = 10.0;
-            double dPitch = tgtPitch - s_apCmdPitch;
+            if (tgtPitchDeg < -8.0) tgtPitchDeg = -8.0; else if (tgtPitchDeg > 12.0) tgtPitchDeg = 12.0;
+            double dPitch = tgtPitchDeg - s_apCmdPitch;
             double maxDPitch = maxPitchVel * apDt;
             if (dPitch > maxDPitch) dPitch = maxDPitch; else if (dPitch < -maxDPitch) dPitch = -maxDPitch;
             s_apCmdPitch += dPitch;
             double pitchErr = s_apCmdPitch - st.pitchDeg;
-            s_apElevI += pitchErr * apDt * 0.03;
-            if (s_apElevI < -0.35) s_apElevI = -0.35; else if (s_apElevI > 0.35) s_apElevI = 0.35;
-            double apElev = -(pitchErr * 0.09 + s_apElevI);
-            if (apElev < -0.65) apElev = -0.65; else if (apElev > 0.65) apElev = 0.65;
+            double pitchDeriv = (pitchErr - s_apElevPrevErr) / apDt;
+            s_apElevPrevErr = pitchErr;
+            s_apElevI += pitchErr * apDt * 0.025;
+            if (s_apElevI < -0.25) s_apElevI = -0.25; else if (s_apElevI > 0.25) s_apElevI = 0.25;
+            // POSITIVE sign: bridge.elevator > 0 = pull back (nose up); sim1_shim negates it for JSBSim
+            double elevatorCmd = +(pitchErr * 0.08 + s_apElevI + pitchDeriv * 0.012);
+            if (elevatorCmd < -0.5) elevatorCmd = -0.5; else if (elevatorCmd > 0.5) elevatorCmd = 0.5;
 
-            AcquireSRWLockExclusive(&bridge.lock);
-            if (fabs(bridge.aileron) < 0.25)  bridge.aileron  = apAil;
-            if (fabs(bridge.elevator) < 0.25) bridge.elevator = apElev;
-            ReleaseSRWLockExclusive(&bridge.lock);
+            apOutElev = elevatorCmd;
+            apOutAil  = aileronCmd;
+            apServosActive = (apMaster != 0);
+
+            double appliedElev = 0.0;
+            if (apMaster) {
+                AcquireSRWLockExclusive(&bridge.lock);
+                if (fabs(aileron) < 0.25)  bridge.aileron  = aileronCmd;
+                if (fabs(elevator) < 0.25) bridge.elevator = elevatorCmd;
+                appliedElev = bridge.elevator;
+                ReleaseSRWLockExclusive(&bridge.lock);
+            } else {
+                AcquireSRWLockShared(&bridge.lock);
+                appliedElev = bridge.elevator;
+                ReleaseSRWLockShared(&bridge.lock);
+            }
+
+            s_apLogTimer += apDt;
+            if (s_apLogTimer >= 1.0) {
+                s_apLogTimer = 0.0;
+                const char* rollStr = apHdgHold ? "HDG_SEL" : (apNavHold ? (navGpsMode ? "LNAV" : "VOR_LOC") : (apAprHold ? "APP" : "NONE"));
+                const char* pitchStr = (pitchMode == 1) ? "GS" : (pitchMode == 2 ? (fabs(static_cast<double>(apAltTargetFt) - altFtNow) > 200.0 ? "ALT_ACQ" : "ALT_HLD") : (pitchMode == 3 ? "VS" : "NONE"));
+                char apDbg[256] = {};
+                _snprintf_s(apDbg, sizeof(apDbg), _TRUNCATE,
+                            "[AFDS] FD=%d CMD=%d RollMode=%s PitchMode=%s | Alt=%.0f TargetAlt=%.0f | TargetPitch=%.2f CurPitch=%.2f | ElevCmd=%.3f AppliedElev=%.3f\n",
+                            apFdActive, apMaster, rollStr, pitchStr,
+                            altFtNow, static_cast<double>(apAltTargetFt),
+                            s_apCmdPitch, st.pitchDeg, elevatorCmd, appliedElev);
+                OutputDebugStringA(apDbg);
+                fprintf(stderr, "%s", apDbg);
+            }
         } else {
+            apServosActive = false;
             if (haveState) { s_apCmdBank = st.bankDeg; s_apCmdPitch = st.pitchDeg; }
-            s_apAilI = 0.0; s_apElevI = 0.0;
+            s_apAilI = 0.0; s_apAilPrevErr = 0.0;
+            s_apElevI = 0.0; s_apElevPrevErr = 0.0;
         }
-        // Auto-throttle speed hold (FSX autothrottle_arming_required=1, max_throttle_rate=0.10/s, autothrottle_max_rpm=90%)
+        // Auto-throttle speed hold with deadband & acceleration damping (prevents 60-90% hunting)
+        static double s_atPrevSpdErr = 0.0;
+        static double s_atSmoothedDeriv = 0.0;
         if (!automatedD3D11 && apAtArm && apSpdHold && masterBat && avionicsOn && haveState && !onGnd) {
             double spdErr = static_cast<double>(apSpdTargetKts) - st.airspeedKts;
-            double desiredThr = throttle + spdErr * 0.015;
-            if (desiredThr < 0.0) desiredThr = 0.0; else if (desiredThr > 0.90) desiredThr = 0.90;
-            double maxDThr = 0.10 * apDt;
-            double dThr = desiredThr - throttle;
-            if (dThr > maxDThr) dThr = maxDThr; else if (dThr < -maxDThr) dThr = -maxDThr;
+            double rawDeriv = (spdErr - s_atPrevSpdErr) / apDt;
+            s_atPrevSpdErr = spdErr;
+            // Low-pass filter derivative to avoid noise spikes
+            s_atSmoothedDeriv = s_atSmoothedDeriv * 0.90 + rawDeriv * 0.10;
+            // Hold steady inside +/-1.0 kt deadband
+            double dThr = 0.0;
+            if (fabs(spdErr) > 1.0 || fabs(s_atSmoothedDeriv) > 0.35) {
+                double rateCmd = spdErr * 0.0045 + s_atSmoothedDeriv * 0.022;
+                double maxRate = (fabs(spdErr) < 8.0) ? 0.035 : 0.10;
+                if (rateCmd > maxRate) rateCmd = maxRate; else if (rateCmd < -maxRate) rateCmd = -maxRate;
+                dThr = rateCmd * apDt;
+            }
             throttle += dThr;
+            if (throttle < 0.0) throttle = 0.0; else if (throttle > 0.90) throttle = 0.90;
             AcquireSRWLockExclusive(&bridge.lock);
             bridge.throttle = throttle;
             ReleaseSRWLockExclusive(&bridge.lock);
+        } else if (haveState) {
+            s_atPrevSpdErr = static_cast<double>(apSpdTargetKts) - st.airspeedKts;
+            s_atSmoothedDeriv = 0.0;
         }
 
         // Step AI Traffic (taxiing, runway hold-short, takeoff, climbout, final approach & landing)

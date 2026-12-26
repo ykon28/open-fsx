@@ -427,3 +427,19 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         endif()
     endif()
 endif()
+
+# ---------------------------------------------------------------------------
+# 64-bit Native Boeing 737-800 AFDS & MCP core module + unit tests
+# ---------------------------------------------------------------------------
+add_library(afds_core STATIC
+    src/systems/afds/FlightPID.cpp
+    src/systems/afds/AFDSController.cpp
+)
+target_include_directories(afds_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/systems/afds")
+target_link_libraries(fsx_host_stub PRIVATE afds_core)
+
+add_executable(afds_test
+    tests/afds_test.cpp
+)
+target_link_libraries(afds_test PRIVATE afds_core)
+add_test(NAME afds_test COMMAND afds_test)

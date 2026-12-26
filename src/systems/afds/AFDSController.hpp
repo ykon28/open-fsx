@@ -1,0 +1,93 @@
+// Boeing 737-800 NG FCC / AFDS State Machine strictly scoped to the
+// default FSX B737-800 MCP hardware inventory.
+#pragma once
+
+#include "FlightPID.hpp"
+#include "MCPState.hpp"
+
+namespace openfsx::afds {
+
+class AFDSController {
+public:
+    AFDSController() = default;
+
+    // --- Physical FSX MCP Toggle Switches (2) ---
+    void setFlightDirector(bool on);
+    void setAtArm(bool on);
+    void setNavGpsSwitch(bool isGps);
+
+    // --- Physical FSX MCP Pushbuttons (9) ---
+    void pressChangeover(); // C/O (IAS <-> Mach)
+    void pressN1();
+    void pressSpeed();
+    void pressHdgSel();
+    void pressVorLoc();
+    void pressApp();
+    void pressAltHld(double currentIndicatedAltFt);
+    void pressVS(double currentVsFpm);
+    bool pressCmd(const AFDSSimInputs& in); // Returns true if CMD state changed as requested
+    void disconnectAP();                    // Yoke AP disengage button / keybind
+    void acknowledgeDisengageWarning();
+
+    // --- Optional Internal FCC Modes (non-MCP; for FMS/keybind use) ---
+    void commandLvlChg();
+    void commandLnav();
+    void commandVnav();
+    void commandToga();
+
+    // --- Physical FSX MCP Rotary Knobs & Thumbwheel (5) ---
+    void adjustCourse(int deltaDeg);
+    void adjustSpeed(double delta); // knots in IAS mode, Mach in Mach mode
+    void adjustHeading(int deltaDeg);
+    void adjustAltitude(int deltaFt); // snapped to 100 ft increments
+    void adjustVS(int deltaFpm, double currentVsFpm);
+
+    // Fixed-timestep 64-bit simulation update
+    AFDSOutputs update(const AFDSSimInputs& in, double currentThrottle);
+
+    // Accessors for UI, cockpit bindings, and unit tests
+    const MCPState& mcp() const { return m_mcp; }
+    const FMAState& fma() const { return m_fma; }
+    double heldAltitudeFt() const { return m_heldAltitudeFt; }
+    bool isCmdEngaged() const { return m_cmdEngaged; }
+    bool isAppArmed() const { return m_appArmed; }
+    bool isDisengageWarningActive() const { return m_disengageWarning; }
+    void setDefaultBankLimitDeg(double deg) { m_defaultBankLimitDeg = deg; }
+
+    // Internal test access
+    const FlightPID& pid() const { return m_pid; }
+
+private:
+    void resetPidOnModeChange(const AFDSSimInputs& in);
+    void updateLightsAndDisplays();
+    static double iasToMach(double iasKts, double altFt);
+    static double machToIas(double mach, double altFt);
+
+    MCPState  m_mcp;
+    FMAState  m_fma;
+    FlightPID m_pid;
+
+    bool   m_cmdEngaged        = false;
+    bool   m_appArmed          = false;
+    bool   m_disengageWarning  = false;
+    bool   m_cwsPitch          = false;
+    bool   m_cwsRoll           = false;
+    double m_heldAltitudeFt    = 10000.0;
+    double m_cwsHoldPitchDeg   = 0.0;
+    double m_cwsHoldBankDeg    = 0.0;
+    double m_defaultBankLimitDeg = 25.0;
+
+    // Single-CMD Autoland state (adapted for FSX single CMD/FD/COURSE)
+    bool   m_autolandArmed       = false;
+    double m_autolandSelfTestSec = 0.0;
+    bool   m_autolandActive      = false;
+    bool   m_flareActive         = false;
+    bool   m_retardActive        = false;
+
+    // Mode change tracking for PID integrator reset
+    bool      m_prevCmdEngaged = false;
+    PitchMode m_prevPitchMode  = PitchMode::NONE;
+    RollMode  m_prevRollMode   = RollMode::NONE;
+};
+
+} // namespace openfsx::afds

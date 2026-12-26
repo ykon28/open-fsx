@@ -5454,6 +5454,26 @@ static void render_vc_cockpit_textures() {
                     }
                 }
             }
+            // Vertical speed vertical line bar on the right edge of the PFD horizon gauge (x=252..260, y=608..724)
+            if (avn) {
+                const float vsCy = 666.0f, vsHalfH = 58.0f;
+                bQuad(252, vsCy - vsHalfH, 260, vsCy + vsHalfH, 0.04f, 0.06f, 0.16f, 0.78f);
+                // Scale ticks at 0, +/-1000, +/-2000 fpm
+                for (int tk = -2; tk <= 2; ++tk) {
+                    float ty = vsCy - (static_cast<float>(tk) * 1000.0f / 3000.0f) * vsHalfH;
+                    bLine(250, ty, 260, ty, (tk == 0) ? 1.0f : 0.75f, (tk == 0) ? 1.0f : 0.78f, (tk == 0) ? 1.0f : 0.85f);
+                }
+                float vsNorm = tel.verticalSpeedFpm / 3000.0f;
+                if (vsNorm > 1.0f) vsNorm = 1.0f;
+                if (vsNorm < -1.0f) vsNorm = -1.0f;
+                float vsTipY = vsCy - vsNorm * vsHalfH;
+                if (vsNorm >= 0.0f) {
+                    bQuad(254, vsTipY, 258, vsCy, 0.18f, 0.95f, 0.30f, 0.95f);
+                } else {
+                    bQuad(254, vsCy, 258, vsTipY, 1.0f, 0.65f, 0.12f, 0.95f);
+                }
+                bLine(251, vsTipY, 261, vsTipY, 1.0f, 1.0f, 1.0f);
+            }
             // Flush radio stack vector overlay
             g_ctx->IASetInputLayout(g_vc2dLayout);
             g_ctx->VSSetShader(g_vc2dVs, nullptr, 0);

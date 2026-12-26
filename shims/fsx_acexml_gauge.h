@@ -739,7 +739,7 @@ public:
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
         if (!g.bgImage.empty()) {
-            const FSX_AceTex* tx = getTex(dev, g.bgImage);
+            const FSX_AceTex* tx = getTex(dev, ctx, g.bgImage);
             if (tx && tx->srv) {
                 drawQuad(ctx, tx->srv, nullptr, 0.0f, 0.0f, static_cast<float>(tx->w), static_cast<float>(tx->h),
                          0.0f, 0.0f, 0.0f, g.bgTransparent, 0xFFFFFFFFu,
@@ -947,9 +947,9 @@ private:
             }
         }
         if (!drawImg.empty()) {
-            const FSX_AceTex* tx = getTex(dev, drawImg);
+            const FSX_AceTex* tx = getTex(dev, ctx, drawImg);
             if (tx && tx->srv) {
-                const FSX_AceTex* mk = el.maskName.empty() ? nullptr : getTex(dev, el.maskName);
+                const FSX_AceTex* mk = el.maskName.empty() ? nullptr : getTex(dev, ctx, el.maskName);
                 float dx = gx + sx - (hasAx ? ax : 0.0f);
                 float dy = gy + sy - (hasAx ? ay : 0.0f);
                 float pivX = gx + sx;
@@ -1055,18 +1055,18 @@ private:
         }
     }
 
-    const FSX_AceTex* getTex(ID3D11Device* dev, const std::string& name) {
+    const FSX_AceTex* getTex(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::string& name) {
         if (name.empty() || m_cabDir.empty()) return nullptr;
         std::string key = fsx_ace_detail::to_lower(name);
         auto it = m_texCache.find(key);
         if (it != m_texCache.end()) return it->second.srv ? &it->second : nullptr;
 
-        FSX_AceTex tx = loadBmp(dev, m_cabDir + "\\" + name);
+        FSX_AceTex tx = loadBmp(dev, ctx, m_cabDir + "\\" + name);
         auto res = m_texCache.emplace(key, tx);
         return tx.srv ? &res.first->second : nullptr;
     }
 
-    static FSX_AceTex loadBmp(ID3D11Device* dev, const std::string& path) {
+    static FSX_AceTex loadBmp(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::string& path) {
         FSX_AceTex out;
         FILE* f = nullptr;
         if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return out;
@@ -1121,17 +1121,22 @@ private:
                 }
             }
         }
+        // Generate full mipmap chain for clean anti-aliased scaling (stops PFD pitch ladder shimmering)
         D3D11_TEXTURE2D_DESC td = {};
         td.Width = static_cast<UINT>(w); td.Height = static_cast<UINT>(h);
-        td.MipLevels = 1; td.ArraySize = 1;
+        td.MipLevels = 0; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_IMMUTABLE;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA sd = {rgba.data(), static_cast<UINT>(w * 4), 0};
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         ID3D11Texture2D* tex = nullptr;
-        if (SUCCEEDED(dev->CreateTexture2D(&td, &sd, &tex)) && tex) {
-            if (SUCCEEDED(dev->CreateShaderResourceView(tex, nullptr, &out.srv))) { out.w = w; out.h = h; }
+        if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
+            if (ctx) ctx->UpdateSubresource(tex, 0, nullptr, rgba.data(), static_cast<UINT>(w * 4), 0);
+            if (SUCCEEDED(dev->CreateShaderResourceView(tex, nullptr, &out.srv))) {
+                if (ctx) ctx->GenerateMips(out.srv);
+                out.w = w; out.h = h;
+            }
             tex->Release();
         }
         return out;
@@ -1187,8 +1192,10 @@ float4 PS_Ace(PS_IN i) : SV_TARGET {
         dev->CreateBuffer(&vbd, nullptr, &m_vb);
 
         D3D11_SAMPLER_DESC sd = {};
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.Filter = D3D11_FILTER_ANISOTROPIC;
+        sd.MaxAnisotropy = 8;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
         dev->CreateSamplerState(&sd, &m_samp);
 
         uint32_t px = 0xFFFFFFFFu;
