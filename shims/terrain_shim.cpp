@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -1275,13 +1276,13 @@ int __cdecl Terrain_GetElevation(double latDeg, double lonDeg, double* outAltMet
             double rx = cos(rad), rz = -sin(rad);
             double along = fabs(rLon * fx + rLat * fz);
             double across = fabs(rLon * rx + rLat * rz);
-            if (along <= ap.runways[r].lengthMeters * 0.5 + 320.0 &&
-                across <= ap.runways[r].widthMeters * 0.5 + 320.0) {
+            if (along <= ap.runways[r].lengthMeters * 0.5 + 750.0 &&
+                across <= ap.runways[r].widthMeters * 0.5 + 750.0) {
                 *outAltMeters = ap.runways[r].altMeters;
                 return 0;
             }
         }
-        if (dLat * dLat + dLon * dLon <= 350.0 * 350.0) {
+        if (dLat * dLat + dLon * dLon <= 850.0 * 850.0) {
             *outAltMeters = ap.altMeters;
             return 0;
         }
@@ -1320,8 +1321,8 @@ int __cdecl Terrain_GetElevation(double latDeg, double lonDeg, double* outAltMet
             if (latDeg < ab.minLat - 0.005 || latDeg > ab.maxLat + 0.005 ||
                 lonDeg < ab.minLon - 0.006 || lonDeg > ab.maxLon + 0.006) continue;
             double distM = 1e9;
-            if (point_to_poly_dist_m(ab.lats, ab.lons, latDeg, lonDeg, distM) && distM < 320.0) {
-                double t = distM / 320.0;
+            if (point_to_poly_dist_m(ab.lats, ab.lons, latDeg, lonDeg, distM) && distM < 750.0) {
+                double t = distM / 750.0;
                 double s = t * t * (3.0 - 2.0 * t);
                 baseAlt = ab.zMeters * (1.0 - s) + baseAlt * s;
             }
@@ -1932,8 +1933,8 @@ int __cdecl Terrain_GetMDLByGUID(const char* fsxRoot, const uint8_t guid[16],
     return (rd == me.size) ? 0 : -1;
 }
 
-// Ordinal 33: Load real FSX CVX (0x65) vector BGL (water polygons + shorelines)
-int __cdecl Terrain_LoadCVXBGL(const char* bglPath) {
+// Internal: append a real FSX CVX (0x65) vector BGL without clearing previously loaded neighbor tiles.
+static int append_cvx_bgl(const char* bglPath) {
     if (!bglPath || !*bglPath) return -1;
     FILE* fp = nullptr;
     if (fopen_s(&fp, bglPath, "rb") != 0 || !fp) return -1;
@@ -1950,11 +1951,6 @@ int __cdecl Terrain_LoadCVXBGL(const char* bglPath) {
 
     uint32_t hdrSz = read_le<uint32_t>(&data[4]);
     uint32_t secCount = read_le<uint32_t>(&data[0x14]);
-
-    g_cvxWater.clear();
-    g_cvxShorelines.clear();
-    g_cvxAirportBgs.clear();
-    g_cvxVectors.clear();
 
     for (uint32_t s = 0; s < secCount; ++s) {
         size_t sOff = hdrSz + s * 20;
@@ -2151,6 +2147,15 @@ int __cdecl Terrain_LoadCVXBGL(const char* bglPath) {
     return static_cast<int>(g_cvxWater.size() + g_cvxShorelines.size() + g_cvxAirportBgs.size() + g_cvxVectors.size());
 }
 
+// Ordinal 33: Load real FSX CVX (0x65) vector BGL (clears existing CVX data first for single-file callers)
+int __cdecl Terrain_LoadCVXBGL(const char* bglPath) {
+    g_cvxWater.clear();
+    g_cvxShorelines.clear();
+    g_cvxAirportBgs.clear();
+    g_cvxVectors.clear();
+    return append_cvx_bgl(bglPath);
+}
+
 int32_t __cdecl Terrain_GetCVXWaterCount(void) { return static_cast<int32_t>(g_cvxWater.size()); }
 int32_t __cdecl Terrain_GetCVXShorelineCount(void) { return static_cast<int32_t>(g_cvxShorelines.size()); }
 
@@ -2170,6 +2175,68 @@ int __cdecl Terrain_GetCVXShorelinePoint(int32_t idx, int32_t ptIdx, double* out
 
 int __cdecl Terrain_IsWaterAt(double latDeg, double lonDeg) {
     return point_in_cvx_water(latDeg, lonDeg) ? 1 : 0;
+}
+
+// Ordinal 65: Fast scanline rasterizer for CVX water polygons into an 8-bit mask (0=land, 255=water).
+// Uses exact even-odd crossing rule with texel-center sampling matching Terrain_IsWaterAt.
+int __cdecl Terrain_RasterizeWaterMask(double minLat, double minLon, double maxLat, double maxLon,
+                                       int32_t width, int32_t height, uint8_t* outMask) {
+    if (!outMask || width <= 0 || height <= 0 || maxLat <= minLat || maxLon <= minLon) return -1;
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    memset(outMask, 0, total);
+    if (g_cvxWater.empty()) return 0;
+
+    const double invDLat = static_cast<double>(height) / (maxLat - minLat);
+    const double dLat    = (maxLat - minLat) / static_cast<double>(height);
+    const double invDLon = static_cast<double>(width) / (maxLon - minLon);
+    const double dLon    = (maxLon - minLon) / static_cast<double>(width);
+
+    // Reusable per-polygon temporary buffer so overlapping polygons union cleanly (matches Terrain_IsWaterAt).
+    std::vector<double> xCross;
+    xCross.reserve(64);
+    int32_t polysDrawn = 0;
+
+    for (const auto& poly : g_cvxWater) {
+        if (poly.lats.size() < 3) continue;
+        if (poly.maxLat < minLat || poly.minLat > maxLat || poly.maxLon < minLon || poly.minLon > maxLon) continue;
+
+        int32_t y0 = static_cast<int32_t>(floor((poly.minLat - minLat) * invDLat));
+        int32_t y1 = static_cast<int32_t>(ceil((poly.maxLat - minLat) * invDLat));
+        if (y0 < 0) y0 = 0;
+        if (y1 >= height) y1 = height - 1;
+
+        const size_t n = poly.lats.size();
+        for (int32_t py = y0; py <= y1; ++py) {
+            const double lat = minLat + (static_cast<double>(py) + 0.5) * dLat;
+            if (lat < poly.minLat || lat > poly.maxLat) continue;
+            xCross.clear();
+            for (size_t i = 0, j = n - 1; i < n; j = i++) {
+                const double yi = poly.lats[i], xi = poly.lons[i];
+                const double yj = poly.lats[j], xj = poly.lons[j];
+                if ((yi > lat) != (yj > lat)) {
+                    const double xInt = (xj - xi) * (lat - yi) / ((yj - yi) + 1e-15) + xi;
+                    xCross.push_back(xInt);
+                }
+            }
+            if (xCross.size() < 2) continue;
+            std::sort(xCross.begin(), xCross.end());
+            uint8_t* row = outMask + static_cast<size_t>(py) * static_cast<size_t>(width);
+            for (size_t k = 0; k + 1 < xCross.size(); k += 2) {
+                const double lonA = xCross[k];
+                const double lonB = xCross[k + 1];
+                if (lonB < minLon || lonA > maxLon) continue;
+                int32_t px0 = static_cast<int32_t>(ceil((lonA - minLon) * invDLon - 0.5));
+                int32_t px1 = static_cast<int32_t>(floor((lonB - minLon) * invDLon - 0.5));
+                if (px0 < 0) px0 = 0;
+                if (px1 >= width) px1 = width - 1;
+                for (int32_t px = px0; px <= px1; ++px) {
+                    row[px] = 255;
+                }
+            }
+        }
+        ++polysDrawn;
+    }
+    return polysDrawn;
 }
 
 int __cdecl Terrain_IsAutogenExcludedAt(double latDeg, double lonDeg) {
@@ -2806,7 +2873,7 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
             loadOnce(p, [](const char* fp) { append_obx_objects_from_file(fp, false); });
 
             _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\Scenery\\%02d%02d\\scenery\\cvx%02d%02d.bgl", fsxRoot, nfc, nfr, ncc, nrr);
-            loadOnce(p, [](const char* fp) { Terrain_LoadCVXBGL(fp); });
+            loadOnce(p, [](const char* fp) { append_cvx_bgl(fp); });
         }
     }
 

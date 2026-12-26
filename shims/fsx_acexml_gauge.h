@@ -641,6 +641,8 @@ struct FSX_AceElement {
     float fontHeight = 14.0f;
     uint32_t fontColor = 0xFFFFFFFFu;
     int hAlign = 0; // 0 = LEFT, 1 = CENTER, 2 = RIGHT
+    std::string fontFace;
+    bool bold = false;
     std::string gaugeString;
 
     std::vector<FSX_AceElement> children;
@@ -662,6 +664,16 @@ public:
             if (kv.second.srv) kv.second.srv->Release();
         }
         m_texCache.clear();
+        for (auto& kv : m_textCache) {
+            if (kv.second.srv) kv.second.srv->Release();
+        }
+        m_textCache.clear();
+        for (const auto& fp : m_loadedFonts) {
+            RemoveFontResourceExA(fp.c_str(), FR_PRIVATE, nullptr);
+        }
+        m_loadedFonts.clear();
+        m_fontsLoaded = false;
+        if (m_textDc) { DeleteDC(m_textDc); m_textDc = nullptr; }
         if (m_vs) { m_vs->Release(); m_vs = nullptr; }
         if (m_ps) { m_ps->Release(); m_ps = nullptr; }
         if (m_layout) { m_layout->Release(); m_layout = nullptr; }
@@ -672,6 +684,31 @@ public:
     }
 
     void setCabDir(const char* dir) { m_cabDir = dir ? dir : ""; }
+
+    void loadFsxFonts(const char* fsxRoot) {
+        if (m_fontsLoaded || !fsxRoot || !fsxRoot[0]) return;
+        m_fontsLoaded = true;
+        char pattern[MAX_PATH] = {};
+        _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\Fonts\\*", fsxRoot);
+        WIN32_FIND_DATAA fd = {};
+        HANDLE h = FindFirstFileA(pattern, &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::string nm = fd.cFileName;
+            std::string nl = fsx_ace_detail::to_lower(nm);
+            if (nl.size() >= 4 && (nl.compare(nl.size() - 4, 4, ".ttf") == 0 ||
+                                   nl.compare(nl.size() - 4, 4, ".ttc") == 0 ||
+                                   nl.compare(nl.size() - 4, 4, ".fon") == 0)) {
+                char full[MAX_PATH] = {};
+                _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\Fonts\\%s", fsxRoot, fd.cFileName);
+                if (AddFontResourceExA(full, FR_PRIVATE, nullptr) > 0) {
+                    m_loadedFonts.emplace_back(full);
+                }
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
 
     bool loadGauge(const char* xmlFilename, FSX_AceGauge& out) {
         if (m_cabDir.empty() || !xmlFilename) return false;
@@ -762,7 +799,11 @@ private:
 
     std::string m_cabDir;
     std::unordered_map<std::string, FSX_AceTex> m_texCache;
+    std::unordered_map<std::string, FSX_AceTex> m_textCache;
     std::unordered_map<std::string, FSX_AceGauge> m_gauges;
+    std::vector<std::string> m_loadedFonts;
+    bool m_fontsLoaded = false;
+    HDC m_textDc = nullptr;
     ID3D11VertexShader* m_vs = nullptr;
     ID3D11PixelShader* m_ps = nullptr;
     ID3D11InputLayout* m_layout = nullptr;
@@ -856,6 +897,8 @@ private:
                 std::string hal = fsx_ace_detail::to_lower(ha->text);
                 out.hAlign = (hal == "center") ? 1 : (hal == "right" ? 2 : 0);
             }
+            if (const auto* ff = gt->find("FontFace")) out.fontFace = fsx_ace_detail::trim(ff->text);
+            if (const auto* bd = gt->find("Bold")) out.bold = (_stricmp(bd->text.c_str(), "True") == 0);
             if (const auto* gs = gt->find("GaugeString")) out.gaugeString = gs->text;
         }
         for (const auto& ch : n.children) {
@@ -976,7 +1019,7 @@ private:
         }
         if (el.hasText && !el.gaugeString.empty()) {
             std::string str = fsx_ace_detail::format_gauge_string(el.gaugeString, tel);
-            if (!str.empty()) drawText(ctx, gx, gy, el.textW, el.textH, el.fontHeight, el.fontColor, el.hAlign, str);
+            if (!str.empty()) drawText(dev, ctx, gx, gy, el.textW, el.textH, el.fontHeight, el.fontFace, el.bold, el.fontColor, el.hAlign, str);
         }
         for (const auto& ch : el.children) {
             renderElement(dev, ctx, ch, tel, gx + sx, gy + sy);
@@ -1028,9 +1071,128 @@ private:
         }
     }
 
-    void drawText(ID3D11DeviceContext* ctx, float x, float y, float boxW, float boxH,
-                  float fontH, uint32_t color, int hAlign, const std::string& text) {
+    void drawText(ID3D11Device* dev, ID3D11DeviceContext* ctx, float x, float y, float boxW, float boxH,
+                  float fontH, const std::string& fontFace, bool bold, uint32_t color, int hAlign, const std::string& text) {
         if (text.empty() || !m_whiteSrv) return;
+        const int bw = (std::max)(8, (std::min)(512, static_cast<int>(std::ceil(boxW > 1.0f ? boxW : 60.0f))));
+        const int bh = (std::max)(8, (std::min)(128, static_cast<int>(std::ceil(boxH > 1.0f ? boxH : fontH))));
+        const int fh = (std::max)(6, (std::min)(64, static_cast<int>(std::floor(fontH > 4.0f ? fontH : 12.0f))));
+
+        // Render via Windows GDI with privately loaded original FSX fonts (quartz.ttf, glassga.ttf, arialnb.ttf, LCD.TTF, ...)
+        const char* face = fontFace.empty() ? "Arial" : fontFace.c_str();
+        // Match FSX logical font names to exact installed/private TTF faces
+        if (_stricmp(face, "Quartz") == 0) face = "Quartz";
+        else if (_stricmp(face, "Glass Gauge") == 0) face = "Glass Gauge";
+        else if (_stricmp(face, "Arial Narrow") == 0) face = "Arial Narrow";
+
+        char keyBuf[384] = {};
+        _snprintf_s(keyBuf, sizeof(keyBuf), _TRUNCATE, "%s|%d|%d|%d|%d|%d|%s",
+                    face, bold ? 1 : 0, fh, bw, bh, hAlign, text.c_str());
+        std::string key(keyBuf);
+        auto it = m_textCache.find(key);
+        FSX_AceTex* txPtr = nullptr;
+        if (it != m_textCache.end()) {
+            txPtr = &it->second;
+        } else {
+            if (m_textCache.size() >= 512) {
+                for (auto& kv : m_textCache) { if (kv.second.srv) kv.second.srv->Release(); }
+                m_textCache.clear();
+            }
+            if (!m_textDc) m_textDc = CreateCompatibleDC(nullptr);
+            if (m_textDc) {
+                // Supersample 2x for crisp anti-aliased rendering inside D3D11 mipmapped quads
+                const int sw = bw * 2, sh = bh * 2;
+                BITMAPINFO bmi = {};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = sw;
+                bmi.bmiHeader.biHeight = -sh; // top-down
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                void* bits = nullptr;
+                HBITMAP dib = CreateDIBSection(m_textDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (dib && bits) {
+                    HGDIOBJ oldBmp = SelectObject(m_textDc, dib);
+                    memset(bits, 0, static_cast<size_t>(sw) * sh * 4);
+                    SetBkMode(m_textDc, TRANSPARENT);
+                    SetTextColor(m_textDc, RGB(255, 255, 255));
+
+                    int drawH = fh * 2;
+                    HFONT font = CreateFontA(-drawH, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL,
+                                             FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                             OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+                    HGDIOBJ oldFont = SelectObject(m_textDc, font);
+                    RECT calcRc = {0, 0, 0, 0};
+                    DrawTextA(m_textDc, text.c_str(), -1, &calcRc, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+                    const int textW = calcRc.right - calcRc.left;
+                    const int textH = calcRc.bottom - calcRc.top;
+                    // Auto-fit font size down if string exceeds its <Size> box (prevents MCP/PFD clipping!)
+                    float scale = 1.0f;
+                    if (textW > sw - 2 && textW > 0) scale = (std::min)(scale, static_cast<float>(sw - 2) / static_cast<float>(textW));
+                    if (textH > sh && textH > 0)     scale = (std::min)(scale, static_cast<float>(sh) / static_cast<float>(textH));
+                    if (scale < 0.99f) {
+                        SelectObject(m_textDc, oldFont);
+                        DeleteObject(font);
+                        int fitH = (std::max)(8, static_cast<int>(std::floor(drawH * scale)));
+                        font = CreateFontA(-fitH, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL,
+                                           FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                           OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                           ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+                        oldFont = SelectObject(m_textDc, font);
+                    }
+                    RECT rc = {0, 0, sw, sh};
+                    UINT fmt = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER;
+                    fmt |= (hAlign == 1) ? DT_CENTER : ((hAlign == 2) ? DT_RIGHT : DT_LEFT);
+                    DrawTextA(m_textDc, text.c_str(), -1, &rc, fmt);
+                    GdiFlush();
+
+                    // Convert white-on-black DIB into white RGB + luminance alpha
+                    uint8_t* px = static_cast<uint8_t*>(bits);
+                    const size_t total = static_cast<size_t>(sw) * sh;
+                    for (size_t p = 0; p < total; ++p) {
+                        uint8_t a = px[p * 4 + 1]; // green channel = luminance
+                        px[p * 4 + 0] = 255;
+                        px[p * 4 + 1] = 255;
+                        px[p * 4 + 2] = 255;
+                        px[p * 4 + 3] = a;
+                    }
+
+                    FSX_AceTex nt;
+                    D3D11_TEXTURE2D_DESC td = {};
+                    td.Width = static_cast<UINT>(sw); td.Height = static_cast<UINT>(sh);
+                    td.MipLevels = 0; td.ArraySize = 1;
+                    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    td.SampleDesc.Count = 1;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+                    ID3D11Texture2D* tex = nullptr;
+                    if (SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
+                        ctx->UpdateSubresource(tex, 0, nullptr, bits, static_cast<UINT>(sw * 4), 0);
+                        if (SUCCEEDED(dev->CreateShaderResourceView(tex, nullptr, &nt.srv))) {
+                            ctx->GenerateMips(nt.srv);
+                            nt.w = bw; nt.h = bh;
+                        }
+                        tex->Release();
+                    }
+                    SelectObject(m_textDc, oldFont);
+                    DeleteObject(font);
+                    SelectObject(m_textDc, oldBmp);
+                    DeleteObject(dib);
+                    auto res = m_textCache.emplace(key, nt);
+                    txPtr = &res.first->second;
+                } else if (dib) {
+                    DeleteObject(dib);
+                }
+            }
+        }
+        if (txPtr && txPtr->srv) {
+            drawQuad(ctx, txPtr->srv, nullptr, x, y, static_cast<float>(bw), static_cast<float>(bh),
+                     0, 0, 0, false, color, 0, 0, 1, 1);
+            return;
+        }
+        // Fallback 5x7 bitmap glyphs if GDI unavailable
         float pixH = (fontH > 4.0f ? fontH : 12.0f) / 7.0f;
         float pixW = pixH * 0.9f;
         float charAdv = pixW * 6.0f;

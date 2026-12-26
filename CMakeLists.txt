@@ -54,7 +54,7 @@ add_library(g3d SHARED
     shims/g3d_shim.def
 )
 set_target_properties(g3d PROPERTIES PREFIX "" OUTPUT_NAME "g3d")
-target_link_libraries(g3d PRIVATE d3d11 d3dcompiler)
+target_link_libraries(g3d PRIVATE d3d11 d3dcompiler gdi32)
 
 add_library(terrain SHARED
     shims/terrain_shim.cpp

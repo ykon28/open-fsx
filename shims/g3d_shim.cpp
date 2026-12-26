@@ -37,6 +37,13 @@ struct FrameConstants {
     XMFLOAT4   fogColor;    // xyz = horizon fog color, w = fogStart
     XMFLOAT4   windParams;  // x = windDirRad, y = windSpeedKts, z = 0, w = 0
     XMFLOAT4   terrainRect; // x = baseX, y = baseZ, z = invSpan, w = hasWaterMask
+    XMFLOAT4   waterOpt;    // x = specPow, y = specBoost, z = specBlend, w = whiteCapPow
+    XMFLOAT4   waterUvScale;// layer 1, 2, 3, detail*5
+    XMFLOAT4   waterRotDeg; // layer 1, 2, 3, detail rotation (deg)
+    XMFLOAT4   waterBlend;  // layer 1, 2, 3, detail blend weight
+    XMFLOAT4   waterWind;   // layer 1, 2, 3, detail wind weight
+    XMFLOAT4   waterTimeX;  // layer 1, 2, 3, detail fTimeX
+    XMFLOAT4   waterTimeY;  // layer 1, 2, 3, detail fTimeY
     XMFLOAT4X4 worldMat;
 };
 
@@ -53,8 +60,9 @@ Texture2D    g_waterCap  : register(t8);
 Texture2D    g_waterMask : register(t9);
 Texture2D    g_detailTex : register(t10);
 Texture2D    g_lmTex     : register(t11);
-SamplerState g_samp      : register(s0);
-SamplerState g_clampSamp : register(s1);
+SamplerState g_samp          : register(s0);
+SamplerState g_clampSamp     : register(s1);
+SamplerState g_waterBumpSamp : register(s2);
 cbuffer FrameConstants : register(b0) {
     matrix transform;
     float4 camPos;
@@ -63,6 +71,13 @@ cbuffer FrameConstants : register(b0) {
     float4 fogColor;
     float4 windParams;
     float4 terrainRect;
+    float4 waterOpt;
+    float4 waterUvScale;
+    float4 waterRotDeg;
+    float4 waterBlend;
+    float4 waterWind;
+    float4 waterTimeX;
+    float4 waterTimeY;
     matrix worldMat;
 };
 struct VS_IN {
@@ -149,11 +164,12 @@ float noise2D(float2 p) {
     float d = hash21(i + float2(1.0f, 1.0f));
     return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 }
+// Authentic FSX Water40.fx ComputeTextureCoordinates (gentle, realistic ocean swell drift)
 float2 computeWaterBumpUV(float2 xz, float rotDeg, float uvScale, float sx, float sy, float t) {
     float waveDir = windParams.x + radians(rotDeg);
-    float2 bmp = fmod(xz * (uvScale * 0.00045f), 256.0f);
+    float2 bmp = fmod(xz * (uvScale * 0.0004f), 256.0f);
     float2 sc = float2(sin(waveDir), cos(waveDir));
-    float2 tb = bmp + t * float2(sx, sy) * 0.012f;
+    float2 tb = bmp + (t * float2(sx, sy) * 0.0000047f);
     return float2(tb.x * sc.y - tb.y * sc.x, tb.x * sc.x + tb.y * sc.y);
 }
 float4 PS_Main(PS_IN input) : SV_TARGET {
@@ -336,11 +352,11 @@ const char* kCleanRoomHlsl2 = R"(
         float t0 = (baseY - camPos.y) / (abs(viewDir.y) > 1e-4f ? viewDir.y : 1e-4f);
         float t1 = (topY  - camPos.y) / (abs(viewDir.y) > 1e-4f ? viewDir.y : 1e-4f);
         float tEnter = max(0.0f, min(t0, t1));
-        float tExit  = min(22000.0f, max(t0, t1));
+        float tExit  = min(38000.0f, max(t0, t1));
         if (camPos.y >= baseY && camPos.y <= topY) {
             tEnter = 0.0f;
-            tExit  = (viewDir.y > 0.0f) ? min(22000.0f, t1) : min(22000.0f, t0);
-            if (tExit <= 0.0f) tExit = 22000.0f;
+            tExit  = (viewDir.y > 0.0f) ? min(38000.0f, t1) : min(38000.0f, t0);
+            if (tExit <= 0.0f) tExit = 38000.0f;
         }
         if (tExit <= tEnter + 10.0f) discard;
 
@@ -385,30 +401,37 @@ const char* kCleanRoomHlsl2 = R"(
         }
         float cloudAlpha = saturate((1.0f - transmittance) * (1.0f + nightFactor * 0.95f));
         if (cloudAlpha < 0.01f) discard;
-        float distFade = 1.0f - saturate((tEnter - 10000.0f) / 12000.0f);
+        float distFade = 1.0f - saturate((tEnter - 20000.0f) / 18000.0f);
         float3 finalCol = lerp(fogColor.rgb, accumCol / max(cloudAlpha, 0.001f), distFade);
         return float4(finalCol, cloudAlpha * distFade);
     }
 
     float blueDom = (texFlags.y < -0.5f) ? -1.0f : min(input.col.b - input.col.g * 1.12f, input.col.b - input.col.r * 1.45f);
-    if (terrainRect.w > 0.5f) {
+    bool hasSdfMask = (terrainRect.w > 0.5f && texFlags.y >= -0.5f);
+    float shoreDistM = -300.0f;
+    float vecMaskVal = 0.0f;
+    if (hasSdfMask) {
         float2 maskUV = (input.worldPos.xz - terrainRect.xy) * terrainRect.z;
-        float vecMask = g_waterMask.Sample(g_clampSamp, maskUV).r;
-        blueDom = (vecMask - 0.5f) * 2.0f;
+        float2 wmRG = g_waterMask.Sample(g_clampSamp, maskUV).rg;
+        vecMaskVal = wmRG.r;
+        // Signed distance in [-1, +1] mapped to [-300 m, +300 m] (0 = exact shoreline)
+        blueDom = (wmRG.g - 0.5f) * 2.0f;
+        shoreDistM = blueDom * 300.0f;
     }
-    float shoreZone = (texFlags.y < -0.5f) ? 0.0f : saturate(1.0f - abs(blueDom) * 2.2f);
-    if (terrainRect.w > 0.5f) {
-        // Prevent CVX water mask / animated surf from climbing steep coastal cliffs.
-        shoreZone *= 1.0f - smoothstep(2.0f, 8.0f, input.worldPos.y);
+    float shoreZone = (texFlags.y < -0.5f) ? 0.0f : saturate(1.0f - abs(blueDom) * 2.5f);
+    if (hasSdfMask) {
+        shoreZone *= 1.0f - smoothstep(2.5f, 9.0f, input.worldPos.y);
     }
-    float cNoise = (noise2D(input.worldPos.xz * 0.0065f) - 0.5f) * 0.14f
-                 + (noise2D(input.worldPos.xz * 0.0220f) - 0.5f) * 0.05f;
+    // Very subtle shoreline micro-organic perturbation (no blocky warping at altitude)
+    float noiseFade = 1.0f - smoothstep(1500.0f, 6500.0f, viewDist);
+    float cNoise = ((noise2D(input.worldPos.xz * 0.012f) - 0.5f) * 0.045f
+                  + (noise2D(input.worldPos.xz * 0.036f) - 0.5f) * 0.018f) * noiseFade;
     float bluePerturbed = blueDom + cNoise * shoreZone;
-    float aaWidth = max(fwidth(bluePerturbed) * 2.0f, 0.045f);
+    float aaWidth = max(fwidth(bluePerturbed) * 1.5f, hasSdfMask ? 0.010f : 0.045f);
     float waterMask = (texFlags.y < -0.5f) ? 0.0f : smoothstep(-aaWidth, aaWidth, bluePerturbed);
-    if (terrainRect.w > 0.5f) {
-        // Keep sea water off steep coastal cliffs while avoiding 200m mesh-grid stairstepping on low flats (e.g. LGAD).
-        waterMask *= 1.0f - smoothstep(3.5f, 11.0f, input.worldPos.y);
+    if (hasSdfMask) {
+        // Keep sea water off steep coastal cliffs without stairstepping on flat coasts.
+        waterMask *= 1.0f - smoothstep(3.5f, 11.5f, input.worldPos.y);
     }
 
     float4 texCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -460,85 +483,139 @@ const char* kCleanRoomHlsl2 = R"(
         float3 lmCol = g_lmTex.Sample(g_samp, input.uv).rgb;
         litCol.rgb += lmCol * nightFactor * 1.15f;
     }
-    if (waterMask < 0.999f && shoreZone > 0.01f && terrainRect.w > 0.5f) {
-        float beachMask = smoothstep(-0.18f, -0.01f, bluePerturbed) * (1.0f - waterMask);
-        litCol.rgb = lerp(litCol.rgb, float3(0.75f, 0.69f, 0.53f) * sunFactor, beachMask * 0.75f);
+    if (waterMask < 0.999f && shoreZone > 0.01f && hasSdfMask) {
+        // Natural beach sand / wet shore edge derived from signed distance (0 .. -55 m)
+        float beachMask = (1.0f - smoothstep(-55.0f, -4.0f, -shoreDistM)) * (1.0f - waterMask);
+        float wetBand   = (1.0f - smoothstep(-16.0f, 0.0f, -shoreDistM)) * (1.0f - waterMask);
+        float3 drySand  = float3(0.76f, 0.70f, 0.54f) * sunFactor;
+        float3 wetSand  = float3(0.46f, 0.42f, 0.34f) * sunFactor;
+        litCol.rgb = lerp(litCol.rgb, lerp(drySand, wetSand, wetBand), beachMask * 0.78f);
     }
 
     if (waterMask > 0.001f) {
-        // FSX Water40.fx-derived multi-layer animated water + whitecaps + Fresnel + sun specular
+)" R"(
+        // Authentic FSX Water40.fx 4-layer animated normal map + whitecaps + Fresnel + sun/moon specular
         float t = camPos.w;
-        float windFactor = 0.9f + sqrt(max(windParams.y, 1.0f) / 32.0f) * 0.25f;
-        float2 uv1 = computeWaterBumpUV(input.worldPos.xz,   0.0f, 12.0f,  0.40f, -0.40f, t);
-        float2 uv2 = computeWaterBumpUV(input.worldPos.xz,  42.0f, 19.0f, -0.55f,  0.35f, t);
-        float2 uv3 = computeWaterBumpUV(input.worldPos.xz, -35.0f, 27.0f,  0.30f,  0.60f, t);
-        float2 uvD = computeWaterBumpUV(input.worldPos.xz,  18.0f, 65.0f, -0.80f, -0.50f, t);
+        float windFactor = 0.85f + sqrt(max(windParams.y, 0.0f) / 32.0f) * 0.2f;
+        float2 uv1 = computeWaterBumpUV(input.worldPos.xz, waterRotDeg.x, waterUvScale.x, waterTimeX.x, waterTimeY.x, t);
+        float2 uv2 = computeWaterBumpUV(input.worldPos.xz, waterRotDeg.y, waterUvScale.y, waterTimeX.y, waterTimeY.y, t);
+        float2 uv3 = computeWaterBumpUV(input.worldPos.xz, waterRotDeg.z, waterUvScale.z, waterTimeX.z, waterTimeY.z, t);
+        float2 uvD = computeWaterBumpUV(input.worldPos.xz, waterRotDeg.w, waterUvScale.w, waterTimeX.w, waterTimeY.w, t);
 
-        float DetailBumpBlend = pow(saturate(1.0f - viewDist / 350.0f), 2.0f);
-        float3 Bump = float3(0.0f, 0.0f, 0.45f);
+        float b1w = waterBlend.x * windFactor * waterWind.x * 0.52f;
+        float b2w = waterBlend.y * windFactor * waterWind.y * 0.52f;
+        float b3w = waterBlend.z * windFactor * waterWind.z * 0.52f;
+        float bDw = waterBlend.w * windFactor * waterWind.w * 0.45f;
+
+        float DetailBumpBlend = pow(saturate(1.0f - viewDist / 250.0f), 2.0f);
         float crashFactor = 0.0f;
+        float3 Bump = float3(0.0f, 0.0f, 0.55f);
 
-        float3 b1 = normalize(g_waterTex.Sample(g_samp, uv1).xyz * 2.0f - 1.0f);
-        crashFactor += 0.40f * (1.0f - abs(dot(b1, Bump)));
-        Bump = normalize(Bump + 0.40f * b1);
+        float3 bDet = normalize(g_waterDet.Sample(g_waterBumpSamp, uvD).xyz * 2.0f - 1.0f) * bDw;
 
-        float3 b2 = normalize(g_waterTex2.Sample(g_samp, uv2).xyz * 2.0f - 1.0f) * 0.35f;
-        crashFactor += 0.35f * (1.0f - abs(dot(b2, Bump)));
-        Bump = normalize(Bump + b2);
+        float3 tmp1 = normalize(g_waterTex.Sample(g_waterBumpSamp, uv1).xyz * 2.0f - 1.0f);
+        crashFactor += b1w * (1.0f - abs(dot(tmp1, Bump)));
+        Bump = normalize(Bump + b1w * tmp1);
 
-        float3 b3 = normalize(g_waterTex3.Sample(g_samp, uv3).xyz * 2.0f - 1.0f) * 0.25f;
-        crashFactor += 0.25f * (1.0f - abs(dot(b3, Bump)));
-        Bump = normalize(Bump + b3);
+        float3 tmp2 = b2w * normalize(g_waterTex2.Sample(g_waterBumpSamp, uv2).xyz * 2.0f - 1.0f);
+        crashFactor += b2w * (1.0f - abs(dot(tmp2, Bump)));
+        Bump = normalize(Bump + tmp2);
 
-        float3 bDet = normalize(g_waterDet.Sample(g_samp, uvD).xyz * 2.0f - 1.0f) * 0.30f;
+        float3 tmp3 = b3w * normalize(g_waterTex3.Sample(g_waterBumpSamp, uv3).xyz * 2.0f - 1.0f);
+        crashFactor += b3w * (1.0f - abs(dot(tmp3, Bump)));
+        Bump = normalize(Bump + tmp3);
+
         Bump = normalize(float3(Bump.xy + DetailBumpBlend * bDet.xy, Bump.z));
-        float waveDistAtten = 1.0f - smoothstep(800.0f, 5000.0f, viewDist);
-        float normScale = 0.08f + 0.37f * waveDistAtten;
+
+        // Strong smooth distance attenuation eliminates shimmering across the distant sea
+        float waveDistAtten = 1.0f - smoothstep(800.0f, 4200.0f, viewDist);
+        float normScale = 0.04f + 0.56f * waveDistAtten;
         float3 vSurfaceNorm = normalize(float3(Bump.x * normScale, Bump.z, Bump.y * normScale));
+
+        // Refract waves near the coast so swells & ripples naturally turn and roll toward the shoreline
+        if (hasSdfMask && shoreDistM < 300.0f && waveDistAtten > 0.01f) {
+            float2 muv = (input.worldPos.xz - terrainRect.xy) * terrainRect.z;
+            const float eps = 1.0f / 2048.0f;
+            float gL = g_waterMask.SampleLevel(g_clampSamp, muv - float2(eps, 0.0f), 1.0f).g;
+            float gR = g_waterMask.SampleLevel(g_clampSamp, muv + float2(eps, 0.0f), 1.0f).g;
+            float gD = g_waterMask.SampleLevel(g_clampSamp, muv - float2(0.0f, eps), 1.0f).g;
+            float gU = g_waterMask.SampleLevel(g_clampSamp, muv + float2(0.0f, eps), 1.0f).g;
+            // g decreases from ocean (1) -> shore (0.5) -> land (0), so -grad points toward the coast
+            float2 shoreGrad = float2(gL - gR, gD - gU);
+            float gLen = length(shoreGrad);
+            if (gLen > 0.002f) {
+                float2 shoreDir = shoreGrad / gLen;
+                float coastalBlend = (1.0f - smoothstep(20.0f, 260.0f, shoreDistM)) * waveDistAtten;
+                // Gentle inward-traveling swell phase (increasing t moves crests toward decreasing shoreDistM)
+                float swellPhase = shoreDistM * 0.14f + t * 0.0023f;
+                float swellSlope = cos(swellPhase) * 0.18f * coastalBlend;
+                float3 coastalNorm = normalize(float3(shoreDir.x * swellSlope, 1.0f, shoreDir.y * swellSlope));
+                vSurfaceNorm = normalize(lerp(vSurfaceNorm, coastalNorm, coastalBlend * 0.60f));
+            }
+        }
 
         // Use flat sea-level Y for water view vector so sloped coastal triangles never show seams
         float3 waterViewDir = normalize(float3(wPos.x, 0.0f, wPos.z) - camPos.xyz);
 
-        crashFactor = saturate((0.8f + windParams.y / 32.0f) * pow(1.45f * crashFactor, 6.0f)) * waveDistAtten;
-        float3 whiteCap = g_waterCap.Sample(g_samp, uv1 * 10.0f).rgb;
+        // FSX Water40.fx whitecaps from colliding wave layers (txBump[4] = OceanHeight20FieldLayer5.dds)
+        float wcRaw = pow(max(waterOpt.w * (crashFactor * 0.85f), 0.0f), 14.0f);
+        crashFactor = saturate((0.6f + windParams.y / 32.0f) * wcRaw) * waveDistAtten;
+        float3 whiteCap = g_waterCap.Sample(g_samp, uv1 * 3.0f).rgb;
 
         float lightFactor_sun = saturate(dot(sun, vSurfaceNorm));
         float3 vHN = normalize(sun - waterViewDir);
         float specBase = saturate(dot(vSurfaceNorm, vHN));
-        float specPow  = lerp(24.0f, 96.0f, waveDistAtten);
-        float specularFactor = 0.50f * pow(specBase, specPow) * (0.20f + 0.80f * waveDistAtten);
+        float specPow  = lerp(32.0f, max(waterOpt.x, 8.0f), waveDistAtten);
+        float specularFactor = waterOpt.z * 0.65f * pow(max(waterOpt.y * specBase, 0.0f), specPow) * dayFactor * (0.18f + 0.82f * waveDistAtten);
+
+        // FSX Water40.fx Fresnel curve (smooth sky reflection ramping toward horizon)
+        float ndotv = saturate(dot(-waterViewDir, vSurfaceNorm));
+        float fresnel = 1.0f - pow(smoothstep(0.0f, 1.0f, ndotv), 0.5f);
+        fresnel = lerp(0.10f, 0.90f, fresnel);
 
         float3 reflDir = reflect(waterViewDir, vSurfaceNorm);
-        float3 reflSky = lerp(fogColor.rgb, float3(0.11f, 0.28f, 0.56f), pow(saturate(reflDir.y), 0.55f));
-        float fresnel = 0.08f + 0.78f * pow(1.0f - saturate(dot(-waterViewDir, vSurfaceNorm)), 4.0f);
+        float3 skyZenith  = lerp(float3(0.02f, 0.04f, 0.08f), float3(0.10f, 0.27f, 0.56f), dayFactor);
+        float3 skyHorizon = fogColor.rgb;
+        float3 reflSky = lerp(skyHorizon, skyZenith, pow(saturate(reflDir.y), 0.55f)) + (pow(crashFactor * 0.5f, 2.0f));
 
-        float shallowMask = 1.0f - smoothstep(0.0f, 0.28f, bluePerturbed);
-        float3 baseWater = lerp(float3(0.04f, 0.16f, 0.32f), float3(0.09f, 0.36f, 0.46f), shallowMask);
-        float3 waterCol = (0.72f * lightFactor_sun * dayFactor + lerp(0.12f, 0.58f, dayFactor)) * lerp(baseWater, reflSky, fresnel);
+        // Bathymetry color from exact signed distance to shore (0 m .. 260 m)
+        float shallowMask = hasSdfMask ? (1.0f - smoothstep(0.0f, 260.0f, shoreDistM))
+                                       : (1.0f - smoothstep(0.0f, 0.28f, bluePerturbed));
+        float3 deepWater    = float3(0.03f, 0.14f, 0.29f) * lerp(0.16f, 1.0f, dayFactor);
+        float3 shallowWater = float3(0.09f, 0.38f, 0.48f) * lerp(0.16f, 1.0f, dayFactor);
+        float3 baseWater    = lerp(deepWater, shallowWater, shallowMask);
 
-        // Animated rolling shore surf & wave splashing along coastlines
-        float shoreDist = saturate(bluePerturbed / 0.24f);
-        float wavePhase1 = frac(shoreDist * 2.5f + t * 0.22f);
-        float wavePhase2 = frac(shoreDist * 2.5f + t * 0.22f + 0.5f);
-        float crest1 = smoothstep(0.0f, 0.15f, wavePhase1) * smoothstep(0.55f, 0.15f, wavePhase1);
-        float crest2 = smoothstep(0.0f, 0.15f, wavePhase2) * smoothstep(0.55f, 0.15f, wavePhase2);
-        float splashNoise = g_waterCap.Sample(g_samp, input.worldPos.xz * 0.035f + float2(t * 0.02f, -t * 0.015f)).r;
-        float shoreSplash = saturate((crest1 + crest2) * (0.55f + 0.75f * splashNoise) * (1.0f - shoreDist) * 1.35f);
-        float edgeWash = smoothstep(0.08f, 0.0f, shoreDist) * (0.5f + 0.5f * sin(t * 1.6f + noise2D(input.worldPos.xz * 0.02f) * 6.283f));
-        float totalSurf = saturate(shoreSplash + edgeWash * 0.65f) * waveDistAtten;
+        float3 litBase  = (0.70f * lightFactor_sun * dayFactor + lerp(0.14f, 0.52f, dayFactor)) * baseWater;
+        float3 waterCol = lerp(litBase, reflSky, fresnel);
 
-        waterCol = lerp(waterCol, float3(0.88f, 0.93f, 0.96f) * (0.72f + 0.28f * lightFactor_sun), totalSurf * 0.75f);
-        waterCol = lerp(waterCol, (0.8f * lightFactor_sun + 0.2f) * whiteCap, crashFactor * 0.65f);
+        // Gentle animated shore surf rolling inward parallel to the exact coastline contour (0 .. 90 m)
+        float shoreFrac = hasSdfMask ? saturate(shoreDistM / 90.0f) : saturate(bluePerturbed / 0.24f);
+        float wavePhase1 = frac(shoreFrac * 2.2f + t * 0.00042f);
+        float wavePhase2 = frac(shoreFrac * 2.2f + t * 0.00042f + 0.5f);
+        float crest1 = smoothstep(0.0f, 0.14f, wavePhase1) * smoothstep(0.45f, 0.14f, wavePhase1);
+        float crest2 = smoothstep(0.0f, 0.14f, wavePhase2) * smoothstep(0.45f, 0.14f, wavePhase2);
+        float splashNoise = g_waterCap.Sample(g_samp, input.worldPos.xz * 0.025f + float2(t * 0.000033f, -t * 0.000025f)).r;
+        float shoreSplash = saturate((crest1 + crest2) * (0.45f + 0.75f * splashNoise) * (1.0f - shoreFrac) * 1.15f);
+        float edgeWash = smoothstep(0.14f, 0.0f, shoreFrac) * (0.5f + 0.5f * sin(t * 0.0075f + noise2D(input.worldPos.xz * 0.02f) * 6.283f));
+        float totalSurf = saturate(shoreSplash + edgeWash * 0.50f) * waveDistAtten * dayFactor;
+
+        waterCol = lerp(waterCol, float3(0.88f, 0.93f, 0.96f) * (0.72f + 0.28f * lightFactor_sun), totalSurf * 0.70f);
+        waterCol = lerp(waterCol, (0.8f * lightFactor_sun + 0.2f) * whiteCap, crashFactor * 0.60f);
         float3 glintCol = lerp(float3(1.0f, 0.68f, 0.34f), float3(1.0f, 0.95f, 0.86f), saturate(sun.y * 2.5f));
         waterCol += glintCol * specularFactor;
         litCol = lerp(litCol, float4(waterCol, 1.0f), waterMask);
     }
-    // Sun-aligned Mie aerial-perspective glow + subtle altitude haze thinning + soft highlight roll-off
+    // Authentic FSX FuncLibrary.fxh FogPS exponential atmospheric scattering (1:1 port),
+    // combined with the 43.5..67.5 km camera-centered horizon dissolve (no stepping or seams).
     float3 fragViewDir = normalize(wPos - camPos.xyz);
     float mieGlow = pow(saturate(dot(fragViewDir, sun)), 6.0f) * dayFactor * (0.35f + 0.65f * duskFactor);
     float3 scatterFog = fogColor.rgb + lerp(float3(1.0f, 0.58f, 0.26f), float3(1.0f, 0.92f, 0.78f), saturate(sun.y * 2.0f)) * mieGlow * 0.42f;
-    float altHazeScale = 1.0f - saturate((wPos.y - 600.0f) / 3800.0f) * 0.32f;
-    float finalFog = saturate(input.fog * altHazeScale);
+    float altHazeScale = 1.0f - saturate((wPos.y - 600.0f) / 3800.0f) * 0.35f;
+    float fogDensity = (1.0f / max(sunDir.w, 1000.0f)) * altHazeScale;
+    float fogCoeff = saturate(exp(-viewDist * fogDensity)); // FSX: 1.0 / pow(E, dist * density)
+    float camHorizDist = length(wPos.xz - camPos.xz);
+    float tEdge = smoothstep(43500.0f, 67500.0f, camHorizDist);
+    float finalFog = max(1.0f - fogCoeff, tEdge * tEdge);
     float3 outRgb = lerp(litCol.rgb, scatterFog, finalFog);
     // Soft Reinhard-style highlight roll-off above 0.85 to prevent harsh clipping
     float maxC = max(outRgb.r, max(outRgb.g, outRgb.b));
@@ -559,7 +636,7 @@ enum RenderBucket {
     BUCKET_COUNT   = 5
 };
 
-constexpr int kGridN = 193; // 193x193 vertices = 192x192 quads (19.2 km half-span @ 200 m)
+constexpr int kGridN = 257; // 257x257 vertices = 256x256 quads (70.4 km half-span @ 550 m)
 
 HMODULE                  g_hG2d         = nullptr;
 ID3D11Device*            g_dev          = nullptr;
@@ -621,6 +698,7 @@ ID3D11ShaderResourceView* g_detTexSrv    = nullptr;
 ID3D11Texture2D*          g_waterMaskTex = nullptr;
 ID3D11ShaderResourceView* g_waterMaskSrv = nullptr;
 ID3D11SamplerState*       g_clampSamp    = nullptr;
+ID3D11SamplerState*       g_waterBumpSamp = nullptr;
 float                     g_terrainBaseX = 0.0f;
 float                     g_terrainBaseZ = 0.0f;
 float                     g_terrainInvSpan = 0.0f;
@@ -989,6 +1067,7 @@ FSXGaugeTextureSet        g_vcGauges;
 using TerrElevFn     = int(__cdecl*)(double, double, double*);
 using TerrGetLcTexFn = int(__cdecl*)(double, double, int, char*, int);
 using TerrIsWaterFn  = int(__cdecl*)(double, double);
+using TerrRastWmFn   = int(__cdecl*)(double, double, double, double, int32_t, int32_t, uint8_t*);
 using TerrGetMdlFn   = int(__cdecl*)(const char*, const uint8_t*, uint8_t*, uint32_t, uint32_t*, char*, int);
 using TerrExclAgnFn  = int(__cdecl*)(double, double);
 using TerrRegClassFn = int(__cdecl*)(double, double, int, uint8_t*, uint8_t*, uint8_t*);
@@ -997,6 +1076,7 @@ TerrElevFn     g_pTerrElev    = nullptr;
 TerrGetLcTexFn g_pTerrLcTex   = nullptr;
 TerrGetLcTexFn g_pTerrApTex   = nullptr;
 TerrIsWaterFn  g_pTerrIsWater = nullptr;
+TerrRastWmFn   g_pTerrRastWm  = nullptr;
 TerrGetMdlFn   g_pTerrGetMdl  = nullptr;
 TerrExclAgnFn  g_pTerrExclAgn = nullptr;
 TerrRegClassFn g_pTerrRegClass = nullptr;
@@ -1698,13 +1778,24 @@ int __cdecl G3D_Init(void) {
     clampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     g_dev->CreateSamplerState(&clampDesc, &g_clampSamp);
 
+    // Anisotropic wave normal sampler with zero negative mip bias (prevents distant shimmering)
+    D3D11_SAMPLER_DESC wbDesc = {};
+    wbDesc.Filter = D3D11_FILTER_ANISOTROPIC;
+    wbDesc.MaxAnisotropy = 8;
+    wbDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+    wbDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
+    wbDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+    wbDesc.MipLODBias = 0.0f;
+    wbDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    g_dev->CreateSamplerState(&wbDesc, &g_waterBumpSamp);
+
     {
         D3D11_TEXTURE2D_DESC wmd = {};
-        wmd.Width = 1024;
-        wmd.Height = 1024;
+        wmd.Width = 2048;
+        wmd.Height = 2048;
         wmd.MipLevels = 0; // Full mipmap chain for clean distant coastlines
         wmd.ArraySize = 1;
-        wmd.Format = DXGI_FORMAT_R8_UNORM;
+        wmd.Format = DXGI_FORMAT_R8G8_UNORM; // R = AA water mask, G = signed distance to shore (-300m..+300m)
         wmd.SampleDesc.Count = 1;
         wmd.Usage = D3D11_USAGE_DEFAULT;
         wmd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -1724,6 +1815,7 @@ int __cdecl G3D_Init(void) {
     if (g_hTerr) {
         g_pTerrElev    = reinterpret_cast<TerrElevFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(10))));
         g_pTerrIsWater = reinterpret_cast<TerrIsWaterFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(38))));
+        g_pTerrRastWm  = reinterpret_cast<TerrRastWmFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(65))));
         g_pTerrLcTex   = reinterpret_cast<TerrGetLcTexFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(42))));
         g_pTerrApTex   = reinterpret_cast<TerrGetLcTexFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(43))));
         g_pTerrGetMdl  = reinterpret_cast<TerrGetMdlFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(49))));
@@ -1866,8 +1958,10 @@ int __cdecl G3D_Init(void) {
     g_waterTexSrv  = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer1.dds");
     g_waterTex2Srv = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer2.dds");
     g_waterTex3Srv = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer3.dds");
-    g_waterDetSrv  = load_fsx_rel_srv("Texture\\OceanHeight20FieldHigh.dds");
-    g_waterCapSrv  = load_fsx_rel_srv("Scenery\\World\\Texture\\water_detail01.bmp");
+    g_waterDetSrv  = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer4.dds");
+    if (!g_waterDetSrv) g_waterDetSrv = load_fsx_rel_srv("Texture\\OceanHeight20FieldHigh.dds");
+    g_waterCapSrv  = load_fsx_rel_srv("Texture\\OceanHeight20FieldLayer5.dds");
+    if (!g_waterCapSrv) g_waterCapSrv = load_fsx_rel_srv("Scenery\\World\\Texture\\water_detail01.bmp");
 
     // Build Sky Dome hemisphere (radius 18 km, centered on camera at draw time)
     {
@@ -2029,6 +2123,7 @@ void __cdecl G3D_Deinit(void) {
     g_chunkCenterZ = 1e9f;
     g_pTerrElev = nullptr;
     g_pTerrIsWater = nullptr;
+    g_pTerrRastWm  = nullptr;
     g_pTerrLcTex = nullptr;
     g_pTerrApTex = nullptr;
     g_pTerrGetMdl = nullptr;
@@ -2081,9 +2176,10 @@ void __cdecl G3D_Deinit(void) {
     g_aiDrawList.clear();
     if (g_jetwayVb) { g_jetwayVb->Release(); g_jetwayVb = nullptr; }
     g_jetwayDrawList.clear();
-    if (g_waterMaskSrv) { g_waterMaskSrv->Release(); g_waterMaskSrv = nullptr; }
-    if (g_waterMaskTex) { g_waterMaskTex->Release(); g_waterMaskTex = nullptr; }
-    if (g_clampSamp)    { g_clampSamp->Release();    g_clampSamp = nullptr; }
+    if (g_waterMaskSrv)  { g_waterMaskSrv->Release();  g_waterMaskSrv = nullptr; }
+    if (g_waterMaskTex)  { g_waterMaskTex->Release();  g_waterMaskTex = nullptr; }
+    if (g_waterBumpSamp) { g_waterBumpSamp->Release(); g_waterBumpSamp = nullptr; }
+    if (g_clampSamp)     { g_clampSamp->Release();     g_clampSamp = nullptr; }
     if (g_waterCapSrv)  { g_waterCapSrv->Release();  g_waterCapSrv = nullptr; }
     if (g_waterDetSrv)  { g_waterDetSrv->Release();  g_waterDetSrv = nullptr; }
     if (g_waterTex3Srv) { g_waterTex3Srv->Release(); g_waterTex3Srv = nullptr; }
@@ -2673,15 +2769,34 @@ static const AgnCpuSubMesh& get_or_load_agn_cpu_mesh(const uint8_t guid[16]) {
                             float shade = 0.68f + 0.32f * (ndotl > 0.0f ? ndotl : 0.0f);
                             mesh.verts.push_back({pw.x, pw.y, pw.z, shade, shade, shade, 1.0f, rv.u, rv.v, 0,0,0,0});
                         }
+                        // Deduplicate exact/back-to-back coplanar triangles across PARTs (eliminates z-fighting under CULL_NONE)
+                        std::vector<uint64_t> triKeys;
+                        triKeys.reserve(indeCnt / 3u + 1u);
+                        auto quantPos = [](const VertexPosColor& v) -> uint64_t {
+                            int64_t qx = static_cast<int64_t>(llroundf(v.x * 100.0f)) & 0x1FFFFF;
+                            int64_t qy = static_cast<int64_t>(llroundf(v.y * 100.0f)) & 0x1FFFFF;
+                            int64_t qz = static_cast<int64_t>(llroundf(v.z * 100.0f)) & 0x1FFFFF;
+                            return static_cast<uint64_t>((qx << 42) | (qy << 21) | qz);
+                        };
                         for (uint32_t ii = 0; ii + 2 < indeCnt; ii += 3) {
                             uint16_t i0 = 0, i1 = 0, i2 = 0;
                             memcpy(&i0, indePtr + (indeOff + ii) * 2u, 2);
                             memcpy(&i1, indePtr + (indeOff + ii + 1u) * 2u, 2);
                             memcpy(&i2, indePtr + (indeOff + ii + 2u) * 2u, 2);
                             if (i0 < vertCnt && i1 < vertCnt && i2 < vertCnt) {
-                                mesh.indices.push_back(baseV + i0);
-                                mesh.indices.push_back(baseV + i1);
-                                mesh.indices.push_back(baseV + i2);
+                                uint32_t a = baseV + i0, b = baseV + i1, c = baseV + i2;
+                                uint64_t h0 = quantPos(mesh.verts[a]);
+                                uint64_t h1 = quantPos(mesh.verts[b]);
+                                uint64_t h2 = quantPos(mesh.verts[c]);
+                                uint64_t tk = h0 ^ h1 ^ h2 ^ (h0 + h1 + h2) * 0x9e3779b97f4a7c15ULL;
+                                bool dup = false;
+                                for (uint64_t ex : triKeys) { if (ex == tk) { dup = true; break; } }
+                                if (!dup) {
+                                    triKeys.push_back(tk);
+                                    mesh.indices.push_back(a);
+                                    mesh.indices.push_back(b);
+                                    mesh.indices.push_back(c);
+                                }
                             }
                         }
                     }
@@ -2715,7 +2830,7 @@ static void build_autogen_into(float centerX, float centerZ,
                                std::vector<AgnTexBucketCpu>& outTreeBuckets,
                                std::vector<AgnTexBucketCpu>& outBldgBuckets,
                                const std::vector<VertexPosColor>* chunkGrid = nullptr,
-                               float gridBaseX = 0.0f, float gridBaseZ = 0.0f, float gridCell = 200.0f) {
+                               float gridBaseX = 0.0f, float gridBaseZ = 0.0f, float gridCell = 550.0f) {
     outTreeBuckets.clear();
     outBldgBuckets.clear();
     if (!g_pTerrLcTex) return;
@@ -2728,7 +2843,7 @@ static void build_autogen_into(float centerX, float centerZ,
         if (v.z > apMaxZ) apMaxZ = v.z;
     }
 
-    const float kMaxDistSq = 7200.0f * 7200.0f;
+    const float kMaxDistSq = 11500.0f * 11500.0f;
     const double metersPerDegLon = 111319.49 * cos(g_originLat * 0.017453292519943295);
     double camLat = g_originLat + static_cast<double>(centerZ) / 111130.55;
     double camLon = g_originLon + static_cast<double>(centerX) / metersPerDegLon;
@@ -2880,9 +2995,18 @@ static void build_autogen_into(float centerX, float centerZ,
                 float sz = bd / mD;
                 float sy = (mH > 0.1f) ? (((bw < bd ? bw : bd) * 0.25f) / mH) : 1.0f;
                 if (sy < 0.5f) sy = 0.5f; else if (sy > 2.0f) sy = 2.0f;
+                float mCx = (rMesh.minX + rMesh.maxX) * 0.5f * sx;
+                float mCz = (rMesh.minZ + rMesh.maxZ) * 0.5f * sz;
+                float rOffX = rx * mCx + fx * mCz;
+                float rOffZ = rz * mCx + fz * mCz;
                 std::string texRel = roofTex.empty() ? std::string("Texture\\roof_Europe_Mediterranean_East.dds") : ("Texture\\" + roofTex);
+                if (!rMesh.texRelPath.empty() && (roofTex.empty() || _strnicmp(roofTex.c_str(), "BLD", 3) == 0)) {
+                    texRel = rMesh.texRelPath;
+                }
+                // Extra clearance + micro-jitter prevents coplanar wall/roof corner flickering
+                float roofY = wy + bh + 0.26f - rMesh.minY * sy;
                 emitCpuMesh(bldgMap, totalBldgVerts, kMaxAgnBldgVerts, texRel, rMesh,
-                            wx, wy + bh + 0.18f - rMesh.minY * sy, wz, fx, fz, sx, sy, sz, uOff, vOff, false);
+                            wx - rOffX, roofY, wz - rOffZ, fx, fz, sx, sy, sz, uOff, vOff, false);
                 return;
             }
         }
@@ -2904,9 +3028,9 @@ static void build_autogen_into(float centerX, float centerZ,
         float cx, cz, tileW, tileH, distSq;
     };
     std::vector<TileCand> tiles;
-    tiles.reserve(121);
-    for (int32_t dqy = -5; dqy <= 5; ++dqy) {
-        for (int32_t dqx = -5; dqx <= 5; ++dqx) {
+    tiles.reserve(289);
+    for (int32_t dqy = -8; dqy <= 8; ++dqy) {
+        for (int32_t dqx = -8; dqx <= 8; ++dqx) {
             int32_t qx = camQx + dqx;
             int32_t qy = camQy + dqy;
             double lat0 = 0, lat1 = 0, lon0 = 0, lon1 = 0;
@@ -3259,7 +3383,7 @@ static void rebuild_autogen_around_camera() {
 static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
                            const std::vector<VertexPosColor>& apBgSnap,
                            bool useTerrainTex, ChunkBuildResult& res) {
-    const float cellSize = 200.0f;
+    const float cellSize = 550.0f;
     const float halfSpan = 0.5f * (kGridN - 1) * cellSize;
     const float totalSpan = static_cast<float>(kGridN - 1) * cellSize;
     float baseX = static_cast<float>(cellX) * cellSize - halfSpan;
@@ -3327,57 +3451,157 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
     }
 
     res.hasWaterMask = false;
-    if (g_pTerrIsWater) {
-        const int wmN = 1024;
-        res.waterMaskBuf.resize(static_cast<size_t>(wmN * wmN));
-        const float texStep = totalSpan / static_cast<float>(wmN);
-        auto fillWmRows = [&](int y0, int y1) {
-            for (int py = y0; py < y1; ++py) {
-                float wz = baseZ + (static_cast<float>(py) + 0.5f) * texStep;
-                double lat = g_originLat + static_cast<double>(wz) / 111130.55;
-                for (int px = 0; px < wmN; ++px) {
-                    float wx = baseX + (static_cast<float>(px) + 0.5f) * texStep;
-                    double lon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
-                    res.waterMaskBuf[static_cast<size_t>(py * wmN + px)] = g_pTerrIsWater(lat, lon) ? 255 : 0;
+    if (g_pTerrRastWm || g_pTerrIsWater) {
+        constexpr int wmN = 2048; // 18.75 m/texel (4x sharper than previous 1024x1024)
+        constexpr int kMaxDistTex = 16; // 16 * 18.75 m = 300 m signed distance range
+        const size_t nPix = static_cast<size_t>(wmN) * static_cast<size_t>(wmN);
+        std::vector<uint8_t> rawMask(nPix, 0);
+        const double minLat = g_originLat + static_cast<double>(baseZ) / 111130.55;
+        const double maxLat = g_originLat + static_cast<double>(baseZ + totalSpan) / 111130.55;
+        const double minLon = g_originLon + static_cast<double>(baseX) / metersPerDegLon;
+        const double maxLon = g_originLon + static_cast<double>(baseX + totalSpan) / metersPerDegLon;
+        if (g_pTerrRastWm) {
+            g_pTerrRastWm(minLat, minLon, maxLat, maxLon, wmN, wmN, rawMask.data());
+        } else {
+            const float texStep = totalSpan / static_cast<float>(wmN);
+            auto fillWmRows = [&](int y0, int y1) {
+                for (int py = y0; py < y1; ++py) {
+                    float wz = baseZ + (static_cast<float>(py) + 0.5f) * texStep;
+                    double lat = g_originLat + static_cast<double>(wz) / 111130.55;
+                    for (int px = 0; px < wmN; ++px) {
+                        float wx = baseX + (static_cast<float>(px) + 0.5f) * texStep;
+                        double lon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
+                        rawMask[static_cast<size_t>(py * wmN + px)] = g_pTerrIsWater(lat, lon) ? 255 : 0;
+                    }
+                }
+            };
+            if (nWorkers > 1) {
+                std::vector<std::thread> wmWorkers;
+                wmWorkers.reserve(static_cast<size_t>(nWorkers));
+                for (int w = 0; w < nWorkers; ++w) {
+                    wmWorkers.emplace_back(fillWmRows, (w * wmN) / nWorkers, ((w + 1) * wmN) / nWorkers);
+                }
+                for (auto& t : wmWorkers) t.join();
+            } else {
+                fillWmRows(0, wmN);
+            }
+        }
+
+        // Compute fast 2-pass Chamfer 3-4 signed distance transform (clamped to +/-300 m).
+        // Gives razor-sharp anti-aliased coastlines, real beach widths, and bathymetry.
+        constexpr uint8_t kInf = static_cast<uint8_t>(kMaxDistTex * 3 + 1);
+        std::vector<uint8_t> dWater(nPix), dLand(nPix);
+        for (size_t i = 0; i < nPix; ++i) {
+            if (rawMask[i] >= 128) { dWater[i] = kInf; dLand[i] = 0; }
+            else                   { dWater[i] = 0;    dLand[i] = kInf; }
+        }
+        auto chamferPass = [&](std::vector<uint8_t>& d) {
+            // Forward pass (top-left -> bottom-right)
+            for (int y = 0; y < wmN; ++y) {
+                size_t row = static_cast<size_t>(y) * wmN;
+                for (int x = 0; x < wmN; ++x) {
+                    uint8_t v = d[row + x];
+                    if (v == 0) continue;
+                    if (x > 0) {
+                        uint8_t c = static_cast<uint8_t>(d[row + x - 1] + 3);
+                        if (c < v) v = c;
+                    }
+                    if (y > 0) {
+                        size_t prow = row - wmN;
+                        uint8_t c = static_cast<uint8_t>(d[prow + x] + 3);
+                        if (c < v) v = c;
+                        if (x > 0) {
+                            uint8_t cd = static_cast<uint8_t>(d[prow + x - 1] + 4);
+                            if (cd < v) v = cd;
+                        }
+                        if (x + 1 < wmN) {
+                            uint8_t cd = static_cast<uint8_t>(d[prow + x + 1] + 4);
+                            if (cd < v) v = cd;
+                        }
+                    }
+                    d[row + x] = v;
+                }
+            }
+            // Backward pass (bottom-right -> top-left)
+            for (int y = wmN - 1; y >= 0; --y) {
+                size_t row = static_cast<size_t>(y) * wmN;
+                for (int x = wmN - 1; x >= 0; --x) {
+                    uint8_t v = d[row + x];
+                    if (v == 0) continue;
+                    if (x + 1 < wmN) {
+                        uint8_t c = static_cast<uint8_t>(d[row + x + 1] + 3);
+                        if (c < v) v = c;
+                    }
+                    if (y + 1 < wmN) {
+                        size_t nrow = row + wmN;
+                        uint8_t c = static_cast<uint8_t>(d[nrow + x] + 3);
+                        if (c < v) v = c;
+                        if (x + 1 < wmN) {
+                            uint8_t cd = static_cast<uint8_t>(d[nrow + x + 1] + 4);
+                            if (cd < v) v = cd;
+                        }
+                        if (x > 0) {
+                            uint8_t cd = static_cast<uint8_t>(d[nrow + x - 1] + 4);
+                            if (cd < v) v = cd;
+                        }
+                    }
+                    d[row + x] = v;
                 }
             }
         };
-        if (nWorkers > 1) {
-            std::vector<std::thread> wmWorkers;
-            wmWorkers.reserve(static_cast<size_t>(nWorkers));
-            for (int w = 0; w < nWorkers; ++w) {
-                int r0 = (w * wmN) / nWorkers;
-                int r1 = ((w + 1) * wmN) / nWorkers;
-                wmWorkers.emplace_back(fillWmRows, r0, r1);
+        chamferPass(dWater);
+        chamferPass(dLand);
+
+        // Smooth the signed distance field (2-pass separable 5-tap blur) to round harsh 90-degree
+        // CVX polygon corners into natural bays & capes without shifting straight coastlines.
+        std::vector<uint8_t> sdf(nPix), sdfTmp(nPix);
+        const float invMax = 1.0f / static_cast<float>(kMaxDistTex * 3);
+        for (size_t i = 0; i < nPix; ++i) {
+            float signedNorm = 0.0f;
+            if (rawMask[i] >= 128) {
+                signedNorm = (std::min)(1.0f, (static_cast<float>(dWater[i]) - 1.5f) * invMax);
+                if (signedNorm < 0.01f) signedNorm = 0.01f;
+            } else {
+                signedNorm = -(std::min)(1.0f, (static_cast<float>(dLand[i]) - 1.5f) * invMax);
+                if (signedNorm > -0.01f) signedNorm = -0.01f;
             }
-            for (auto& t : wmWorkers) t.join();
-        } else {
-            fillWmRows(0, wmN);
+            int sdfByte = static_cast<int>(127.5f + signedNorm * 127.5f);
+            if (sdfByte < 0) sdfByte = 0; else if (sdfByte > 255) sdfByte = 255;
+            sdf[i] = static_cast<uint8_t>(sdfByte);
         }
-        // Smooth binary CVX water mask (2-pass separable 3-tap blur) to remove stairsteps
-        // without bleeding ocean water onto steep coastal cliffs.
-        std::vector<uint8_t> wmTmp(static_cast<size_t>(wmN * wmN));
         for (int pass = 0; pass < 2; ++pass) {
-            for (int py = 0; py < wmN; ++py) {
-                const uint8_t* srcRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
-                uint8_t* dstRow = &wmTmp[static_cast<size_t>(py * wmN)];
-                for (int px = 0; px < wmN; ++px) {
-                    int sx0 = (px > 0) ? (px - 1) : 0;
-                    int sx2 = (px + 1 < wmN) ? (px + 1) : (wmN - 1);
-                    dstRow[px] = static_cast<uint8_t>((srcRow[sx0] + srcRow[px] + srcRow[sx2]) / 3);
+            for (int y = 0; y < wmN; ++y) {
+                const uint8_t* srcRow = &sdf[static_cast<size_t>(y) * wmN];
+                uint8_t* dstRow = &sdfTmp[static_cast<size_t>(y) * wmN];
+                for (int x = 0; x < wmN; ++x) {
+                    int x0 = (x > 1) ? (x - 2) : 0;
+                    int x1 = (x > 0) ? (x - 1) : 0;
+                    int x3 = (x + 1 < wmN) ? (x + 1) : (wmN - 1);
+                    int x4 = (x + 2 < wmN) ? (x + 2) : (wmN - 1);
+                    dstRow[x] = static_cast<uint8_t>((srcRow[x0] + srcRow[x1] + srcRow[x] + srcRow[x3] + srcRow[x4]) / 5);
                 }
             }
-            for (int py = 0; py < wmN; ++py) {
-                int sy0 = (py > 0) ? (py - 1) : 0;
-                int sy2 = (py + 1 < wmN) ? (py + 1) : (wmN - 1);
-                uint8_t* dstRow = &res.waterMaskBuf[static_cast<size_t>(py * wmN)];
-                for (int px = 0; px < wmN; ++px) {
-                    dstRow[px] = static_cast<uint8_t>(
-                        (wmTmp[static_cast<size_t>(sy0 * wmN + px)] +
-                         wmTmp[static_cast<size_t>(py * wmN + px)] +
-                         wmTmp[static_cast<size_t>(sy2 * wmN + px)]) / 3);
+            for (int y = 0; y < wmN; ++y) {
+                int y0 = (y > 1) ? (y - 2) : 0;
+                int y1 = (y > 0) ? (y - 1) : 0;
+                int y3 = (y + 1 < wmN) ? (y + 1) : (wmN - 1);
+                int y4 = (y + 2 < wmN) ? (y + 2) : (wmN - 1);
+                uint8_t* dstRow = &sdf[static_cast<size_t>(y) * wmN];
+                for (int x = 0; x < wmN; ++x) {
+                    dstRow[x] = static_cast<uint8_t>((
+                        sdfTmp[static_cast<size_t>(y0) * wmN + x] +
+                        sdfTmp[static_cast<size_t>(y1) * wmN + x] +
+                        sdfTmp[static_cast<size_t>(y)  * wmN + x] +
+                        sdfTmp[static_cast<size_t>(y3) * wmN + x] +
+                        sdfTmp[static_cast<size_t>(y4) * wmN + x]) / 5);
                 }
             }
+        }
+        // Pack into R8G8_UNORM: R = mask, G = smoothed normalized SDF (0 = -300m land, 128 = shore, 255 = +300m water)
+        res.waterMaskBuf.resize(nPix * 2);
+        for (size_t i = 0; i < nPix; ++i) {
+            res.waterMaskBuf[i * 2 + 0] = rawMask[i];
+            res.waterMaskBuf[i * 2 + 1] = sdf[i];
         }
         res.hasWaterMask = true;
     }
@@ -3451,8 +3675,8 @@ static void apply_chunk_result(ChunkBuildResult& res) {
     g_terrainBaseZ = res.baseZ;
     g_terrainInvSpan = 1.0f / res.totalSpan;
     g_hasWaterMask = false;
-    if (res.hasWaterMask && g_waterMaskTex && g_waterMaskSrv && res.waterMaskBuf.size() == 1024u * 1024u) {
-        g_ctx->UpdateSubresource(g_waterMaskTex, 0, nullptr, res.waterMaskBuf.data(), 1024u, 0);
+    if (res.hasWaterMask && g_waterMaskTex && g_waterMaskSrv && res.waterMaskBuf.size() == 2048u * 2048u * 2u) {
+        g_ctx->UpdateSubresource(g_waterMaskTex, 0, nullptr, res.waterMaskBuf.data(), 2048u * 2u, 0);
         g_ctx->GenerateMips(g_waterMaskSrv);
         g_hasWaterMask = true;
     }
@@ -3491,7 +3715,7 @@ static void update_terrain_grid_around_camera() {
         apply_chunk_result(g_pendingChunk);
     }
 
-    const float cellSize = 200.0f;
+    const float cellSize = 550.0f;
     int cellX = static_cast<int>(floorf(g_camX / cellSize));
     int cellZ = static_cast<int>(floorf(g_camZ / cellSize));
 
@@ -3505,16 +3729,50 @@ static void update_terrain_grid_around_camera() {
         return;
     }
 
+    static float s_prevCamX = 0.0f, s_prevCamZ = 0.0f;
+    static float s_velX = 0.0f, s_velZ = 0.0f;
+    static bool  s_hasPrevCam = false;
+    static ULONGLONG s_prevTickMs = 0;
+    {
+        ULONGLONG nowMs = GetTickCount64();
+        if (s_hasPrevCam && nowMs > s_prevTickMs) {
+            float dt = static_cast<float>(nowMs - s_prevTickMs) * 0.001f;
+            if (dt > 0.001f && dt < 1.0f) {
+                float ivx = (g_camX - s_prevCamX) / dt;
+                float ivz = (g_camZ - s_prevCamZ) / dt;
+                // Ignore teleports / origin jumps
+                if (fabsf(ivx) < 1200.0f && fabsf(ivz) < 1200.0f) {
+                    s_velX = s_velX * 0.85f + ivx * 0.15f;
+                    s_velZ = s_velZ * 0.85f + ivz * 0.15f;
+                }
+            }
+        }
+        s_prevCamX = g_camX;
+        s_prevCamZ = g_camZ;
+        s_prevTickMs = nowMs;
+        s_hasPrevCam = true;
+    }
+
+    // Smart predictive preloading: start early (1.2 km) and bias chunk center ahead of flight path
+    // so fast aircraft stay centered in high-detail terrain & autogen with zero visible popping.
     if (!g_chunkBuilding.load() &&
-        (fabsf(g_camX - g_chunkCenterX) > 1500.0f || fabsf(g_camZ - g_chunkCenterZ) > 1500.0f)) {
+        (fabsf(g_camX - g_chunkCenterX) > 1200.0f || fabsf(g_camZ - g_chunkCenterZ) > 1200.0f)) {
         if (g_chunkWorker.joinable()) g_chunkWorker.join();
         g_chunkBuilding = true;
         g_chunkReady = false;
-        float cx = g_camX, cz = g_camZ;
+        float leadX = s_velX * 8.0f;
+        float leadZ = s_velZ * 8.0f;
+        if (leadX >  2800.0f) leadX =  2800.0f;
+        if (leadX < -2800.0f) leadX = -2800.0f;
+        if (leadZ >  2800.0f) leadZ =  2800.0f;
+        if (leadZ < -2800.0f) leadZ = -2800.0f;
+        float cx = g_camX + leadX, cz = g_camZ + leadZ;
+        int predCellX = static_cast<int>(floorf(cx / cellSize));
+        int predCellZ = static_cast<int>(floorf(cz / cellSize));
         bool useTex = (g_terrainSrv != nullptr);
         std::vector<VertexPosColor> apSnap = g_apBgVerts;
-        g_chunkWorker = std::thread([cellX, cellZ, cx, cz, apSnap = std::move(apSnap), useTex]() mutable {
-            build_chunk_into(cellX, cellZ, cx, cz, apSnap, useTex, g_pendingChunk);
+        g_chunkWorker = std::thread([predCellX, predCellZ, cx, cz, apSnap = std::move(apSnap), useTex]() mutable {
+            build_chunk_into(predCellX, predCellZ, cx, cz, apSnap, useTex, g_pendingChunk);
             g_chunkReady = true;
             g_chunkBuilding = false;
         });
@@ -3558,8 +3816,8 @@ void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMet
     if (len < 0.5f) return;
     float nx = -dz / len, nz = dx / len;
     float hw = widthMeters * 0.5f;
-    // Layering: Terrain/ApBg < Taxiway (+0.26m) < Apron (+0.32m) < TaxiMark (+0.34m) < Runway (+0.40m)
-    float y = altMeters + 0.26f;
+    // Layering: Terrain/ApBg < Taxiway (+0.35m) < Apron (+0.42m) < TaxiMark (+0.46m) < Runway (+0.52m)
+    float y = altMeters + 0.35f;
 
     auto pushSeg = [&](std::vector<VertexPosColor>& dst, float halfW, float yOff, float r, float g, float b, float u0, float u1, float vScale) {
         float v1 = (vScale > 0.0f) ? (len / vScale) : 0.0f;
@@ -3585,8 +3843,8 @@ void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMet
     pushSeg(g_taxiSurfVerts, hw, 0.0f, 0.85f, 0.85f, 0.85f, 0.0f, 1.0f, 16.0f);
     pushCap(x0, z0);
     pushCap(x1, z1);
-    // Subtle FSX yellow centerline (0.44m wide), kept safely below runway height (+0.40m).
-    pushSeg(g_taxiMarkVerts, 0.22f, 0.08f, 0.88f, 0.86f, 0.78f, 0.025f, 0.075f, 12.0f);
+    // Subtle FSX yellow centerline (0.44m wide), kept safely below runway height (+0.52m).
+    pushSeg(g_taxiMarkVerts, 0.22f, 0.11f, 0.88f, 0.86f, 0.78f, 0.025f, 0.075f, 12.0f);
     // Blue taxiway edge lights every ~50m
     int nLights = static_cast<int>(len / 50.0f);
     if (nLights > 24) nLights = 24;
@@ -3602,7 +3860,7 @@ void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMet
 void __cdecl G3D_AddApronPolygon(const float* xzPairs, int count, float altMeters) {
     if (!xzPairs || count < 3) return;
     if (g_apronSurfVerts.size() + static_cast<size_t>(count - 2) * 3 > kMaxRunwayVerts) return;
-    float y = altMeters + 0.32f;
+    float y = altMeters + 0.42f;
     const float uvS = 1.0f / 24.0f;
     struct P2 { float x, z; };
     std::vector<P2> poly;
@@ -3973,7 +4231,7 @@ void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
     const float rx = cosf(rad), rz = -sinf(rad);
     const float hl = lengthMeters * 0.5f;
     const float hw = widthMeters * 0.5f;
-    const float y = altMeters + 0.40f;
+    const float y = altMeters + 0.52f;
 
     auto pushRect = [&](std::vector<VertexPosColor>& dst, float offX, float offL, float halfW, float halfL, float yOff, float u0, float u1, float vMax) {
         float cx = centerX + rx * offX + fx * offL;
@@ -4436,6 +4694,7 @@ float4 PS_VcTex2d(PS_IN i) : SV_TARGET {
                 }
             }
             g_aceRenderer.setCabDir(cabDir);
+            g_aceRenderer.loadFsxFonts(get_fsx_root());
             auto loadCab = [&](const char* nm) -> ID3D11ShaderResourceView* {
                 char fp[MAX_PATH] = {};
                 _snprintf_s(fp, sizeof(fp), _TRUNCATE, "%s\\%s", cabDir, nm);
@@ -6901,7 +7160,7 @@ int __cdecl G3D_RenderFrame(void) {
     }
 
     XMMATRIX view = XMMatrixLookToLH(eye, fwd, up);
-    XMMATRIX proj = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, 16.0f / 9.0f, 2.0f, 32000.0f);
+    XMMATRIX proj = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, 16.0f / 9.0f, 2.0f, 120000.0f);
 
     FSX_SkyState skyState = {-0.55, 0.65, -0.52, 22000.0, 0.35, 220.0, 8.0, 15.0, 1500.0, 2600.0, 0, 0.0, 0.05};
     if (g_pGetSky) g_pGetSky(&skyState);
@@ -6925,8 +7184,9 @@ int __cdecl G3D_RenderFrame(void) {
     float visM = static_cast<float>(skyState.visibilityMeters);
     if (visM < 4000.0f) visM = 4000.0f;
     if (visM > 18500.0f) visM = 18500.0f;
-    float fogStart = visM * 0.36f;
-    float fogRange = visM * 0.54f;
+    // Original FSX exponential FogPS scale distance (visM * 2.5 -> ~46 km clear weather).
+    float fogStart = visM * 0.36f * 2.5f;
+    float fogRange = visM * 2.5f;
 
     float sunY = static_cast<float>(skyState.sunDirY);
     float dayT = (sunY + 0.12f) / 0.37f;
@@ -6957,6 +7217,48 @@ int __cdecl G3D_RenderFrame(void) {
     fc.fogColor   = XMFLOAT4(fogR, fogG, fogB, fogStart);
     fc.windParams = XMFLOAT4(static_cast<float>(skyState.windDirDeg * kDegToRad), static_cast<float>(skyState.windSpeedKts), 0.0f, 0.0f);
     fc.terrainRect = XMFLOAT4(g_terrainBaseX, g_terrainBaseZ, g_terrainInvSpan, g_hasWaterMask ? 1.0f : 0.0f);
+    // Exact FSX WaterConstants.Xml / Water40Consts.fxh elevation-bucketed constants (LOW / MID / HIGH)
+    {
+        const float camAlt = (fc.camPos.y > 0.0f) ? fc.camPos.y : 0.0f;
+        const XMFLOAT4 optLow (53.384f, 1.005f, 0.605f, 0.844f);
+        const XMFLOAT4 optMid (69.513f, 1.004f, 0.719f, 0.838f);
+        const XMFLOAT4 optHigh(69.513f, 1.004f, 0.719f, 0.844f);
+        const XMFLOAT4 uvLow (3.847f, 3.563f, 1.822f, 5.0f * 4.21675f);
+        const XMFLOAT4 uvMid (2.405f, 2.405f, 1.352f, 5.0f * 16.527f);
+        const XMFLOAT4 uvHigh(1.248f, 1.248f, 0.674f, 5.0f * 0.100f);
+        const XMFLOAT4 rotLow (141.516f, 331.488f, 62.388f, 156.600f);
+        const XMFLOAT4 rotMid (141.516f, 330.804f, 62.388f, 156.024f);
+        const XMFLOAT4 rotHigh(141.516f, 328.752f, 62.388f, 0.0f);
+        const XMFLOAT4 blLow (0.757f, 0.751f, 0.567f, 0.6158f);
+        const XMFLOAT4 blMid (0.751f, 0.746f, 0.723f, 0.0f);
+        const XMFLOAT4 blHigh(0.746f, 0.746f, 0.682f, 0.0f);
+        const XMFLOAT4 wndLow (1.0f, 1.0f, 0.599f, 0.4972f);
+        const XMFLOAT4 wndMid (1.0f, 1.0f, 0.595f, 0.0f);
+        const XMFLOAT4 wndHigh(1.0f, 1.0f, 0.595f, 0.023f);
+        const XMFLOAT4 txLow (-1.283f, -1.423f, 1.074f, -2.8824f);
+        const XMFLOAT4 txMid (-0.869f, -1.006f, 0.727f,  0.659f);
+        const XMFLOAT4 txHigh(-0.728f, -0.798f, 0.589f, -1.000f);
+        const XMFLOAT4 tyLow (1.004f, 1.838f, -0.036f,  2.7396f);
+        const XMFLOAT4 tyMid (0.727f, 1.214f, -0.036f, -2.185f);
+        const XMFLOAT4 tyHigh(0.312f, 0.935f, -0.036f,  1.000f);
+        const bool isLowMid = (camAlt < 1000.0f);
+        float f = isLowMid ? ((camAlt - 150.0f) / 850.0f) : ((camAlt - 1000.0f) / 1400.0f);
+        if (f < 0.0f) f = 0.0f; else if (f > 1.0f) f = 1.0f;
+        const XMFLOAT4& oA = isLowMid ? optLow : optMid;  const XMFLOAT4& oB = isLowMid ? optMid : optHigh;
+        const XMFLOAT4& uA = isLowMid ? uvLow  : uvMid;   const XMFLOAT4& uB = isLowMid ? uvMid  : uvHigh;
+        const XMFLOAT4& rA = isLowMid ? rotLow : rotMid;  const XMFLOAT4& rB = isLowMid ? rotMid : rotHigh;
+        const XMFLOAT4& bA = isLowMid ? blLow  : blMid;   const XMFLOAT4& bB = isLowMid ? blMid  : blHigh;
+        const XMFLOAT4& wA = isLowMid ? wndLow : wndMid;  const XMFLOAT4& wB = isLowMid ? wndMid : wndHigh;
+        const XMFLOAT4& xA = isLowMid ? txLow  : txMid;   const XMFLOAT4& xB = isLowMid ? txMid  : txHigh;
+        const XMFLOAT4& yA = isLowMid ? tyLow  : tyMid;   const XMFLOAT4& yB = isLowMid ? tyMid  : tyHigh;
+        XMStoreFloat4(&fc.waterOpt,     XMVectorLerp(XMLoadFloat4(&oA), XMLoadFloat4(&oB), f));
+        XMStoreFloat4(&fc.waterUvScale, XMVectorLerp(XMLoadFloat4(&uA), XMLoadFloat4(&uB), f));
+        XMStoreFloat4(&fc.waterRotDeg,  XMVectorLerp(XMLoadFloat4(&rA), XMLoadFloat4(&rB), f));
+        XMStoreFloat4(&fc.waterBlend,   XMVectorLerp(XMLoadFloat4(&bA), XMLoadFloat4(&bB), f));
+        XMStoreFloat4(&fc.waterWind,    XMVectorLerp(XMLoadFloat4(&wA), XMLoadFloat4(&wB), f));
+        XMStoreFloat4(&fc.waterTimeX,   XMVectorLerp(XMLoadFloat4(&xA), XMLoadFloat4(&xB), f));
+        XMStoreFloat4(&fc.waterTimeY,   XMVectorLerp(XMLoadFloat4(&yA), XMLoadFloat4(&yB), f));
+    }
     XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
 
@@ -6970,6 +7272,7 @@ int __cdecl G3D_RenderFrame(void) {
     g_ctx->PSSetConstantBuffers(0, 1, &g_cb);
     if (g_texSamp) g_ctx->PSSetSamplers(0, 1, &g_texSamp);
     if (g_clampSamp) g_ctx->PSSetSamplers(1, 1, &g_clampSamp);
+    if (g_waterBumpSamp) g_ctx->PSSetSamplers(2, 1, &g_waterBumpSamp);
     ID3D11ShaderResourceView* waterSrvs[7] = {g_waterTexSrv, g_waterTex2Srv, g_waterTex3Srv, g_waterDetSrv, g_waterCapSrv, g_waterMaskSrv, g_detTexSrv};
     g_ctx->PSSetShaderResources(4, 7, waterSrvs);
 
@@ -7902,9 +8205,9 @@ int __cdecl G3D_RenderFrame(void) {
                 struct CldItem { float dist; VertexPosColor v[4]; };
                 std::vector<CldItem> items;
                 items.reserve(2400);
-                const float kDomain = isBuildingStorms ? 54000.0f : 44000.0f;
+                const float kDomain = isBuildingStorms ? 88000.0f : 72000.0f;
                 const float kHalfD = kDomain * 0.5f;
-                const int kNumCells = isBuildingStorms ? 8 : (skyState.cloudCoverage > 0.42 ? 10 : 8);
+                const int kNumCells = isBuildingStorms ? 14 : (skyState.cloudCoverage > 0.42 ? 16 : 14);
                 auto wrapRel = [&](float worldCoord, float camCoord) -> float {
                     float d = fmodf(worldCoord - camCoord, kDomain);
                     if (d > kHalfD) d -= kDomain;
@@ -7957,7 +8260,7 @@ int __cdecl G3D_RenderFrame(void) {
                         float wx = cellX + lx, wy = cellY + sp.y, wz = cellZ + lz;
                         float vx = wx - eyePos.x, vy = wy - eyePos.y, vz = wz - eyePos.z;
                         float dist = sqrtf(vx * vx + vy * vy + vz * vz);
-                        if (dist < 140.0f || dist > 26000.0f) continue;
+                        if (dist < 140.0f || dist > 44000.0f) continue;
                         float invD = 1.0f / dist;
                         // SwarmCloud40.fx cylindrical Y-up viewpoint-oriented billboard
                         float fx = vx * invD, fy = vy * invD, fz = vz * invD;

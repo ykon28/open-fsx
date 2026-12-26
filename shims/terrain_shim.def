@@ -48,3 +48,4 @@ EXPORTS
     Terrain_GetComFreq                  @62  NONAME
     Terrain_FindNearestNavaidByFreq     @63  NONAME
     Terrain_ComputeNavReceiver          @64  NONAME
+    Terrain_RasterizeWaterMask          @65  NONAME
