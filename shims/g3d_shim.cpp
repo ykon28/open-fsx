@@ -81,9 +81,10 @@ SamplerState g_clampSamp     : register(s1);
 SamplerState g_waterBumpSamp : register(s2);
 SamplerComparisonState g_shadowCmpSamp : register(s3);
 cbuffer LightingCB : register(b1) {
-    matrix lightViewProj[2];
-    float4 cascadeParams; // x=split0(m), y=split1(m), z=1/shadowSize, w=shadowStrength
-    float4 lightMeta;     // x=enabled(0/1), y=lightCount, z=bias0, w=bias1
+    matrix lightViewProj[3];
+    float4 cascadeParams;  // x=split0(m), y=split1(m), z=1/shadowSize, w=shadowStrength
+    float4 lightMeta;      // x=enabled(0/1), y=lightCount, z=bias0, w=bias1
+    float4 cascadeParams2; // x=split2(m, autogen buildings & trees), y=bias2
 };
 cbuffer FrameConstants : register(b0) {
     matrix transform;
@@ -214,13 +215,14 @@ float2 computeWaterBumpUV(float2 xz, float rotDeg, float uvScale, float sx, floa
 )" R"(
 float sampleCsmShadow(float3 wPos, float viewDist) {
     if (lightMeta.x < 0.5f) return 1.0f;
-    uint idx = (viewDist < cascadeParams.x) ? 0u : 1u;
-    if (viewDist > cascadeParams.y) return 1.0f;
+    float split2 = max(cascadeParams2.x, cascadeParams.y);
+    if (viewDist > split2) return 1.0f;
+    uint idx = (viewDist < cascadeParams.x) ? 0u : ((viewDist < cascadeParams.y) ? 1u : 2u);
     float4 sc = mul(float4(wPos, 1.0f), lightViewProj[idx]);
     float3 pr = sc.xyz / max(sc.w, 1e-6f);
     float2 uv = float2(pr.x * 0.5f + 0.5f, -pr.y * 0.5f + 0.5f);
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f || pr.z < 0.0f || pr.z > 1.0f) return 1.0f;
-    float bias = (idx == 0u) ? lightMeta.z : lightMeta.w;
+    float bias = (idx == 0u) ? lightMeta.z : ((idx == 1u) ? lightMeta.w : cascadeParams2.y);
     float texel = cascadeParams.z;
     static const float2 kTap[9] = {
         float2(-0.75f, -0.50f), float2( 0.00f, -0.85f), float2( 0.75f, -0.50f),
@@ -233,7 +235,9 @@ float sampleCsmShadow(float3 wPos, float viewDist) {
         lit += g_shadowCsm.SampleCmpLevelZero(g_shadowCmpSamp, float3(uv + kTap[i] * texel * 1.1f, (float)idx), pr.z - bias);
     }
     lit /= 9.0f;
-    return lerp(1.0f, lit, cascadeParams.w);
+    // Smooth fade over outer 18% of farthest cascade so shadows never pop off abruptly
+    float farFade = 1.0f - smoothstep(split2 * 0.82f, split2, viewDist);
+    return lerp(1.0f, lit, cascadeParams.w * farFade);
 }
 float3 evalDynLights(float3 wPos) {
     if (lightMeta.x < 0.5f) return float3(0.0f, 0.0f, 0.0f);
@@ -558,9 +562,22 @@ const char* kCleanRoomHlsl2 = R"(
             texCol = g_tex.Sample(g_samp, input.uv);
         }
         if (texFlags.y > 0.5f) {
-            float det = g_detailTex.Sample(g_samp, input.uv * 22.0f).g;
-            float detBlend = 1.0f - smoothstep(350.0f, 1800.0f, viewDist);
-            texCol.rgb *= lerp(1.0f, 0.78f + 0.44f * det, detBlend);
+            // Slope-based stratified limestone/rock cliff blending for steep coastal islands (e.g. Zakynthos / LGAD)
+            float3 dpdx = ddx(wPos);
+            float3 dpdy = ddy(wPos);
+            float3 geoN = cross(dpdx, dpdy);
+            float geoLen = length(geoN);
+            float slope = (geoLen > 1e-6f) ? (1.0f - abs(geoN.y) / geoLen) : 0.0f;
+            float cliffBlend = smoothstep(0.08f, 0.28f, slope) * smoothstep(2.0f, 12.0f, wPos.y);
+            if (cliffBlend > 0.01f) {
+                float strata = 0.5f + 0.5f * sin(wPos.y * 0.24f + noise2D(wPos.xz * 0.008f) * 3.2f);
+                float rockN = noise2D(wPos.xz * 0.028f + float2(wPos.y * 0.02f, 0.0f));
+                float3 rockDark  = float3(0.36f, 0.34f, 0.30f);
+                float3 rockLight = float3(0.62f, 0.58f, 0.50f);
+                float3 cliffCol  = lerp(rockDark, rockLight, strata * 0.55f + rockN * 0.45f);
+                float cliffFade = 1.0f - smoothstep(14000.0f, 38000.0f, viewDist);
+                texCol.rgb = lerp(texCol.rgb, cliffCol, cliffBlend * lerp(0.45f, 0.85f, cliffFade));
+            }
         }
     }
     float sunFactor = lerp(0.14f, 1.08f, dayFactor);
@@ -573,7 +590,11 @@ const char* kCleanRoomHlsl2 = R"(
     if (texFlags.w < 0.5f && waterMask < 0.999f) {
         litCol.rgb += texCol.rgb * evalDynLights(wPos) * (0.28f + 0.72f * nightFactor);
     }
-    if (texFlags.z > 0.5f) clip(litCol.a - 0.35f);
+    if (texFlags.z > 0.5f) {
+        // Soft coverage ramp for MSAA 4x Alpha-to-Coverage (prevents hard-clipping edge samples)
+        litCol.a = saturate((litCol.a - 0.15f) / 0.55f);
+        clip(litCol.a - 0.02f);
+    }
     if (windParams.z > 0.5f && nightFactor > 0.05f) {
         // Anti-aliased warm night-lit windows on buildings & autogen houses (prevents sub-pixel shimmering)
         float uW = (wPos.x + wPos.z) * 0.28f;
@@ -602,8 +623,15 @@ const char* kCleanRoomHlsl2 = R"(
     }
     if (waterMask < 0.999f && shoreZone > 0.01f && hasSdfMask && viewDist < 4000.0f) {
         // Natural beach sand / wet shore edge derived from signed distance (0 .. -55 m)
+        // Soften beach sand on steep coastal cliffs so limestone slopes meet the sea cleanly.
+        float3 dpdxS = ddx(wPos);
+        float3 dpdyS = ddy(wPos);
+        float3 geoNS = cross(dpdxS, dpdyS);
+        float geoLenS = length(geoNS);
+        float shoreSlope = (geoLenS > 1e-6f) ? (1.0f - abs(geoNS.y) / geoLenS) : 0.0f;
+        float flatShore = 1.0f - smoothstep(0.08f, 0.24f, shoreSlope);
         float beachFade = 1.0f - smoothstep(1000.0f, 4000.0f, viewDist);
-        float beachMask = (1.0f - smoothstep(-55.0f, -4.0f, -shoreDistM)) * (1.0f - waterMask) * beachFade;
+        float beachMask = (1.0f - smoothstep(-55.0f, -4.0f, -shoreDistM)) * (1.0f - waterMask) * beachFade * flatShore;
         float wetBand   = (1.0f - smoothstep(-16.0f, 0.0f, -shoreDistM)) * (1.0f - waterMask);
         float3 drySand  = float3(0.76f, 0.70f, 0.54f) * sunFactor;
         float3 wetSand  = float3(0.46f, 0.42f, 0.34f) * sunFactor;
@@ -729,19 +757,7 @@ const char* kCleanRoomHlsl2 = R"(
         float3 litBase  = (0.62f * lightFactor_sun * dayFactor + lerp(0.18f, 0.62f, dayFactor)) * baseWater;
         float3 waterCol = lerp(litBase, reflSky, fresnel);
 
-        // Gentle animated shore surf rolling inward parallel to the exact coastline contour (0 .. 90 m)
-        float shoreFrac = hasSdfMask ? saturate(shoreDistM / 90.0f) : saturate(bluePerturbed / 0.24f);
-        float wavePhase1 = frac(shoreFrac * 2.2f + t * 0.00042f);
-        float wavePhase2 = frac(shoreFrac * 2.2f + t * 0.00042f + 0.5f);
-        float crest1 = smoothstep(0.0f, 0.14f, wavePhase1) * smoothstep(0.45f, 0.14f, wavePhase1);
-        float crest2 = smoothstep(0.0f, 0.14f, wavePhase2) * smoothstep(0.45f, 0.14f, wavePhase2);
-        float splashNoise = g_waterCap.Sample(g_samp, input.worldPos.xz * 0.025f + float2(t * 0.000033f, -t * 0.000025f)).r;
-        float shoreSplash = saturate((crest1 + crest2) * (0.45f + 0.75f * splashNoise) * (1.0f - shoreFrac) * 1.15f);
-        float edgeWash = smoothstep(0.14f, 0.0f, shoreFrac) * (0.5f + 0.5f * sin(t * 0.0075f + noise2D(input.worldPos.xz * 0.02f) * 6.283f));
-        float surfDistFade = 1.0f - smoothstep(450.0f, 1600.0f, viewDist);
-        float totalSurf = saturate(shoreSplash + edgeWash * 0.50f) * surfDistFade * dayFactor;
-
-        waterCol = lerp(waterCol, float3(0.88f, 0.93f, 0.96f) * (0.72f + 0.28f * lightFactor_sun), totalSurf * 0.70f);
+        // Whitecaps only (synthetic repeating shore surf bands removed)
         waterCol = lerp(waterCol, (0.8f * lightFactor_sun + 0.2f) * whiteCap, crashFactor * 0.60f);
         float3 glintCol = lerp(float3(1.0f, 0.68f, 0.34f), float3(1.0f, 0.95f, 0.86f), saturate(sun.y * 2.5f));
         waterCol += glintCol * specularFactor;
@@ -795,12 +811,18 @@ ID3D11Buffer*            g_mdlIb        = nullptr;
 ID3D11Buffer*            g_hudVb        = nullptr;
 ID3D11Buffer*            g_cb           = nullptr;
 ID3D11VertexShader*      g_shadowVs     = nullptr;
+ID3D11VertexShader*      g_shadowAlphaVs = nullptr;
+ID3D11PixelShader*       g_shadowAlphaPs = nullptr;
+bool                     g_treeShadowsOn = true;
 ID3D11Buffer*            g_lightingCb   = nullptr;
 ID3D11Buffer*            g_dynLightsBuf = nullptr;
 ID3D11ShaderResourceView* g_dynLightsSrv = nullptr;
 ID3D11Texture2D*         g_shadowCsmTex = nullptr;
 ID3D11ShaderResourceView* g_shadowCsmSrv = nullptr;
-ID3D11DepthStencilView*  g_shadowCsmDsv[2] = {};
+ID3D11DepthStencilView*  g_shadowCsmDsv[3] = {};
+ID3D11Texture2D*         g_vcShadowTex = nullptr;
+ID3D11ShaderResourceView* g_vcShadowSrv = nullptr;
+ID3D11DepthStencilView*  g_vcShadowDsv = nullptr;
 ID3D11RasterizerState*   g_rsShadow     = nullptr;
 ID3D11SamplerState*      g_shadowCmpSamp = nullptr;
 bool                     g_dynLightingOn = true;
@@ -1059,8 +1081,18 @@ std::vector<VertexPosColor> g_taxiMarkVerts;
 std::vector<VertexPosColor> g_parkVerts;
 std::vector<VertexPosColor> g_bldgSurfVerts;
 std::vector<VertexPosColor> g_bldgRoofVerts;
+std::vector<VertexPosColor> g_signVerts;
 std::vector<VertexPosColor> g_lightVerts;
 std::vector<VertexPosColor> g_markingVerts;
+struct G3dRunwayGeom {
+    float cx, cz, altM, halfLen, halfWid;
+    float fx, fz, rx, rz;
+    int numBase, numRecip;
+};
+struct G3dHoldShortPt { float x, z; };
+std::vector<G3dRunwayGeom> g_runwayGeoms;
+std::vector<G3dHoldShortPt> g_holdShortPts;
+int g_standCounter = 0;
 bool                     g_runwayDirty  = false;
 constexpr UINT           kMaxRunwayVerts = 262144;
 
@@ -1512,6 +1544,8 @@ static ID3D11ShaderResourceView* load_fsx_texture_srv(const char* path) {
                     tex->Release();
                     if (srv) return srv;
                 }
+                fprintf(stderr, "[G3D] WARNING: BMP GenerateMips failed for '%s' (%ux%u), falling back to MipLevels=1\n",
+                        path ? path : "?", w, h);
                 td.MipLevels = 1; td.Usage = D3D11_USAGE_IMMUTABLE;
                 td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.MiscFlags = 0;
                 D3D11_SUBRESOURCE_DATA sd = {bgra.data(), w * 4u, 0};
@@ -1560,7 +1594,8 @@ static ID3D11ShaderResourceView* load_fsx_texture_srv(const char* path) {
     td.SampleDesc.Count = 1;
     ID3D11Texture2D* tex = nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
-    if (validMips == 1 && blockBytes == 4 && g_ctx && (fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM)) {
+    if (validMips == 1 && blockBytes == 4 && g_ctx &&
+        (fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM)) {
         td.MipLevels = 0;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -1578,6 +1613,10 @@ static ID3D11ShaderResourceView* load_fsx_texture_srv(const char* path) {
             tex->Release();
             if (srv) return srv;
         }
+    }
+    if (validMips == 1) {
+        fprintf(stderr, "[G3D] WARNING: DDS texture '%s' (%ux%u fmt=%u) loaded with MipLevels=1\n",
+                path ? path : "?", w, h, static_cast<unsigned>(fmt));
     }
     td.MipLevels = validMips;
     td.Usage = D3D11_USAGE_IMMUTABLE;
@@ -1757,6 +1796,8 @@ static ID3D11ShaderResourceView* resolve_gb_tex(uint16_t rawId, bool isRoof, boo
 
 extern "C" {
 
+static float g_viewportAspect = 16.0f / 9.0f;
+
 int __cdecl G3D_Init(void) {
     if (g_g3dReady) return 0;
 
@@ -1786,6 +1827,8 @@ int __cdecl G3D_Init(void) {
                     nullptr, nullptr, "PS_Main", "ps_5_0", 0, 0, &psBlob, &errBlob);
     if (errBlob) {
         if (FAILED(hr)) {
+            fprintf(stderr, "[G3D] PS_Main D3DCompile ERROR:\n%s\n", static_cast<const char*>(errBlob->GetBufferPointer()));
+            fflush(stderr);
             OutputDebugStringA(static_cast<const char*>(errBlob->GetBufferPointer()));
         }
         errBlob->Release(); errBlob = nullptr;
@@ -1921,6 +1964,35 @@ float4 VS_Shadow(VS_IN input) : SV_POSITION { return mul(float4(input.pos, 1.0f)
             g_dev->CreateVertexShader(sBlob->GetBufferPointer(), sBlob->GetBufferSize(), nullptr, &g_shadowVs);
             sBlob->Release();
         }
+        if (sErr) { sErr->Release(); sErr = nullptr; }
+
+        static const char* kShadowAlphaHlsl = R"(
+cbuffer FrameConstants : register(b0) { matrix transform; };
+Texture2D    g_tex  : register(t0);
+SamplerState g_samp : register(s0);
+struct VS_IN  { float3 pos : POSITION; float4 col : COLOR; float2 uv : TEXCOORD0; float4 blendW : TEXCOORD1; };
+struct VS_OUT { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VS_OUT VS_ShadowAlpha(VS_IN input) {
+    VS_OUT o;
+    o.pos = mul(float4(input.pos, 1.0f), transform);
+    o.uv  = input.uv;
+    return o;
+}
+void PS_ShadowAlpha(VS_OUT input) {
+    clip(g_tex.Sample(g_samp, input.uv).a - 0.35f);
+}
+)";
+        ID3DBlob* aVsBlob = nullptr;
+        ID3DBlob* aPsBlob = nullptr;
+        if (SUCCEEDED(D3DCompile(kShadowAlphaHlsl, strlen(kShadowAlphaHlsl), "fsx_shadow_alpha", nullptr, nullptr, "VS_ShadowAlpha", "vs_4_0", 0, 0, &aVsBlob, &sErr)) && aVsBlob) {
+            g_dev->CreateVertexShader(aVsBlob->GetBufferPointer(), aVsBlob->GetBufferSize(), nullptr, &g_shadowAlphaVs);
+            aVsBlob->Release();
+        }
+        if (sErr) { sErr->Release(); sErr = nullptr; }
+        if (SUCCEEDED(D3DCompile(kShadowAlphaHlsl, strlen(kShadowAlphaHlsl), "fsx_shadow_alpha", nullptr, nullptr, "PS_ShadowAlpha", "ps_4_0", 0, 0, &aPsBlob, &sErr)) && aPsBlob) {
+            g_dev->CreatePixelShader(aPsBlob->GetBufferPointer(), aPsBlob->GetBufferSize(), nullptr, &g_shadowAlphaPs);
+            aPsBlob->Release();
+        }
         if (sErr) sErr->Release();
 
         D3D11_BUFFER_DESC lcbd = {};
@@ -1975,12 +2047,41 @@ float4 VS_Shadow(VS_IN input) : SV_POSITION { return mul(float4(input.pos, 1.0f)
             }
         }
 
+        // Dedicated tight 1024x1024 (~4m) VC shadow frustum (Texture2DArray[2] matches t14 type in PS_Main)
+        D3D11_TEXTURE2D_DESC vsmTd = {};
+        vsmTd.Width = openfsx::rendering::kVcShadowMapSize;
+        vsmTd.Height = openfsx::rendering::kVcShadowMapSize;
+        vsmTd.MipLevels = 1;
+        vsmTd.ArraySize = openfsx::rendering::kNumShadowCascades;
+        vsmTd.Format = DXGI_FORMAT_R32_TYPELESS;
+        vsmTd.SampleDesc.Count = 1;
+        vsmTd.Usage = D3D11_USAGE_DEFAULT;
+        vsmTd.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        if (SUCCEEDED(g_dev->CreateTexture2D(&vsmTd, nullptr, &g_vcShadowTex)) && g_vcShadowTex) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC vsmSrvd = {};
+            vsmSrvd.Format = DXGI_FORMAT_R32_FLOAT;
+            vsmSrvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+            vsmSrvd.Texture2DArray.MostDetailedMip = 0;
+            vsmSrvd.Texture2DArray.MipLevels = 1;
+            vsmSrvd.Texture2DArray.FirstArraySlice = 0;
+            vsmSrvd.Texture2DArray.ArraySize = openfsx::rendering::kNumShadowCascades;
+            g_dev->CreateShaderResourceView(g_vcShadowTex, &vsmSrvd, &g_vcShadowSrv);
+
+            D3D11_DEPTH_STENCIL_VIEW_DESC vdsvd = {};
+            vdsvd.Format = DXGI_FORMAT_D32_FLOAT;
+            vdsvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+            vdsvd.Texture2DArray.MipSlice = 0;
+            vdsvd.Texture2DArray.FirstArraySlice = 0;
+            vdsvd.Texture2DArray.ArraySize = 1;
+            g_dev->CreateDepthStencilView(g_vcShadowTex, &vdsvd, &g_vcShadowDsv);
+        }
+
         D3D11_RASTERIZER_DESC srs = {};
         srs.FillMode = D3D11_FILL_SOLID;
         srs.CullMode = D3D11_CULL_NONE;
         srs.DepthClipEnable = TRUE;
-        srs.DepthBias = 180;
-        srs.SlopeScaledDepthBias = 2.0f;
+        srs.DepthBias = 220;
+        srs.SlopeScaledDepthBias = 2.4f;
         g_dev->CreateRasterizerState(&srs, &g_rsShadow);
 
         D3D11_SAMPLER_DESC scmp = {};
@@ -2073,7 +2174,7 @@ float4 VS_Shadow(VS_IN input) : SV_POSITION { return mul(float4(input.pos, 1.0f)
     sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
     sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
     sampDesc.MaxAnisotropy = 16;
-    sampDesc.MipLODBias = 0.0f;
+    sampDesc.MipLODBias = 0.35f;
     sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
     g_dev->CreateSamplerState(&sampDesc, &g_texSamp);
 
@@ -2093,7 +2194,7 @@ float4 VS_Shadow(VS_IN input) : SV_POSITION { return mul(float4(input.pos, 1.0f)
     wbDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
     wbDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
     wbDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
-    wbDesc.MipLODBias = 0.0f;
+    wbDesc.MipLODBias = 0.35f;
     wbDesc.MaxLOD = D3D11_FLOAT32_MAX;
     g_dev->CreateSamplerState(&wbDesc, &g_waterBumpSamp);
 
@@ -2527,9 +2628,14 @@ void __cdecl G3D_Deinit(void) {
     }
     if (g_shadowCsmSrv)  { g_shadowCsmSrv->Release();  g_shadowCsmSrv = nullptr; }
     if (g_shadowCsmTex)  { g_shadowCsmTex->Release();  g_shadowCsmTex = nullptr; }
+    if (g_vcShadowDsv)   { g_vcShadowDsv->Release();   g_vcShadowDsv = nullptr; }
+    if (g_vcShadowSrv)   { g_vcShadowSrv->Release();   g_vcShadowSrv = nullptr; }
+    if (g_vcShadowTex)   { g_vcShadowTex->Release();   g_vcShadowTex = nullptr; }
     if (g_dynLightsSrv)  { g_dynLightsSrv->Release();  g_dynLightsSrv = nullptr; }
     if (g_dynLightsBuf)  { g_dynLightsBuf->Release();  g_dynLightsBuf = nullptr; }
     if (g_lightingCb)    { g_lightingCb->Release();    g_lightingCb = nullptr; }
+    if (g_shadowAlphaPs) { g_shadowAlphaPs->Release(); g_shadowAlphaPs = nullptr; }
+    if (g_shadowAlphaVs) { g_shadowAlphaVs->Release(); g_shadowAlphaVs = nullptr; }
     if (g_shadowVs)      { g_shadowVs->Release();      g_shadowVs = nullptr; }
     if (g_waterReflDsv)   { g_waterReflDsv->Release();   g_waterReflDsv = nullptr; }
     if (g_waterReflDepth) { g_waterReflDepth->Release(); g_waterReflDepth = nullptr; }
@@ -2657,6 +2763,10 @@ void __cdecl G3D_Deinit(void) {
     g_parkVerts.clear();
     g_bldgSurfVerts.clear();
     g_bldgRoofVerts.clear();
+    g_signVerts.clear();
+    g_runwayGeoms.clear();
+    g_holdShortPts.clear();
+    g_standCounter = 0;
     g_lightVerts.clear();
     g_markingVerts.clear();
     if (g_terrainVb) { g_terrainVb->Release(); g_terrainVb = nullptr; }
@@ -4222,6 +4332,94 @@ void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMet
         pushLightBeacon(g_lightVerts, lx - nx * (hw + 0.5f), y + 0.45f, lz - nz * (hw + 0.5f), 0.38f, 0.15f, 0.45f, 1.0f);
         pushLightBeacon(g_lightVerts, lx + nx * (hw + 0.5f), y + 0.45f, lz + nz * (hw + 0.5f), 0.38f, 0.15f, 0.45f, 1.0f);
     }
+
+    // Authentic ICAO/FSX hold-short bars + 3D runway holding-position signs where taxiways approach a runway
+    auto emitHoldShortAt = [&](float ex, float ez, float dirX, float dirZ) {
+        // dir points from the hold-short toward the runway
+        for (const auto& rwy : g_runwayGeoms) {
+            if (fabsf(altMeters - rwy.altM) > 15.0f) continue;
+            float vx = ex - rwy.cx, vz = ez - rwy.cz;
+            float along = vx * rwy.fx + vz * rwy.fz;
+            float across = vx * rwy.rx + vz * rwy.rz;
+            float absAcross = fabsf(across);
+            if (fabsf(along) > rwy.halfLen + 8.0f) continue;
+            if (absAcross < rwy.halfWid + 12.0f || absAcross > rwy.halfWid + 72.0f) continue;
+            // Must approach roughly toward the runway centerline
+            float sideSign = (across >= 0.0f) ? 1.0f : -1.0f;
+            float approachDot = -(dirX * rwy.rx * sideSign + dirZ * rwy.rz * sideSign);
+            if (approachDot < 0.25f) continue;
+
+            // Place bar slightly back from endpoint on taxiway side
+            float barX = ex - dirX * 4.5f;
+            float barZ = ez - dirZ * 4.5f;
+            bool dup = false;
+            for (const auto& hp : g_holdShortPts) {
+                float hx = hp.x - barX, hz = hp.z - barZ;
+                if (hx * hx + hz * hz < 18.0f * 18.0f) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (g_markingVerts.size() + 180 > kMaxRunwayVerts || g_signVerts.size() + 96 > kMaxRunwayVerts) continue;
+            g_holdShortPts.push_back({barX, barZ});
+
+            // Perpendicular to taxiway direction
+            float px = -dirZ, pz = dirX;
+            float yMark = altMeters + 0.475f;
+            auto pushHoldQuad = [&](float lOff, float halfAlong, float p0, float p1, float r, float g, float b) {
+                float cx0 = barX + dirX * (lOff - halfAlong), cz0 = barZ + dirZ * (lOff - halfAlong);
+                float cx1 = barX + dirX * (lOff + halfAlong), cz1 = barZ + dirZ * (lOff + halfAlong);
+                VertexPosColor v0 = {cx0 + px * p0, yMark, cz0 + pz * p0, r, g, b, 1.0f, 0, 0};
+                VertexPosColor v1 = {cx0 + px * p1, yMark, cz0 + pz * p1, r, g, b, 1.0f, 0, 0};
+                VertexPosColor v2 = {cx1 + px * p1, yMark, cz1 + pz * p1, r, g, b, 1.0f, 0, 0};
+                VertexPosColor v3 = {cx1 + px * p0, yMark, cz1 + pz * p0, r, g, b, 1.0f, 0, 0};
+                g_markingVerts.push_back(v0); g_markingVerts.push_back(v2); g_markingVerts.push_back(v1);
+                g_markingVerts.push_back(v0); g_markingVerts.push_back(v3); g_markingVerts.push_back(v2);
+            };
+            float span = (hw > 4.0f) ? (hw - 0.8f) : 4.0f;
+            // Double solid yellow bars (taxiway side: negative lOff)
+            pushHoldQuad(-0.65f, 0.16f, -span, span, 0.96f, 0.80f, 0.10f);
+            pushHoldQuad(-0.22f, 0.16f, -span, span, 0.96f, 0.80f, 0.10f);
+            // Double dashed yellow bars (runway side: positive lOff)
+            for (float s = -span; s < span - 0.4f; s += 2.4f) {
+                float s1 = (s + 1.2f < span) ? (s + 1.2f) : span;
+                pushHoldQuad(0.22f, 0.16f, s, s1, 0.96f, 0.80f, 0.10f);
+                pushHoldQuad(0.65f, 0.16f, s, s1, 0.96f, 0.80f, 0.10f);
+            }
+
+            // 3D Runway Holding-Position Sign (red face with white bar accents) + Taxiway Location Sign (black/yellow)
+            float sx = barX - px * (hw + 2.4f);
+            float sz = barZ - pz * (hw + 2.4f);
+            float syBase = altMeters + 0.35f;
+            auto pushSignBox = [&](float cX, float cZ, float l0, float l1, float p0, float p1, float y0, float y1,
+                                   float r, float g, float b) {
+                auto vtx = [&](float ll, float pp, float yy, float shade) -> VertexPosColor {
+                    return {cX + dirX * ll + px * pp, yy, cZ + dirZ * ll + pz * pp, r * shade, g * shade, b * shade, 1.0f, 0, 0};
+                };
+                auto sq = [&](VertexPosColor a, VertexPosColor b_, VertexPosColor c, VertexPosColor d) {
+                    g_signVerts.push_back(a); g_signVerts.push_back(b_); g_signVerts.push_back(c);
+                    g_signVerts.push_back(a); g_signVerts.push_back(c); g_signVerts.push_back(d);
+                };
+                sq(vtx(l0, p0, y0, 1.00f), vtx(l0, p1, y0, 1.00f), vtx(l0, p1, y1, 1.00f), vtx(l0, p0, y1, 1.00f)); // approaching face
+                sq(vtx(l1, p1, y0, 0.65f), vtx(l1, p0, y0, 0.65f), vtx(l1, p0, y1, 0.65f), vtx(l1, p1, y1, 0.65f)); // back
+                sq(vtx(l0, p0, y1, 0.90f), vtx(l0, p1, y1, 0.90f), vtx(l1, p1, y1, 0.90f), vtx(l1, p0, y1, 0.90f)); // top
+                sq(vtx(l1, p0, y0, 0.72f), vtx(l0, p0, y0, 0.72f), vtx(l0, p0, y1, 0.72f), vtx(l1, p0, y1, 0.72f)); // side
+                sq(vtx(l0, p1, y0, 0.72f), vtx(l1, p1, y0, 0.72f), vtx(l1, p1, y1, 0.72f), vtx(l0, p1, y1, 0.72f)); // side
+            };
+            // Mounting posts
+            pushSignBox(sx, sz, -0.06f, 0.06f, -1.05f, -0.95f, syBase, syBase + 0.55f, 0.20f, 0.20f, 0.22f);
+            pushSignBox(sx, sz, -0.06f, 0.06f,  0.95f,  1.05f, syBase, syBase + 0.55f, 0.20f, 0.20f, 0.22f);
+            // Red runway holding sign housing (left)
+            pushSignBox(sx, sz, -0.14f, 0.14f, -1.25f, 0.15f, syBase + 0.55f, syBase + 1.32f, 0.80f, 0.10f, 0.09f);
+            // White Legend bar inside red face
+            pushSignBox(sx, sz, -0.155f, -0.141f, -1.05f, -0.05f, syBase + 0.80f, syBase + 1.08f, 0.96f, 0.96f, 0.96f);
+            // Black taxiway location sign housing (right) with yellow border strip
+            pushSignBox(sx, sz, -0.14f, 0.14f, 0.16f, 1.25f, syBase + 0.55f, syBase + 1.32f, 0.12f, 0.12f, 0.13f);
+            pushSignBox(sx, sz, -0.155f, -0.141f, 0.28f, 1.13f, syBase + 0.64f, syBase + 0.70f, 0.96f, 0.82f, 0.12f);
+            pushSignBox(sx, sz, -0.155f, -0.141f, 0.28f, 1.13f, syBase + 1.17f, syBase + 1.23f, 0.96f, 0.82f, 0.12f);
+            break;
+        }
+    };
+    emitHoldShortAt(x0, z0, -dx / len, -dz / len);
+    emitHoldShortAt(x1, z1,  dx / len,  dz / len);
     g_runwayDirty = true;
 }
 
@@ -4312,6 +4510,10 @@ void __cdecl G3D_ClearRunways(void) {
     g_parkVerts.clear();
     g_bldgSurfVerts.clear();
     g_bldgRoofVerts.clear();
+    g_signVerts.clear();
+    g_runwayGeoms.clear();
+    g_holdShortPts.clear();
+    g_standCounter = 0;
     g_lightVerts.clear();
     g_markingVerts.clear();
     g_gbBuckets.clear();
@@ -4659,6 +4861,7 @@ void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
     // 4. ICAO / FSX Runway Designator Numbers at both ends (e.g. "16" / "34")
     int rwyBase = static_cast<int>(lroundf(headingDeg / 10.0f)) % 36;
     if (rwyBase <= 0) rwyBase += 36;
+    g_runwayGeoms.push_back({centerX, centerZ, altMeters, hl, hw, fx, fz, rx, rz, rwyBase, ((rwyBase + 17) % 36) + 1});
     static const uint8_t kSegMask[10] = {
         0x3F, // 0: A,B,C,D,E,F
         0x06, // 1: B,C
@@ -4735,6 +4938,48 @@ void __cdecl G3D_AddParkingSpot(float cx, float cz, float altMeters, float radiu
     VertexPosColor p3 = {cx - rx * hr + fx * hr, y, cz - rz * hr + fz * hr, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f};
     g_parkVerts.push_back(p0); g_parkVerts.push_back(p2); g_parkVerts.push_back(p1);
     g_parkVerts.push_back(p0); g_parkVerts.push_back(p3); g_parkVerts.push_back(p2);
+
+    // Crisp yellow gate lead-in line, T-bar stop line, and 7-segment stand/gate number
+    int standNum = (++g_standCounter % 99);
+    if (standNum == 0) standNum = 1;
+    if (g_markingVerts.size() + 180 <= kMaxRunwayVerts) {
+        const float yM = altMeters + 0.47f;
+        const float yr = 0.96f, yg = 0.80f, yb = 0.12f;
+        auto pushGateRect = [&](float offX, float offL, float halfW, float halfL) {
+            float gcx = cx + rx * offX + fx * offL;
+            float gcz = cz + rz * offX + fz * offL;
+            VertexPosColor a = {gcx - rx * halfW - fx * halfL, yM, gcz - rz * halfW - fz * halfL, yr, yg, yb, 1.0f, 0, 0};
+            VertexPosColor b = {gcx + rx * halfW - fx * halfL, yM, gcz + rz * halfW - fz * halfL, yr, yg, yb, 1.0f, 0, 0};
+            VertexPosColor c = {gcx + rx * halfW + fx * halfL, yM, gcz + rz * halfW + fz * halfL, yr, yg, yb, 1.0f, 0, 0};
+            VertexPosColor d = {gcx - rx * halfW + fx * halfL, yM, gcz - rz * halfW + fz * halfL, yr, yg, yb, 1.0f, 0, 0};
+            g_markingVerts.push_back(a); g_markingVerts.push_back(c); g_markingVerts.push_back(b);
+            g_markingVerts.push_back(a); g_markingVerts.push_back(d); g_markingVerts.push_back(c);
+        };
+        // Lead-in line from behind parking spot to nose stop bar
+        pushGateRect(0.0f, -hr * 0.25f, 0.16f, hr * 0.72f);
+        // Perpendicular T-bar stop line
+        pushGateRect(0.0f, hr * 0.46f, (hr * 0.28f < 3.6f ? hr * 0.28f : 3.6f), 0.22f);
+        // 7-segment stand number painted near the lead-in entrance
+        static const uint8_t kGateSeg[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
+        auto drawGateDigit = [&](int digit, float ox, float ol) {
+            uint8_t m = kGateSeg[digit % 10];
+            float dW = 0.62f, dH = 1.25f, t = 0.15f;
+            if (m & 0x01) pushGateRect(ox, ol + dH - t, dW, t);
+            if (m & 0x02) pushGateRect(ox + dW - t, ol + dH * 0.5f, t, dH * 0.5f);
+            if (m & 0x04) pushGateRect(ox + dW - t, ol - dH * 0.5f, t, dH * 0.5f);
+            if (m & 0x08) pushGateRect(ox, ol - dH + t, dW, t);
+            if (m & 0x10) pushGateRect(ox - dW + t, ol - dH * 0.5f, t, dH * 0.5f);
+            if (m & 0x20) pushGateRect(ox - dW + t, ol + dH * 0.5f, t, dH * 0.5f);
+            if (m & 0x40) pushGateRect(ox, ol, dW, t);
+        };
+        float numL = hr * 0.76f;
+        if (standNum >= 10) {
+            drawGateDigit(standNum / 10, -0.85f, numL);
+            drawGateDigit(standNum % 10,  0.85f, numL);
+        } else {
+            drawGateDigit(standNum, 0.0f, numL);
+        }
+    }
     g_runwayDirty = true;
 }
 
@@ -4928,15 +5173,21 @@ static void ensure_vc_gauge_resources() {
     auto makeRt = [&](ID3D11RenderTargetView** outRtv, ID3D11ShaderResourceView** outSrv) {
         if (*outRtv && *outSrv) return;
         D3D11_TEXTURE2D_DESC td = {};
-        td.Width = 512; td.Height = 512; td.MipLevels = 1; td.ArraySize = 1;
+        td.Width = 512; td.Height = 512; td.MipLevels = 0; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         ID3D11Texture2D* tex = nullptr;
         if (SUCCEEDED(g_dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
             g_dev->CreateRenderTargetView(tex, nullptr, outRtv);
-            g_dev->CreateShaderResourceView(tex, nullptr, outSrv);
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+            srvd.Format = td.Format;
+            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvd.Texture2D.MipLevels = static_cast<UINT>(-1);
+            srvd.Texture2D.MostDetailedMip = 0;
+            g_dev->CreateShaderResourceView(tex, &srvd, outSrv);
             tex->Release();
         }
     };
@@ -4946,15 +5197,21 @@ static void ensure_vc_gauge_resources() {
     makeRt(&g_vcRtv4, &g_vcSrv4);
     if (!g_vcB737Rtv || !g_vcB737Srv) {
         D3D11_TEXTURE2D_DESC td = {};
-        td.Width = 1024; td.Height = 1024; td.MipLevels = 1; td.ArraySize = 1;
+        td.Width = 1024; td.Height = 1024; td.MipLevels = 0; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         ID3D11Texture2D* tex = nullptr;
         if (SUCCEEDED(g_dev->CreateTexture2D(&td, nullptr, &tex)) && tex) {
             g_dev->CreateRenderTargetView(tex, nullptr, &g_vcB737Rtv);
-            g_dev->CreateShaderResourceView(tex, nullptr, &g_vcB737Srv);
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+            srvd.Format = td.Format;
+            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvd.Texture2D.MipLevels = static_cast<UINT>(-1);
+            srvd.Texture2D.MostDetailedMip = 0;
+            g_dev->CreateShaderResourceView(tex, &srvd, &g_vcB737Srv);
             tex->Release();
         }
     }
@@ -6501,6 +6758,17 @@ static void render_vc_cockpit_textures() {
     ID3D11RenderTargetView* nullRtv = nullptr;
     g_ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (g_vcKind == VC_KIND_B737) {
+        if (g_vcB737Srv) g_ctx->GenerateMips(g_vcB737Srv);
+    } else if (g_vcKind == VC_KIND_KINGAIR) {
+        if (g_vcSrv1) g_ctx->GenerateMips(g_vcSrv1);
+        if (g_vcSrv2) g_ctx->GenerateMips(g_vcSrv2);
+        if (g_vcSrv3) g_ctx->GenerateMips(g_vcSrv3);
+        if (g_vcSrv4) g_ctx->GenerateMips(g_vcSrv4);
+    } else {
+        if (g_vcSrv1) g_ctx->GenerateMips(g_vcSrv1);
+        if (g_vcSrv2) g_ctx->GenerateMips(g_vcSrv2);
+    }
 }
 
 void __cdecl G3D_SetAutopilotExtra(int atArm, int spdHold, float spdTargetKts, float vsTargetFpm, int fdActive) {
@@ -6623,7 +6891,56 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 else if (_stricmp(nm, "$KINGAIR_3") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv3; }
                                 else if (_stricmp(nm, "$KINGAIR_4") == 0) { g_vcKind = VC_KIND_KINGAIR; vcSrv = g_vcSrv4; }
                                 else if (_stricmp(nm, "$737_1") == 0) { g_vcKind = VC_KIND_B737; vcSrv = g_vcB737Srv; }
-                                else vcSrv = nullptr;
+                                else {
+                                    // Extended fleet AceXML .cab binding (A321, B747_400, CRJ_700, Lear45, Baron, Mooney, Goose, Beaver, Maule, J3Cub, FA-18, C208B)
+                                    static const struct { const char* key; const char* relCab; } kFleetCabs[] = {
+                                        {"a321",   "Airbus_A321\\panel\\Airbus_A321.cab"},
+                                        {"747",    "b747_400\\panel\\Boeing747-400.cab"},
+                                        {"crj",    "Bombardier_CRJ_700\\panel\\Bombardier_CRJ_700.cab"},
+                                        {"lear",   "Lear45\\panel\\Lear_45_XML.cab"},
+                                        {"c208",   "C208B\\panel\\Cessna208B_XML.cab"},
+                                        {"goose",  "Grumman_Goose_G21A\\panel\\Grumman_Goose_G21A.cab"},
+                                        {"beaver", "DeHavilland_Beaver_DHC2\\panel\\DeHavilland_Beaver_DHC2.cab"},
+                                        {"maule",  "Maule_M7_260C\\panel\\Maule_M7_260C.cab"},
+                                        {"cub",    "Piper_J3Cub\\panel\\Piper_J3Cub.cab"},
+                                        {"dc3",    "Douglas_DC3\\panel\\Douglas_DC3.cab"},
+                                        {"extra",  "Extra300\\panel\\Extra_XML.cab"},
+                                    };
+                                    char lowNm[128] = {};
+                                    for (size_t k = 0; k + 1 < sizeof(lowNm) && nm[k]; ++k) lowNm[k] = static_cast<char>(tolower(static_cast<unsigned char>(nm[k])));
+                                    for (const auto& fc : kFleetCabs) {
+                                        if (strstr(lowNm, fc.key)) {
+                                            char tmpRoot[MAX_PATH] = {}, cabDir[MAX_PATH] = {}, cabPath[MAX_PATH] = {};
+                                            if (GetTempPathA(sizeof(tmpRoot), tmpRoot) > 0) {
+                                                _snprintf_s(cabDir, sizeof(cabDir), _TRUNCATE, "%sopenfsx_cab_%s", tmpRoot, fc.key);
+                                                CreateDirectoryA(cabDir, nullptr);
+                                                _snprintf_s(cabPath, sizeof(cabPath), _TRUNCATE, "%s\\SimObjects\\Airplanes\\%s", get_fsx_root(), fc.relCab);
+                                                char marker[MAX_PATH] = {};
+                                                _snprintf_s(marker, sizeof(marker), _TRUNCATE, "%s\\.extracted", cabDir);
+                                                if (GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES && GetFileAttributesA(cabPath) != INVALID_FILE_ATTRIBUTES) {
+                                                    char cmd[1024] = {};
+                                                    _snprintf_s(cmd, sizeof(cmd), _TRUNCATE, "expand.exe -F:* \"%s\" \"%s\"", cabPath, cabDir);
+                                                    STARTUPINFOA si = {}; si.cb = sizeof(si);
+                                                    PROCESS_INFORMATION pi = {};
+                                                    if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                                                        WaitForSingleObject(pi.hProcess, 15000);
+                                                        CloseHandle(pi.hThread);
+                                                        CloseHandle(pi.hProcess);
+                                                        HANDLE hm = CreateFileA(marker, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                                        if (hm != INVALID_HANDLE_VALUE) CloseHandle(hm);
+                                                    }
+                                                }
+                                                g_aceRenderer.setCabDir(cabDir);
+                                                g_aceRenderer.loadFsxFonts(get_fsx_root());
+                                            }
+                                            g_vcKind = VC_KIND_B737;
+                                            break;
+                                        }
+                                    }
+                                    // Map numeric suffix (_1.._4) onto VC render targets (Baron, Mooney, FA-18, fleet)
+                                    char lastCh = nm[len - 1];
+                                    vcSrv = (lastCh == '2') ? g_vcSrv2 : (lastCh == '3') ? g_vcSrv3 : (lastCh == '4') ? g_vcSrv4 : g_vcSrv1;
+                                }
                                 if (vcSrv) vcSrv->AddRef();
                                 outSrvs.push_back(vcSrv);
                             } else if (isStaticScenery) {
@@ -7344,6 +7661,10 @@ void __cdecl G3D_SetDynamicLighting(int enabled) {
     g_dynLightingOn = (enabled != 0);
 }
 
+void __cdecl G3D_SetTreeShadows(int enabled) {
+    g_treeShadowsOn = (enabled != 0);
+}
+
 void __cdecl G3D_SetCockpitEyepoint(float x, float y, float z) {
     g_vcEyeX = x; g_vcEyeY = y; g_vcEyeZ = z;
 }
@@ -7373,7 +7694,7 @@ int __cdecl G3D_RaycastCockpit(int mouseX, int mouseY, int winW, int winH,
     XMVECTOR fwd = XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f), headLook));
     XMVECTOR up  = XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f), headLook));
     XMMATRIX view = XMMatrixLookToLH(eye, fwd, up);
-    XMMATRIX proj = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, 16.0f / 9.0f, 0.05f, 25.0f);
+    XMMATRIX proj = XMMatrixPerspectiveFovLH(60.0f * kDegToRad, g_viewportAspect, 0.05f, 25.0f);
     XMMATRIX invVP = XMMatrixInverse(nullptr, view * proj);
 
     float ndcX = (2.0f * static_cast<float>(mouseX) / static_cast<float>(winW)) - 1.0f;
@@ -7499,6 +7820,14 @@ static inline XMMATRIX build_reverse_z_inf_lh(float fovYRad, float aspect, float
 
 int __cdecl G3D_RenderFrame(void) {
     if (!g_g3dReady || !g_ctx || !g_terrainVb || !g_terrainIb || !g_cb) return -1;
+    {
+        D3D11_VIEWPORT vp = {};
+        UINT nvp = 1;
+        g_ctx->RSGetViewports(&nvp, &vp);
+        if (nvp > 0 && vp.Width > 1.0f && vp.Height > 1.0f) {
+            g_viewportAspect = vp.Width / vp.Height;
+        }
+    }
     update_terrain_grid_around_camera();
 
     float groundH = terrain_height(g_mdlX, g_mdlZ);
@@ -7543,7 +7872,53 @@ int __cdecl G3D_RenderFrame(void) {
     }
 
     XMMATRIX view = XMMatrixLookToLH(eye, fwd, up);
-    XMMATRIX proj = build_reverse_z_inf_lh(60.0f * kDegToRad, 16.0f / 9.0f, 2.0f);
+    XMMATRIX proj = build_reverse_z_inf_lh(60.0f * kDegToRad, g_viewportAspect, 2.0f);
+    // Publish camera & reprojection matrices to g2d.dll for real DLAA depth+motion-vector pass
+    {
+        using SetCamMatsFn = void(__cdecl*)(const float*, const float*, const float*, const float*,
+                                            const float*, const float*, const float*, const float*);
+        static SetCamMatsFn s_setCamMats = nullptr;
+        static bool s_resolvedCamMats = false;
+        static XMMATRIX s_prevViewProj = XMMatrixIdentity();
+        static bool s_havePrevVP = false;
+        if (!s_resolvedCamMats && g_hG2d) {
+            s_resolvedCamMats = true;
+            s_setCamMats = reinterpret_cast<SetCamMatsFn>(
+                reinterpret_cast<void*>(GetProcAddress(g_hG2d, MAKEINTRESOURCEA(38))));
+        }
+        XMMATRIX curVP = XMMatrixMultiply(view, proj);
+        if (s_setCamMats) {
+            XMMATRIX invP = XMMatrixInverse(nullptr, proj);
+            XMMATRIX invVP = XMMatrixInverse(nullptr, curVP);
+            XMMATRIX prevVP = s_havePrevVP ? s_prevViewProj : curVP;
+            XMMATRIX clipToPrev = XMMatrixMultiply(invVP, prevVP);
+            XMMATRIX prevToClip = XMMatrixInverse(nullptr, clipToPrev);
+            XMFLOAT4X4 mP, mInvP, mC2P, mP2C;
+            XMStoreFloat4x4(&mP, proj);
+            XMStoreFloat4x4(&mInvP, invP);
+            XMStoreFloat4x4(&mC2P, clipToPrev);
+            XMStoreFloat4x4(&mP2C, prevToClip);
+            XMVECTOR rgt = XMVector3Normalize(XMVector3Cross(up, fwd));
+            XMFLOAT3 fPos, fFwd, fRgt, fUp;
+            XMStoreFloat3(&fPos, eye);
+            XMStoreFloat3(&fFwd, fwd);
+            XMStoreFloat3(&fRgt, rgt);
+            XMStoreFloat3(&fUp, up);
+            s_setCamMats(&mP._11, &mInvP._11, &mC2P._11, &mP2C._11,
+                         &fPos.x, &fFwd.x, &fRgt.x, &fUp.x);
+        }
+        s_prevViewProj = curVP;
+        s_havePrevVP = true;
+    }
+    {
+        static bool s_loggedProj = false;
+        if (!s_loggedProj) {
+            s_loggedProj = true;
+            fprintf(stderr,
+                    "[G3D] Projection: Reverse-Z Infinite LH (world zNear=2.0m, VC zNear=0.05m, depthFunc=GREATER_EQUAL, clearDepth=0.0) | samplers: aniso16x MipLODBias=0.0\n");
+            fflush(stderr);
+        }
+    }
 
     FSX_SkyState skyState = {-0.55, 0.65, -0.52, 22000.0, 0.35, 220.0, 8.0, 15.0, 1500.0, 2600.0, 0, 0.0, 0.05};
     if (g_pGetSky) g_pGetSky(&skyState);
@@ -7663,7 +8038,7 @@ int __cdecl G3D_RenderFrame(void) {
     // Dynamic Lighting & 2-Cascade Texel-Snapped CSM Shadow Pass (skipped completely when disabled)
     if (g_lightingCb) {
         openfsx::rendering::LightingFrameCB lcb = {};
-        if (g_dynLightingOn && g_shadowVs && g_shadowCsmSrv && g_shadowCsmDsv[0] && g_shadowCsmDsv[1] && g_dynLightsBuf) {
+        if (g_dynLightingOn && g_shadowVs && g_shadowCsmSrv && g_shadowCsmDsv[0] && g_shadowCsmDsv[1] && g_shadowCsmDsv[2] && g_dynLightsBuf) {
             // Upload active aircraft dynamic lights (Landing/Taxi spots + Nav/Strobe/Beacon points)
             openfsx::rendering::GpuDynamicLight lights[openfsx::rendering::kMaxDynamicLights] = {};
             uint32_t lCount = 0;
@@ -7707,20 +8082,26 @@ int __cdecl G3D_RenderFrame(void) {
                 g_ctx->Unmap(g_dynLightsBuf, 0);
             }
 
-            // Build 2 texel-snapped cascades centered on aircraft (28 m razor-sharp + 320 m wide)
+            // Build 3 texel-snapped 4096x4096 cascades:
+            //   0: 45 m   (razor-sharp aircraft shadow)
+            //   1: 650 m  (airport/ramp + nearby buildings & trees)
+            //   2: 4500 m (9.0 km diameter dedicated autogen buildings & trees cascade)
             XMVECTOR focusWS = XMVectorSet(g_mdlX, mdlDrawY, g_mdlZ, 1.0f);
             XMVECTOR sunDirV = XMVector3Normalize(XMVectorSet(
                 static_cast<float>(skyState.sunDirX),
                 (sunY > 0.06f) ? sunY : 0.06f,
                 static_cast<float>(skyState.sunDirZ), 0.0f));
-            const float radii[2] = {28.0f, 320.0f};
-            XMMATRIX lvp[2];
-            for (UINT ci = 0; ci < 2; ++ci) {
+            const float radii[3] = {45.0f, 650.0f, 4500.0f};
+            XMMATRIX lvp[3];
+            for (UINT ci = 0; ci < 3; ++ci) {
                 lvp[ci] = openfsx::rendering::BuildTexelSnappedCascade(focusWS, sunDirV, radii[ci], openfsx::rendering::kShadowMapSize);
                 XMStoreFloat4x4(&lcb.lightViewProj[ci], XMMatrixTranspose(lvp[ci]));
             }
-            lcb.cascadeParams = XMFLOAT4(28.0f, 320.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
-            lcb.meta = XMFLOAT4((sunY > -0.05f || lCount > 0) ? 1.0f : 0.0f, static_cast<float>(lCount), 0.00055f, 0.00095f);
+            // Scale bias inversely with each cascade's ortho depth range so wide cascades
+            // never swallow small building/tree shadows (previous 0.0026 over 22.5km was 58.5m!).
+            lcb.cascadeParams  = XMFLOAT4(45.0f, 650.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
+            lcb.meta           = XMFLOAT4((sunY > -0.05f || lCount > 0) ? 1.0f : 0.0f, static_cast<float>(lCount), 0.00065f, 0.00050f);
+            lcb.cascadeParams2 = XMFLOAT4(4500.0f, 0.00025f, 0.0f, 0.0f);
 
             // Render depth-only CSM slices when sun is above horizon
             if (sunY > 0.02f) {
@@ -7742,26 +8123,42 @@ int __cdecl G3D_RenderFrame(void) {
                 g_ctx->VSSetShader(g_shadowVs, nullptr, 0);
                 g_ctx->PSSetShader(nullptr, nullptr, 0);
 
-                for (UINT ci = 0; ci < 2; ++ci) {
+                for (UINT ci = 0; ci < 3; ++ci) {
                     ID3D11RenderTargetView* noRtv = nullptr;
                     g_ctx->OMSetRenderTargets(1, &noRtv, g_shadowCsmDsv[ci]);
                     g_ctx->ClearDepthStencilView(g_shadowCsmDsv[ci], D3D11_CLEAR_DEPTH, 1.0f, 0);
 
-                    // Exterior aircraft caster
-                    if (g_mdlVb && g_mdlIb && g_mdlIdxCount > 0) {
+                    // Exterior aircraft caster (cascades 0 & 1)
+                    if (ci < 2 && g_mdlVb && g_mdlIb && g_mdlIdxCount > 0) {
                         XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlWorld * lvp[ci]));
                         g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                         g_ctx->IASetVertexBuffers(0, 1, &g_mdlVb, &stride, &offset);
                         g_ctx->IASetIndexBuffer(g_mdlIb, DXGI_FORMAT_R32_UINT, 0);
                         g_ctx->DrawIndexed(g_mdlIdxCount, 0, 0);
                     }
-                    // Airport & autogen building casters (cascade 1 covers the wider ramp/city)
-                    if (ci == 1 && g_agnBldgVb && !g_agnBldgDrawList.empty()) {
+                    // Autogen buildings & trees casters (cascade 1 mid-range + dedicated cascade 2 4096x4096)
+                    if (ci >= 1) {
                         XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(lvp[ci]));
                         g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
-                        g_ctx->IASetVertexBuffers(0, 1, &g_agnBldgVb, &stride, &offset);
-                        for (const auto& b : g_agnBldgDrawList) {
-                            g_ctx->Draw(b.vertexCount, b.startVertex);
+                        if (g_agnBldgVb && !g_agnBldgDrawList.empty()) {
+                            g_ctx->IASetVertexBuffers(0, 1, &g_agnBldgVb, &stride, &offset);
+                            for (const auto& b : g_agnBldgDrawList) {
+                                g_ctx->Draw(b.vertexCount, b.startVertex);
+                            }
+                        }
+                        if (g_treeShadowsOn && g_agnTreeVb && !g_agnTreeDrawList.empty()) {
+                            g_ctx->IASetVertexBuffers(0, 1, &g_agnTreeVb, &stride, &offset);
+                            if (g_shadowAlphaVs && g_shadowAlphaPs) {
+                                g_ctx->VSSetShader(g_shadowAlphaVs, nullptr, 0);
+                                g_ctx->PSSetShader(g_shadowAlphaPs, nullptr, 0);
+                                if (g_texSamp) g_ctx->PSSetSamplers(0, 1, &g_texSamp);
+                                for (const auto& b : g_agnTreeDrawList) {
+                                    if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                                    g_ctx->Draw(b.vertexCount, b.startVertex);
+                                }
+                                g_ctx->VSSetShader(g_shadowVs, nullptr, 0);
+                                g_ctx->PSSetShader(nullptr, nullptr, 0);
+                            }
                         }
                     }
                 }
@@ -7777,10 +8174,68 @@ int __cdecl G3D_RenderFrame(void) {
                 XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
                 g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
             }
+            // Dedicated tight 1024x1024 (~4m) VC shadow frustum when inside Virtual Cockpit
+            bool useVcShadow = (g_cockpitMode == 1 && g_vcShadowDsv && g_vcShadowSrv && g_vcVb && g_vcIb && !g_vcBatches.empty() && sunY > 0.02f);
+            if (useVcShadow) {
+                XMVECTOR vcFocus = XMVectorSet(g_mdlX, mdlDrawY + g_vcEyeY, g_mdlZ, 1.0f);
+                XMMATRIX vcLvp = openfsx::rendering::BuildTexelSnappedCascade(
+                    vcFocus, sunDirV, openfsx::rendering::kVcShadowRadiusM, openfsx::rendering::kVcShadowMapSize);
+                XMStoreFloat4x4(&lcb.lightViewProj[0], XMMatrixTranspose(vcLvp));
+                XMStoreFloat4x4(&lcb.lightViewProj[1], XMMatrixTranspose(vcLvp));
+                XMStoreFloat4x4(&lcb.lightViewProj[2], XMMatrixTranspose(vcLvp));
+                lcb.cascadeParams  = XMFLOAT4(openfsx::rendering::kVcShadowRadiusM,
+                                              openfsx::rendering::kVcShadowRadiusM,
+                                              1.0f / static_cast<float>(openfsx::rendering::kVcShadowMapSize),
+                                              (dayT > 0.02f) ? (0.58f * dayT) : 0.0f);
+                lcb.cascadeParams2 = XMFLOAT4(openfsx::rendering::kVcShadowRadiusM, 0.00055f, 0.0f, 0.0f);
+
+                ID3D11ShaderResourceView* nullCsm = nullptr;
+                g_ctx->PSSetShaderResources(14, 1, &nullCsm);
+                ID3D11RenderTargetView* savedRtv = nullptr;
+                ID3D11DepthStencilView* savedDsv = nullptr;
+                g_ctx->OMGetRenderTargets(1, &savedRtv, &savedDsv);
+                D3D11_VIEWPORT savedVp = {};
+                UINT numVp = 1;
+                g_ctx->RSGetViewports(&numVp, &savedVp);
+
+                D3D11_VIEWPORT vsvp = {0.0f, 0.0f, static_cast<float>(openfsx::rendering::kVcShadowMapSize),
+                                       static_cast<float>(openfsx::rendering::kVcShadowMapSize), 0.0f, 1.0f};
+                g_ctx->RSSetViewports(1, &vsvp);
+                if (g_rsShadow) g_ctx->RSSetState(g_rsShadow);
+                g_ctx->OMSetDepthStencilState(g_dsShadow ? g_dsShadow : g_dsWorld, 0);
+                g_ctx->VSSetShader(g_shadowVs, nullptr, 0);
+                g_ctx->PSSetShader(nullptr, nullptr, 0);
+
+                ID3D11RenderTargetView* noRtv = nullptr;
+                g_ctx->OMSetRenderTargets(1, &noRtv, g_vcShadowDsv);
+                g_ctx->ClearDepthStencilView(g_vcShadowDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+                XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlWorld * vcLvp));
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                g_ctx->IASetVertexBuffers(0, 1, &g_vcVb, &stride, &offset);
+                g_ctx->IASetIndexBuffer(g_vcIb, DXGI_FORMAT_R32_UINT, 0);
+                for (const auto& vb : g_vcBatches) {
+                    // Only opaque structure (pillars, glare-shield, yokes) casts VC shadows; skip glass & backlit gauges
+                    if (vb.isAlpha) continue;
+                    if (vb.srv && (vb.srv == g_vcSrv1 || vb.srv == g_vcSrv2 || vb.srv == g_vcSrv3 ||
+                                   vb.srv == g_vcSrv4 || vb.srv == g_vcB737Srv)) continue;
+                    g_ctx->DrawIndexed(vb.indexCount, vb.startIndex, 0);
+                }
+
+                g_ctx->OMSetRenderTargets(1, &savedRtv, savedDsv);
+                if (savedRtv) savedRtv->Release();
+                if (savedDsv) savedDsv->Release();
+                if (numVp > 0) g_ctx->RSSetViewports(1, &savedVp);
+                g_ctx->VSSetShader(g_vs, nullptr, 0);
+                g_ctx->PSSetShader(g_ps, nullptr, 0);
+                XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(view * proj));
+                XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+            }
             g_ctx->UpdateSubresource(g_lightingCb, 0, nullptr, &lcb, 0, 0);
             g_ctx->PSSetConstantBuffers(1, 1, &g_lightingCb);
             g_ctx->PSSetShaderResources(13, 1, &g_dynLightsSrv);
-            g_ctx->PSSetShaderResources(14, 1, &g_shadowCsmSrv);
+            g_ctx->PSSetShaderResources(14, 1, useVcShadow ? &g_vcShadowSrv : &g_shadowCsmSrv);
         } else {
             lcb.meta = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
             g_ctx->UpdateSubresource(g_lightingCb, 0, nullptr, &lcb, 0, 0);
@@ -8076,7 +8531,7 @@ int __cdecl G3D_RenderFrame(void) {
     // Bucket 1: Real BGL Runways, Taxiways, Aprons, Roads, Buildings & Markings
     if ((!g_roadSurfVerts.empty() || !g_rwySurfVerts.empty() || !g_taxiSurfVerts.empty() ||
          !g_apronSurfVerts.empty() || !g_runwayVerts.empty() || !g_bldgSurfVerts.empty() ||
-         !g_bldgRoofVerts.empty() || !g_rwyMarkVerts.empty() || !g_taxiMarkVerts.empty() ||
+         !g_bldgRoofVerts.empty() || !g_signVerts.empty() || !g_rwyMarkVerts.empty() || !g_taxiMarkVerts.empty() ||
          !g_parkVerts.empty() || !g_lightVerts.empty() || !g_markingVerts.empty()) && g_runwayVb) {
         if (g_runwayDirty) {
             D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -8100,6 +8555,7 @@ int __cdecl G3D_RenderFrame(void) {
                 appendV(g_markingVerts);
                 appendV(g_bldgSurfVerts);
                 appendV(g_bldgRoofVerts);
+                appendV(g_signVerts);
                 appendV(g_lightVerts);
                 g_ctx->Unmap(g_runwayVb, 0);
                 g_runwayDirty = false;
@@ -8134,6 +8590,7 @@ int __cdecl G3D_RenderFrame(void) {
         if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
         drawSurf(g_bldgSurfVerts,  g_bldgTexSrv,  g_rsSolid, 0.0f, 1.0f);
         drawSurf(g_bldgRoofVerts,  g_roofTexSrv,  g_rsSolid);
+        drawSurf(g_signVerts,      nullptr,       g_rsSolid);
         fc.windParams.z = 0.0f;
         if (g_approachLightsOn || sunY < 0.22f) {
             if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
@@ -8218,12 +8675,15 @@ int __cdecl G3D_RenderFrame(void) {
                 g_ctx->IASetIndexBuffer(a.ib, DXGI_FORMAT_R32_UINT, 0);
                 for (const auto& b : a.batches) {
                     if (b.isAlpha != wantAlpha) continue;
+                    bool useA2C = (b.alphaClip && !wantAlpha && g_bsAlphaToCov != nullptr);
+                    if (useA2C) g_ctx->OMSetBlendState(g_bsAlphaToCov, nullptr, 0xffffffff);
                     fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, b.alphaClip ? 1.0f : 0.0f, 0.0f);
                     fc.windParams.w = b.lmSrv ? 1.0f : 0.0f;
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                     if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
                     if (b.lmSrv) g_ctx->PSSetShaderResources(11, 1, &b.lmSrv);
                     g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
+                    if (useA2C) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
                 }
             }
             if (wantAlpha) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -8257,12 +8717,15 @@ int __cdecl G3D_RenderFrame(void) {
                 g_ctx->IASetIndexBuffer(a.ib, DXGI_FORMAT_R32_UINT, 0);
                 for (const auto& b : a.batches) {
                     if (b.isAlpha != wantAlpha) continue;
+                    bool useA2C = (b.alphaClip && !wantAlpha && g_bsAlphaToCov != nullptr);
+                    if (useA2C) g_ctx->OMSetBlendState(g_bsAlphaToCov, nullptr, 0xffffffff);
                     fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, b.alphaClip ? 1.0f : 0.0f, 0.0f);
                     fc.windParams.w = b.lmSrv ? 1.0f : 0.0f;
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                     if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
                     if (b.lmSrv) g_ctx->PSSetShaderResources(11, 1, &b.lmSrv);
                     g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
+                    if (useA2C) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
                 }
             }
             if (wantAlpha) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -9270,7 +9733,7 @@ int __cdecl G3D_RenderFrame(void) {
         XMMATRIX mdlRotOnly = XMMatrixRotationRollPitchYaw(-g_mdlPitch * kDegToRad, g_mdlHeading * kDegToRad, -g_mdlBank * kDegToRad);
         XMVECTOR vcEyeLocal = XMVector3TransformNormal(XMVectorSet(g_vcEyeX, g_vcEyeY, g_vcEyeZ, 1.0f), mdlRotOnly);
         XMMATRIX viewVc     = XMMatrixLookToLH(vcEyeLocal, fwd, up);
-        XMMATRIX projVc     = build_reverse_z_inf_lh(60.0f * kDegToRad, 16.0f / 9.0f, 0.05f);
+        XMMATRIX projVc     = build_reverse_z_inf_lh(60.0f * kDegToRad, g_viewportAspect, 0.05f);
         g_ctx->IASetInputLayout(g_layout);
         g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g_ctx->VSSetShader(g_vs, nullptr, 0);

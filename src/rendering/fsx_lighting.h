@@ -12,8 +12,10 @@ namespace openfsx::rendering {
 
 using namespace DirectX;
 
-constexpr uint32_t kNumShadowCascades = 2;
+constexpr uint32_t kNumShadowCascades = 3;
 constexpr uint32_t kShadowMapSize     = 4096;
+constexpr uint32_t kVcShadowMapSize   = 1024;
+constexpr float    kVcShadowRadiusM   = 4.0f;
 constexpr uint32_t kMaxDynamicLights  = 32;
 
 // Matches FSX aircraft.cfg [LIGHTS] type codes (1..10)
@@ -52,8 +54,9 @@ struct alignas(16) GpuDynamicLight {
 // Matches HLSL cbuffer LightingCB : register(b1)
 struct alignas(16) LightingFrameCB {
     XMFLOAT4X4 lightViewProj[kNumShadowCascades];
-    XMFLOAT4   cascadeParams; // x = split0 (m), y = split1 (m), z = 1/shadowMapSize, w = shadowStrength
-    XMFLOAT4   meta;          // x = enabled (0/1), y = activeLightCount, z = normalBias, w = depthBias
+    XMFLOAT4   cascadeParams;  // x = split0 (m), y = split1 (m), z = 1/shadowMapSize, w = shadowStrength
+    XMFLOAT4   meta;           // x = enabled (0/1), y = activeLightCount, z = bias0, w = bias1
+    XMFLOAT4   cascadeParams2; // x = split2 (m, autogen buildings & trees), y = bias2, z = 0, w = 0
 };
 
 struct AircraftLightDef {
@@ -81,7 +84,7 @@ inline XMMATRIX BuildTexelSnappedCascade(
                         ? XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f)
                         : XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
 
-    float backOff = cascadeRadiusMeters * 2.5f;
+    float backOff = (cascadeRadiusMeters * 1.25f > 220.0f) ? (cascadeRadiusMeters * 1.25f) : 220.0f;
     XMVECTOR lightEye  = XMVectorAdd(focusPointWS, XMVectorScale(sunDir, backOff));
     XMMATRIX lightView = XMMatrixLookAtLH(lightEye, focusPointWS, upVec);
 
@@ -97,7 +100,7 @@ inline XMMATRIX BuildTexelSnappedCascade(
         snappedY - cascadeRadiusMeters,
         snappedY + cascadeRadiusMeters,
         centerZ  - backOff,
-        centerZ  + cascadeRadiusMeters * 2.5f
+        centerZ  + backOff
     );
 
     return XMMatrixMultiply(lightView, lightProj);

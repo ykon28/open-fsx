@@ -28,11 +28,14 @@ struct FSX_JetwayInstance {
 
 struct FSX_RoadVehicle {
     int   slot = 7;
-    float cx = 0, cz = 0;    // loop center or start
-    float rx = 600.0f, rz = 400.0f;
-    float phase = 0.0f;
-    float speed = 0.04f;     // rad/sec
+    std::vector<std::pair<float, float>> path; // real CVX road or BGL apron/taxiway polyline (local meters)
+    std::vector<float> segLen;
+    float totalLen = 0.0f;
+    float dist = 0.0f;
+    float speedMps = 12.0f;
+    float laneOffsetM = 2.1f; // right-hand lane offset perpendicular to travel direction
     int   dir = 1;
+    bool  isApronService = false;
     float baseWy = 0.0f;
     float wx = 0, wy = 0, wz = 0, hdgDeg = 0;
 };
@@ -133,6 +136,85 @@ public:
         (void)pTerrElev;
     }
 
+    // Spawn a vehicle strictly along a real CVX road polyline (kind == 1).
+    void addRoadPolyline(const std::vector<std::pair<float, float>>& pts, float apAltM, int seedIdx) {
+        if (pts.size() < 2 || m_roadCars.size() >= 32) return;
+        std::vector<float> lens;
+        lens.reserve(pts.size() - 1);
+        float total = 0.0f;
+        for (size_t i = 0; i + 1 < pts.size(); ++i) {
+            float dx = pts[i + 1].first - pts[i].first;
+            float dz = pts[i + 1].second - pts[i].second;
+            float l = hypotf(dx, dz);
+            lens.push_back(l);
+            total += l;
+        }
+        if (total < 180.0f) return;
+
+        // Pick loaded vehicle slot (cars / bus)
+        int candidates[3] = { kSlotCarRed, kSlotCarGreen, kSlotBus };
+        int slot = candidates[seedIdx % 3];
+        if (!m_slotLoaded[slot]) {
+            for (int c : candidates) {
+                if (m_slotLoaded[c]) { slot = c; break; }
+            }
+        }
+        if (!m_slotLoaded[slot]) return;
+
+        FSX_RoadVehicle rv;
+        rv.slot = slot;
+        rv.path = pts;
+        rv.segLen = std::move(lens);
+        rv.totalLen = total;
+        rv.dir = (seedIdx & 1) ? -1 : 1;
+        rv.dist = fmodf(static_cast<float>((seedIdx * 137) % 100) * 0.01f * total, total);
+        rv.speedMps = (slot == kSlotBus) ? 11.0f : (13.0f + static_cast<float>(seedIdx % 5) * 1.8f);
+        rv.laneOffsetM = 2.0f;
+        rv.isApronService = false;
+        rv.baseWy = apAltM;
+        rv.wy = apAltM;
+        m_roadCars.push_back(std::move(rv));
+    }
+
+    // Spawn an airport ground service vehicle strictly along a real BGL taxiway/apron node path.
+    void addApronServicePath(const std::vector<std::pair<float, float>>& pts, float apAltM, int seedIdx) {
+        if (pts.size() < 2 || m_roadCars.size() >= 40) return;
+        std::vector<float> lens;
+        lens.reserve(pts.size() - 1);
+        float total = 0.0f;
+        for (size_t i = 0; i + 1 < pts.size(); ++i) {
+            float dx = pts[i + 1].first - pts[i].first;
+            float dz = pts[i + 1].second - pts[i].second;
+            float l = hypotf(dx, dz);
+            lens.push_back(l);
+            total += l;
+        }
+        if (total < 60.0f) return;
+
+        int candidates[4] = { kSlotCatering, kSlotBus, kSlotFire, kSlotFuel };
+        int slot = candidates[seedIdx % 4];
+        if (!m_slotLoaded[slot]) {
+            for (int c : candidates) {
+                if (m_slotLoaded[c]) { slot = c; break; }
+            }
+        }
+        if (!m_slotLoaded[slot]) return;
+
+        FSX_RoadVehicle rv;
+        rv.slot = slot;
+        rv.path = pts;
+        rv.segLen = std::move(lens);
+        rv.totalLen = total;
+        rv.dir = (seedIdx & 1) ? -1 : 1;
+        rv.dist = fmodf(static_cast<float>((seedIdx * 53) % 100) * 0.01f * total, total);
+        rv.speedMps = 6.0f + static_cast<float>(seedIdx % 3) * 1.2f;
+        rv.laneOffsetM = 1.5f;
+        rv.isApronService = true;
+        rv.baseWy = apAltM;
+        rv.wy = apAltM;
+        m_roadCars.push_back(std::move(rv));
+    }
+
     // Ctrl+J: toggle nearest jetway extend/retract.
     bool toggleNearestJetway(float userX, float userZ) {
         if (m_jetways.empty()) return false;
@@ -168,22 +250,49 @@ public:
         double mPerLon = 111130.55 * cos(originLat * 3.14159265358979323846 / 180.0);
         if (fabs(mPerLon) < 100.0) mPerLon = 100.0;
 
-        // Update road traffic cars
+        // Update road traffic cars & apron service vehicles strictly along real polylines
         for (auto& rv : m_roadCars) {
-            rv.phase += rv.speed * static_cast<float>(rv.dir) * dt;
-            float nx = rv.cx + cosf(rv.phase) * rv.rx;
-            float nz = rv.cz + sinf(rv.phase) * rv.rz;
-            float dx = nx - rv.wx, dz = nz - rv.wz;
-            if (dx * dx + dz * dz > 1e-4f) {
-                rv.hdgDeg = fmodf(atan2f(dx, dz) * 57.2957795f + 360.0f, 360.0f);
+            if (rv.path.size() < 2 || rv.totalLen < 1.0f) continue;
+            rv.dist += static_cast<float>(rv.dir) * rv.speedMps * dt;
+            if (rv.dist >= rv.totalLen) { rv.dist = rv.totalLen; rv.dir = -1; }
+            else if (rv.dist <= 0.0f) { rv.dist = 0.0f; rv.dir = 1; }
+
+            float acc = 0.0f;
+            size_t seg = 0;
+            float t = 0.0f;
+            for (size_t i = 0; i < rv.segLen.size(); ++i) {
+                float sl = rv.segLen[i];
+                if (acc + sl >= rv.dist || i + 1 == rv.segLen.size()) {
+                    seg = i;
+                    t = (sl > 1e-4f) ? (rv.dist - acc) / sl : 0.0f;
+                    break;
+                }
+                acc += sl;
+            }
+            if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+            const auto& p0 = rv.path[seg];
+            const auto& p1 = rv.path[seg + 1];
+            float dx = (p1.first - p0.first) * static_cast<float>(rv.dir);
+            float dz = (p1.second - p0.second) * static_cast<float>(rv.dir);
+            float slen = hypotf(dx, dz);
+            float nx = p0.first + (p1.first - p0.first) * t;
+            float nz = p0.second + (p1.second - p0.second) * t;
+            if (slen > 1e-3f) {
+                float fx = dx / slen, fz = dz / slen;
+                // Right-hand lane offset perpendicular to travel heading
+                nx += fz * rv.laneOffsetM;
+                nz -= fx * rv.laneOffsetM;
+                rv.hdgDeg = fmodf(atan2f(fx, fz) * 57.2957795f + 360.0f, 360.0f);
             }
             rv.wx = nx;
             rv.wz = nz;
-            if (pTerrElev) {
+            if (rv.isApronService) {
+                rv.wy = rv.baseWy + 0.36f;
+            } else if (pTerrElev) {
                 double lat = originLat + static_cast<double>(rv.wz) / 111130.55;
                 double lon = originLon + static_cast<double>(rv.wx) / mPerLon;
                 double elev = rv.baseWy;
-                if (pTerrElev(lat, lon, &elev) == 0 && elev > -10.0) rv.wy = static_cast<float>(elev);
+                if (pTerrElev(lat, lon, &elev) == 0 && elev > -10.0) rv.wy = static_cast<float>(elev) + 0.25f;
             }
             outDraws.push_back({ rv.slot, rv.wx, rv.wy, rv.wz, 0.0f, 0.0f, rv.hdgDeg });
         }

@@ -219,6 +219,59 @@ void apply_all_engine_cmds(double effThr, double effMix, int magCmd, bool starte
     }
 }
 
+double g_hydPressA = 0.0;       // Hydraulic system A (nominal 3000 psi on jets, 0 on light GA)
+double g_hydPressB = 0.0;       // Hydraulic system B
+double g_cabinDiffPsi = 0.0;    // Cabin pressurization differential (psi)
+double g_apuN1 = 0.0;           // APU spool % (0..100)
+double g_apuEgtC = 22.0;        // APU EGT (deg C)
+double g_fuelScale = 1.0;       // Per-aircraft JSBSim fuel burn tuning factor
+
+void apply_aircraft_jsbsim_tuning(const char* jsbModel) {
+    g_fuelScale = 1.0;
+    if (!jsbModel) return;
+    if (strcmp(jsbModel, "737") == 0) {
+        g_params.elevatorEffectiveness = 0.92;
+        g_params.aileronEffectiveness  = 0.95;
+        g_params.rudderEffectiveness   = 0.90;
+        g_fuelScale = 1.08;
+    } else if (strcmp(jsbModel, "A320") == 0) {
+        g_params.elevatorEffectiveness = 0.88;
+        g_params.aileronEffectiveness  = 0.92;
+        g_params.rudderEffectiveness   = 0.88;
+        g_fuelScale = 0.96;
+    } else if (strcmp(jsbModel, "B747") == 0) {
+        g_params.elevatorEffectiveness = 0.80;
+        g_params.aileronEffectiveness  = 0.78;
+        g_params.rudderEffectiveness   = 0.82;
+        g_fuelScale = 2.15;
+    } else if (strcmp(jsbModel, "fokker100") == 0) { // CRJ_700
+        g_params.elevatorEffectiveness = 0.96;
+        g_params.aileronEffectiveness  = 1.00;
+        g_params.rudderEffectiveness   = 0.94;
+        g_fuelScale = 0.82;
+    } else if (strcmp(jsbModel, "global5000") == 0) { // Lear45
+        g_params.elevatorEffectiveness = 1.05;
+        g_params.aileronEffectiveness  = 1.12;
+        g_params.rudderEffectiveness   = 0.98;
+        g_fuelScale = 0.72;
+    } else if (strcmp(jsbModel, "f15") == 0) { // FA-18
+        g_params.elevatorEffectiveness = 1.25;
+        g_params.aileronEffectiveness  = 1.30;
+        g_params.rudderEffectiveness   = 1.10;
+        g_fuelScale = 1.95;
+    } else if (strcmp(jsbModel, "c310") == 0) { // Baron 58
+        g_params.elevatorEffectiveness = 0.98;
+        g_params.aileronEffectiveness  = 1.02;
+        g_params.rudderEffectiveness   = 0.95;
+        g_fuelScale = 1.15;
+    } else if (strcmp(jsbModel, "J3Cub") == 0) {
+        g_params.elevatorEffectiveness = 1.04;
+        g_params.aileronEffectiveness  = 0.92;
+        g_params.rudderEffectiveness   = 1.08;
+        g_fuelScale = 0.45;
+    }
+}
+
 void sync_state_from_jsbsim() {
     if (!g_fdm) return;
     auto prop = g_fdm->GetPropagate();
@@ -403,10 +456,10 @@ int __cdecl Sim1_Step(double dtSeconds) {
     g_sysOut.gearWarning = (g_sysOut.gearRetractable && g_sysOut.gearPos < 0.95 &&
                             g_controls.throttle < 0.25 && aglM < 150.0 && !g_onGround) ? 1 : 0;
 
-    // Fuel consumption
+    // Fuel consumption (scaled by per-aircraft JSBSim tuning profile)
     if (g_sysOut.engineRunning) {
-        double baseGph = g_sysOut.isJet ? (180.0 + g_controls.throttle * 620.0)
-                                        : (3.5 + (g_params.maxRatedHp / 180.0) * g_controls.throttle * (0.4 + 0.6 * g_sysIn.mixture) * 11.0);
+        double baseGph = g_sysOut.isJet ? (180.0 + g_controls.throttle * 620.0) * g_fuelScale
+                                        : (3.5 + (g_params.maxRatedHp / 180.0) * g_controls.throttle * (0.4 + 0.6 * g_sysIn.mixture) * 11.0) * g_fuelScale;
         g_sysOut.fuelFlowGph = baseGph;
         double burned = baseGph * (dtSeconds / 3600.0);
         if (g_sysIn.fuelSelector == 1) {
@@ -458,6 +511,31 @@ int __cdecl Sim1_Step(double dtSeconds) {
     g_sysOut.oilPressPsi += (targetOilP - g_sysOut.oilPressPsi) * alphaT;
     g_sysOut.egtDegC     += (targetEgt  - g_sysOut.egtDegC) * alphaT;
     g_sysOut.vacuumInHg  += (targetVac  - g_sysOut.vacuumInHg) * alphaT;
+
+    // Hydraulics A/B, cabin pressurization & APU spool/bleed sequence
+    if (g_sysOut.isJet) {
+        double targetHyd = g_sysOut.engineRunning ? 3000.0 : (g_sysIn.masterBattery && g_apuN1 > 90.0 ? 2850.0 : 0.0);
+        g_hydPressA += (targetHyd - g_hydPressA) * (dtSeconds * 1.2 > 1.0 ? 1.0 : dtSeconds * 1.2);
+        g_hydPressB += (targetHyd * 0.98 - g_hydPressB) * (dtSeconds * 0.95 > 1.0 ? 1.0 : dtSeconds * 0.95);
+        double altFt = g_state.altMeters * kMetersToFeet;
+        double targetDiff = (g_sysOut.engineRunning && altFt > 4000.0)
+            ? ((altFt - 4000.0) / 31000.0) * 8.35
+            : 0.0;
+        if (targetDiff > 8.6) targetDiff = 8.6;
+        g_cabinDiffPsi += (targetDiff - g_cabinDiffPsi) * (dtSeconds * 0.25 > 1.0 ? 1.0 : dtSeconds * 0.25);
+        // APU auto-assists during cold/dark start until engine spool is stable
+        double apuTarget = (g_sysIn.masterBattery && (!g_sysOut.engineRunning || starterOn)) ? 100.0 : 0.0;
+        g_apuN1 += (apuTarget - g_apuN1) * (dtSeconds * 0.18 > 1.0 ? 1.0 : dtSeconds * 0.18);
+        double targetApuEgt = (g_apuN1 > 5.0) ? (220.0 + g_apuN1 * 4.1) : 22.0;
+        g_apuEgtC += (targetApuEgt - g_apuEgtC) * alphaT;
+    } else {
+        g_hydPressA = 0.0;
+        g_hydPressB = 0.0;
+        g_cabinDiffPsi = 0.0;
+        g_apuN1 = 0.0;
+        g_apuEgtC = 22.0;
+    }
+
     g_sysOut.trimPos      = g_sysIn.trim;
     g_sysOut.spoilerPos   = g_sysIn.spoilers;
     g_sysOut.mixturePos   = g_sysIn.mixture;
@@ -673,6 +751,7 @@ int __cdecl Sim1_LoadAircraftConfig(const char* cfgPath) {
             delete g_fdm;
             g_fdm = nextFdm;
             _snprintf_s(g_jsbsimModel, sizeof(g_jsbsimModel), _TRUNCATE, "%s", targetModel);
+            apply_aircraft_jsbsim_tuning(g_jsbsimModel);
             g_fdm->Setdt(1.0 / 120.0);
             apply_ic_to_jsbsim();
         } else {

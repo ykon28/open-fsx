@@ -9,6 +9,10 @@
 #include <vector>
 #include "fsx_gauge_res.h"
 #include "../fsx_frame_stats.h"
+#include "../src/rendering/fsx_streamline.h"
+
+static openfsx::rendering::FsxStreamline g_streamline;
+static openfsx::rendering::FsxStreamline::CameraMatrices g_dlaaCam = {};
 
 namespace {
 
@@ -201,7 +205,8 @@ PS_RESOLVE_IN VS_Resolve(uint vid : SV_VertexID) {
 }
 
 float PeakChannel(float3 c) { return max(c.r, max(c.g, c.b)); }
-float KarisWeight(float3 c) { return 1.0f / (1.0f + PeakChannel(c)); }
+// Equal 0.25 MSAA 4x weights for normal [0..1] edges/lines/alpha; Karis suppression only for HDR spikes > 1.0
+float KarisWeight(float3 c) { return 1.0f / (1.0f + max(0.0f, PeakChannel(c) - 1.0f)); }
 
 // 1. Peak-channel Karis-weighted MSAA 4x HDR resolve (suppresses R/G/B aviation light fireflies)
 float4 PS_Resolve(PS_RESOLVE_IN i) : SV_TARGET {
@@ -647,6 +652,7 @@ public:
 
     int Resize(uint32_t width, uint32_t height) {
         if (!m_swapChain || width == 0 || height == 0) return -1;
+        m_dlaaFrameIdx = 0; // Reset DLAA temporal history on resolution/fullscreen change
         releaseRenderTargets();
         if (FAILED(m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return -1;
         return createRenderTargets(width, height);
@@ -806,13 +812,58 @@ public:
                     m_context->Draw(3, 0);
                     m_context->PSSetShaderResources(0, 1, nullSrvs);
 
+                    // 1b. Optional NVIDIA Streamline DLAA (1:1 native resolution, Preset K)
+                    ID3D11ShaderResourceView* activeHdrSrv = m_hdrResolvedSrv;
+                    if (g_streamline.isDlaaActive() && m_dlaaOutTex && m_dlaaOutSrv && m_dlaaMvecTex && m_dlaaDepthTex) {
+                        if (m_dlaaPrepPs && m_dlaaPrepCb && m_depthMsSrv && m_dlaaDepthRtv && m_dlaaMvecRtv) {
+                            struct PrepCB {
+                                float clipToPrevClip[16];
+                                float invW, invH, hasCam, pad;
+                            } pcb = {};
+                            if (g_dlaaCam.valid) {
+                                memcpy(pcb.clipToPrevClip, g_dlaaCam.clipToPrevClip, sizeof(pcb.clipToPrevClip));
+                                pcb.hasCam = 1.0f;
+                            } else {
+                                pcb.clipToPrevClip[0] = pcb.clipToPrevClip[5] = pcb.clipToPrevClip[10] = pcb.clipToPrevClip[15] = 1.0f;
+                            }
+                            pcb.invW = 1.0f / static_cast<float>(m_width > 0 ? m_width : 1);
+                            pcb.invH = 1.0f / static_cast<float>(m_height > 0 ? m_height : 1);
+                            m_context->UpdateSubresource(m_dlaaPrepCb, 0, nullptr, &pcb, 0, 0);
+                            ID3D11RenderTargetView* mrts[2] = { m_dlaaDepthRtv, m_dlaaMvecRtv };
+                            m_context->OMSetRenderTargets(2, mrts, nullptr);
+                            m_context->PSSetShader(m_dlaaPrepPs, nullptr, 0);
+                            m_context->PSSetConstantBuffers(0, 1, &m_dlaaPrepCb);
+                            m_context->PSSetShaderResources(0, 1, &m_depthMsSrv);
+                            m_context->Draw(3, 0);
+                            m_context->PSSetShaderResources(0, 1, nullSrvs);
+                            m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+                        } else {
+                            if (m_dlaaMvecRtv) { const float z[4] = {0,0,0,0}; m_context->ClearRenderTargetView(m_dlaaMvecRtv, z); }
+                            if (m_dlaaDepthRtv) { const float z[4] = {0,0,0,0}; m_context->ClearRenderTargetView(m_dlaaDepthRtv, z); }
+                        }
+                        if (g_streamline.evaluateDlaa(m_context, m_hdrResolvedTex, m_dlaaOutTex,
+                                                      m_dlaaDepthTex, m_dlaaMvecTex,
+                                                      m_width, m_height, m_dlaaFrameIdx++, m_dlaaFrameIdx == 1, &g_dlaaCam)) {
+                            activeHdrSrv = m_dlaaOutSrv;
+                        }
+                        // Restore fullscreen post-pass state after Streamline/NGX evaluate
+                        m_context->IASetInputLayout(nullptr);
+                        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        m_context->RSSetState(nullptr);
+                        m_context->OMSetDepthStencilState(m_hudDs, 0);
+                        m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                        m_context->VSSetShader(m_resolveVs, nullptr, 0);
+                        m_context->PSSetSamplers(0, 1, &m_resolveSamp);
+                        m_context->PSSetConstantBuffers(0, 1, &m_resolveCb);
+                    }
+
                     // 2. 6-mip Karis-prefiltered Jimenez downsample pyramid (R11G11B10_FLOAT)
                     m_context->PSSetShader(m_bloomDownPs, nullptr, 0);
                     for (int m = 0; m < kBloomMips; ++m) {
                         if (!m_bloomRtv[m]) break;
                         uint32_t srcW = (m == 0) ? m_width : m_bloomW[m - 1];
                         uint32_t srcH = (m == 0) ? m_height : m_bloomH[m - 1];
-                        ID3D11ShaderResourceView* srcSrv = (m == 0) ? m_hdrResolvedSrv : m_bloomSrv[m - 1];
+                        ID3D11ShaderResourceView* srcSrv = (m == 0) ? activeHdrSrv : m_bloomSrv[m - 1];
                         PostCB cb = {1.0f / static_cast<float>(srcW), 1.0f / static_cast<float>(srcH),
                                      0.88f, 0.50f, 1.15f, 24.0f, (m == 0) ? 1u : 0u, 0.08f};
                         m_context->UpdateSubresource(m_resolveCb, 0, nullptr, &cb, 0, 0);
@@ -846,12 +897,20 @@ public:
                     setVp(m_width, m_height);
                     m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
                     m_context->PSSetShader(m_compositePs, nullptr, 0);
-                    m_context->PSSetShaderResources(1, 1, &m_hdrResolvedSrv);
+                    m_context->PSSetShaderResources(1, 1, &activeHdrSrv);
                     m_context->PSSetShaderResources(2, 1, &m_bloomSrv[0]);
                     m_context->Draw(3, 0);
                     m_context->PSSetShaderResources(0, 3, nullSrvs);
                 } else {
                     // Fallback direct Karis resolve
+                    static bool s_loggedBloomFallback = false;
+                    if (!s_loggedBloomFallback) {
+                        s_loggedBloomFallback = true;
+                        fprintf(stderr,
+                                "[G2D] WARNING: HDR Bloom fallback active! hdrResolvedRtv=%p hdrResolvedSrv=%p bloomDownPs=%p bloomUpPs=%p compositePs=%p bloomRtv0=%p\n",
+                                m_hdrResolvedRtv, m_hdrResolvedSrv, m_bloomDownPs, m_bloomUpPs, m_compositePs, m_bloomRtv[0]);
+                        fflush(stderr);
+                    }
                     setVp(m_width, m_height);
                     m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
                     m_context->PSSetShader(m_resolvePs, nullptr, 0);
@@ -2607,6 +2666,53 @@ private:
         compilePs("PS_BloomUp",   &m_bloomUpPs);
         compilePs("PS_Composite", &m_compositePs);
 
+        // Real MSAA->1x depth resolve + camera motion-vector pass for Streamline DLAA
+        static const char* kDlaaPrepHlsl = R"(
+cbuffer PrepCB : register(b0) {
+    row_major float4x4 clipToPrevClip;
+    float2 invRes;
+    float hasCam;
+    float pad;
+};
+Texture2DMS<float> g_depthMs : register(t0);
+struct VS_OUT { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+struct PREP_OUT {
+    float  depth : SV_TARGET0;
+    float2 mvec  : SV_TARGET1;
+};
+PREP_OUT PS_DlaaPrep(VS_OUT i) {
+    PREP_OUT o;
+    int2 px = int2(i.pos.xy);
+    float d = g_depthMs.Load(px, 0);
+    o.depth = d;
+    o.mvec = float2(0.0f, 0.0f);
+    if (hasCam > 0.5f && d > 1e-6f) {
+        float2 uv = (i.pos.xy) * invRes;
+        float4 clipPos = float4(uv.x * 2.0f - 1.0f, (1.0f - uv.y) * 2.0f - 1.0f, d, 1.0f);
+        float4 prevClip = mul(clipPos, clipToPrevClip);
+        if (prevClip.w > 1e-5f) {
+            float2 prevUV = float2(prevClip.x / prevClip.w * 0.5f + 0.5f,
+                                   0.5f - prevClip.y / prevClip.w * 0.5f);
+            float2 mv = prevUV - uv;
+            o.mvec = (any(abs(mv) > 0.5f)) ? float2(0.0f, 0.0f) : mv;
+        }
+    }
+    return o;
+}
+)";
+        ID3DBlob* pb = nullptr; ID3DBlob* pe = nullptr;
+        if (SUCCEEDED(D3DCompile(kDlaaPrepHlsl, strlen(kDlaaPrepHlsl), "fsx_dlaa_prep.hlsl", nullptr, nullptr,
+                                 "PS_DlaaPrep", "ps_5_0", 0, 0, &pb, &pe)) && pb) {
+            m_device->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &m_dlaaPrepPs);
+            pb->Release();
+        }
+        if (pe) pe->Release();
+        D3D11_BUFFER_DESC pcbd = {};
+        pcbd.ByteWidth = 80; // float4x4 (64) + float4 (16)
+        pcbd.Usage = D3D11_USAGE_DEFAULT;
+        pcbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        m_device->CreateBuffer(&pcbd, nullptr, &m_dlaaPrepCb);
+
         D3D11_BLEND_DESC addBd = {};
         addBd.RenderTarget[0].BlendEnable = TRUE;
         addBd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
@@ -2643,6 +2749,8 @@ private:
         if (m_bloomDownPs)   { m_bloomDownPs->Release();   m_bloomDownPs = nullptr; }
         if (m_resolveSamp)   { m_resolveSamp->Release();   m_resolveSamp = nullptr; }
         if (m_resolveCb)     { m_resolveCb->Release();     m_resolveCb = nullptr; }
+        if (m_dlaaPrepPs)    { m_dlaaPrepPs->Release();    m_dlaaPrepPs = nullptr; }
+        if (m_dlaaPrepCb)    { m_dlaaPrepCb->Release();    m_dlaaPrepCb = nullptr; }
         if (m_resolvePs)     { m_resolvePs->Release();     m_resolvePs = nullptr; }
         if (m_resolveVs)     { m_resolveVs->Release();     m_resolveVs = nullptr; }
     }
@@ -2658,6 +2766,13 @@ private:
         if (m_hdrResolvedSrv) { m_hdrResolvedSrv->Release(); m_hdrResolvedSrv = nullptr; }
         if (m_hdrResolvedRtv) { m_hdrResolvedRtv->Release(); m_hdrResolvedRtv = nullptr; }
         if (m_hdrResolvedTex) { m_hdrResolvedTex->Release(); m_hdrResolvedTex = nullptr; }
+        if (m_dlaaOutSrv) { m_dlaaOutSrv->Release(); m_dlaaOutSrv = nullptr; }
+        if (m_dlaaOutTex) { m_dlaaOutTex->Release(); m_dlaaOutTex = nullptr; }
+        if (m_dlaaMvecRtv) { m_dlaaMvecRtv->Release(); m_dlaaMvecRtv = nullptr; }
+        if (m_dlaaMvecTex) { m_dlaaMvecTex->Release(); m_dlaaMvecTex = nullptr; }
+        if (m_dlaaDepthRtv) { m_dlaaDepthRtv->Release(); m_dlaaDepthRtv = nullptr; }
+        if (m_dlaaDepthTex) { m_dlaaDepthTex->Release(); m_dlaaDepthTex = nullptr; }
+        if (m_depthMsSrv)   { m_depthMsSrv->Release();   m_depthMsSrv = nullptr; }
         if (m_dsv) { m_dsv->Release(); m_dsv = nullptr; }
         if (m_depthTex) { m_depthTex->Release(); m_depthTex = nullptr; }
         if (m_ssaaSrv) { m_ssaaSrv->Release(); m_ssaaSrv = nullptr; }
@@ -2725,6 +2840,25 @@ private:
                 m_device->CreateRenderTargetView(m_hdrResolvedTex, nullptr, &m_hdrResolvedRtv);
                 m_device->CreateShaderResourceView(m_hdrResolvedTex, nullptr, &m_hdrResolvedSrv);
             }
+            // Streamline DLAA output (requires UAV bind flag) & motion-vector target
+            D3D11_TEXTURE2D_DESC ddOut = hd;
+            ddOut.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET;
+            if (SUCCEEDED(m_device->CreateTexture2D(&ddOut, nullptr, &m_dlaaOutTex)) && m_dlaaOutTex) {
+                m_device->CreateShaderResourceView(m_dlaaOutTex, nullptr, &m_dlaaOutSrv);
+            }
+            D3D11_TEXTURE2D_DESC mv = hd;
+            mv.Format = DXGI_FORMAT_R16G16_FLOAT;
+            mv.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(m_device->CreateTexture2D(&mv, nullptr, &m_dlaaMvecTex)) && m_dlaaMvecTex) {
+                m_device->CreateRenderTargetView(m_dlaaMvecTex, nullptr, &m_dlaaMvecRtv);
+            }
+            // Single-sampled R32_FLOAT depth input for Streamline DLAA SRV binding
+            D3D11_TEXTURE2D_DESC dp = hd;
+            dp.Format = DXGI_FORMAT_R32_FLOAT;
+            dp.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(m_device->CreateTexture2D(&dp, nullptr, &m_dlaaDepthTex)) && m_dlaaDepthTex) {
+                m_device->CreateRenderTargetView(m_dlaaDepthTex, nullptr, &m_dlaaDepthRtv);
+            }
             uint32_t bw = width / 2;
             uint32_t bh = height / 2;
             for (int m = 0; m < kBloomMips; ++m) {
@@ -2755,11 +2889,11 @@ private:
         depthDesc.Height = height;
         depthDesc.MipLevels = 1;
         depthDesc.ArraySize = 1;
-        depthDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        depthDesc.Format = DXGI_FORMAT_R32_TYPELESS;
         depthDesc.SampleDesc.Count = m_ssaaRtv ? 4 : 1;
         depthDesc.SampleDesc.Quality = 0;
         depthDesc.Usage = D3D11_USAGE_DEFAULT;
-        depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
 
         hr = m_device->CreateTexture2D(&depthDesc, nullptr, &m_depthTex);
         if (SUCCEEDED(hr) && m_depthTex) {
@@ -2767,10 +2901,32 @@ private:
             dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
             dsvDesc.ViewDimension = m_ssaaRtv ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
             m_device->CreateDepthStencilView(m_depthTex, &dsvDesc, &m_dsv);
+
+            D3D11_SHADER_RESOURCE_VIEW_DESC dsrv = {};
+            dsrv.Format = DXGI_FORMAT_R32_FLOAT;
+            dsrv.ViewDimension = m_ssaaRtv ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+            dsrv.Texture2D.MostDetailedMip = 0;
+            dsrv.Texture2D.MipLevels = 1;
+            m_device->CreateShaderResourceView(m_depthTex, &dsrv, &m_depthMsSrv);
         }
 
         m_width = width;
         m_height = height;
+        int bloomReady = 0;
+        for (int m = 0; m < kBloomMips; ++m) {
+            if (m_bloomRtv[m] && m_bloomSrv[m]) ++bloomReady;
+        }
+        fprintf(stderr,
+                "[G2D] RenderTargets %ux%u: hdrFmt=%u m_ssaaRtv=%s SampleDesc.Count=%u m_dsvFmt=DXGI_FORMAT_D32_FLOAT(%u) m_dsvSamples=%u m_hdrResolvedRtv=%s bloomMips=%d/%d\n",
+                width, height,
+                static_cast<unsigned>(hdrFmt),
+                m_ssaaRtv ? "OK" : "NULL",
+                m_ssaaRtv ? 4u : 1u,
+                static_cast<unsigned>(DXGI_FORMAT_D32_FLOAT),
+                m_ssaaRtv ? 4u : 1u,
+                m_hdrResolvedRtv ? "OK" : "NULL",
+                bloomReady, kBloomMips);
+        fflush(stderr);
         return 0;
     }
 
@@ -2788,6 +2944,16 @@ private:
     ID3D11Texture2D*        m_hdrResolvedTex = nullptr;
     ID3D11RenderTargetView* m_hdrResolvedRtv = nullptr;
     ID3D11ShaderResourceView* m_hdrResolvedSrv = nullptr;
+    ID3D11Texture2D*        m_dlaaOutTex     = nullptr;
+    ID3D11ShaderResourceView* m_dlaaOutSrv   = nullptr;
+    ID3D11Texture2D*        m_dlaaMvecTex    = nullptr;
+    ID3D11RenderTargetView* m_dlaaMvecRtv    = nullptr;
+    ID3D11Texture2D*        m_dlaaDepthTex   = nullptr;
+    ID3D11RenderTargetView* m_dlaaDepthRtv   = nullptr;
+    ID3D11ShaderResourceView* m_depthMsSrv   = nullptr;
+    ID3D11PixelShader*      m_dlaaPrepPs     = nullptr;
+    ID3D11Buffer*           m_dlaaPrepCb     = nullptr;
+    uint32_t                m_dlaaFrameIdx   = 0;
     ID3D11Texture2D*        m_bloomTex[kBloomMips] = {};
     ID3D11RenderTargetView* m_bloomRtv[kBloomMips] = {};
     ID3D11ShaderResourceView* m_bloomSrv[kBloomMips] = {};
@@ -2860,6 +3026,7 @@ void __cdecl G2D_Init(void) {
 }
 
 void __cdecl G2D_Deinit(void) {
+    g_streamline.shutdown();
     g_2dRendererReady = 0;
     g_isD3D10PlusActive = 0;
     if (g_device) {
@@ -2973,6 +3140,47 @@ int __cdecl G2D_DrawLine2D(float x0, float y0, float x1, float y1, float width,
 int __cdecl G2D_DrawRect2D(float x, float y, float w, float h,
                            float r, float g, float b, float a) {
     return g_device ? g_device->DrawRect2D(x, y, w, h, r, g, b, a) : -1;
+}
+
+int __cdecl G2D_SetAntiAliasingMode(int mode) {
+    auto want = (mode == 1) ? openfsx::rendering::AntiAliasingMode::Dlaa
+                            : openfsx::rendering::AntiAliasingMode::Msaa4x;
+    if (want == openfsx::rendering::AntiAliasingMode::Dlaa && g_device) {
+        ID3D11Device* dev = static_cast<ID3D11Device*>(g_device->GetD3D11Device());
+        if (dev && !g_streamline.isAvailable()) {
+            g_streamline.init(dev, 1280, 720);
+        }
+        if (g_streamline.isAvailable()) {
+            g_streamline.setMode(openfsx::rendering::AntiAliasingMode::Dlaa);
+            fprintf(stderr, "[G2D] Anti-Aliasing mode: NVIDIA DLAA (Streamline DLSS Preset K)\n");
+            fflush(stderr);
+            return 1;
+        }
+        g_streamline.setMode(openfsx::rendering::AntiAliasingMode::Msaa4x);
+        fprintf(stderr, "[G2D] Anti-Aliasing mode: MSAA 4x fallback (%s)\n", g_streamline.statusText());
+        fflush(stderr);
+        return 0;
+    }
+    g_streamline.setMode(openfsx::rendering::AntiAliasingMode::Msaa4x);
+    fprintf(stderr, "[G2D] Anti-Aliasing mode: MSAA 4x (HDR + Karis)\n");
+    fflush(stderr);
+    return 0;
+}
+
+void __cdecl G2D_SetCameraMatrices(const float* viewToClip16, const float* clipToView16,
+                                   const float* clipToPrevClip16, const float* prevClipToClip16,
+                                   const float* camPos3, const float* camFwd3,
+                                   const float* camRight3, const float* camUp3) {
+    if (!viewToClip16 || !clipToView16 || !clipToPrevClip16 || !prevClipToClip16) return;
+    memcpy(g_dlaaCam.viewToClip,     viewToClip16,     sizeof(g_dlaaCam.viewToClip));
+    memcpy(g_dlaaCam.clipToView,     clipToView16,     sizeof(g_dlaaCam.clipToView));
+    memcpy(g_dlaaCam.clipToPrevClip, clipToPrevClip16, sizeof(g_dlaaCam.clipToPrevClip));
+    memcpy(g_dlaaCam.prevClipToClip, prevClipToClip16, sizeof(g_dlaaCam.prevClipToClip));
+    if (camPos3)   memcpy(g_dlaaCam.camPos,   camPos3,   sizeof(g_dlaaCam.camPos));
+    if (camFwd3)   memcpy(g_dlaaCam.camFwd,   camFwd3,   sizeof(g_dlaaCam.camFwd));
+    if (camRight3) memcpy(g_dlaaCam.camRight, camRight3, sizeof(g_dlaaCam.camRight));
+    if (camUp3)    memcpy(g_dlaaCam.camUp,    camUp3,    sizeof(g_dlaaCam.camUp));
+    g_dlaaCam.valid = true;
 }
 
 } // extern "C"

@@ -169,8 +169,76 @@ static DWORD __cdecl HostErrorCallback(UINT msgId, const char* detail, const cha
                               (mbFlags & 0xFFFFFF7F) | MB_ICONERROR | MB_TASKMODAL);
 }
 
+static bool g_isFullscreen = false;
+static int  g_resPresetIdx = 0; // 0=Windowed 1280x720, 1=Native FS, 2=1080p, 3=1440p, 4=3440x1440, 5=4K
+static RECT g_savedWindowRect = { 100, 100, 1380, 820 };
+static DWORD g_savedWindowStyle = WS_OVERLAPPEDWINDOW;
+
+static void ApplyDisplayPreset(HWND hwnd, int presetIdx) {
+    if (!hwnd) return;
+    g_resPresetIdx = presetIdx;
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoA(hMon, &mi);
+    int monW = mi.rcMonitor.right - mi.rcMonitor.left;
+    int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+
+    if (presetIdx == 0) {
+        // Windowed 1280x720
+        if (g_isFullscreen) {
+            SetWindowLongA(hwnd, GWL_STYLE, g_savedWindowStyle);
+            SetWindowPos(hwnd, HWND_NOTOPMOST,
+                         g_savedWindowRect.left, g_savedWindowRect.top,
+                         g_savedWindowRect.right - g_savedWindowRect.left,
+                         g_savedWindowRect.bottom - g_savedWindowRect.top,
+                         SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            g_isFullscreen = false;
+        } else {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 100, 100, 1296, 759, SWP_SHOWWINDOW);
+        }
+        if (g_pG2dResize) g_pG2dResize(1280, 720);
+        SetWindowTextA(hwnd, "Open-FSX (Windowed 1280x720 | Alt+Enter: Fullscreen | Alt+R: Resolution)");
+        return;
+    }
+
+    int targetW = monW, targetH = monH;
+    const char* label = "Native Fullscreen";
+    switch (presetIdx) {
+    case 1: targetW = monW; targetH = monH; label = "Native Fullscreen"; break;
+    case 2: targetW = 1920; targetH = 1080; label = "1080p Fullscreen"; break;
+    case 3: targetW = 2560; targetH = 1440; label = "1440p Fullscreen"; break;
+    case 4: targetW = 3440; targetH = 1440; label = "3440x1440 Fullscreen"; break;
+    case 5: targetW = 3840; targetH = 2160; label = "4K Fullscreen"; break;
+    default: break;
+    }
+    if (!g_isFullscreen) {
+        g_savedWindowStyle = static_cast<DWORD>(GetWindowLongA(hwnd, GWL_STYLE));
+        GetWindowRect(hwnd, &g_savedWindowRect);
+        g_isFullscreen = true;
+    }
+    SetWindowLongA(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, monW, monH,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    if (g_pG2dResize) g_pG2dResize(static_cast<uint32_t>(targetW), static_cast<uint32_t>(targetH));
+    char title[160] = {};
+    _snprintf_s(title, sizeof(title), _TRUNCATE,
+                "Open-FSX (%s %dx%d | Alt+Enter: Windowed | Alt+R: Cycle Res)", label, targetW, targetH);
+    SetWindowTextA(hwnd, title);
+}
+
 static LRESULT CALLBACK FS98MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_SYSKEYDOWN:
+        if (wParam == VK_RETURN && (lParam & (1 << 29))) {
+            ApplyDisplayPreset(hwnd, g_isFullscreen ? 0 : 1);
+            return 0;
+        }
+        if (wParam == 'R' && (lParam & (1 << 29))) {
+            ApplyDisplayPreset(hwnd, (g_resPresetIdx + 1) % 6);
+            return 0;
+        }
+        break;
     case WM_SIZE:
         if (g_pG2dResize && wParam != SIZE_MINIMIZED) {
             g_pG2dResize(LOWORD(lParam), HIWORD(lParam));
@@ -494,6 +562,9 @@ struct FreeFlightDialogResult {
     bool showHud = false;
     int  cloudMode = 1; // 0 = Volumetric 3D, 1 = Classic FSX
     bool dynLighting = true; // Tab 2: Dynamic Lighting & Real-Time CSM Shadows
+    bool treeShadows = true; // Tab 2: Alpha-tested tree shadows in CSM
+    int  aaMode = 0;         // Tab 2: 0 = MSAA 4x (HDR + Karis), 1 = NVIDIA DLAA (Streamline DLSS)
+    int  displayPreset = 0;  // Tab 2: 0=Windowed 720p, 1=Native FS, 2=1080p, 3=1440p, 4=3440x1440, 5=4K
 };
 
 static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, FreeFlightDialogResult& res) {
@@ -510,6 +581,9 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
         HWND cbAc = nullptr, edIcao = nullptr, edDest = nullptr, cbWx = nullptr, cbTod = nullptr;
         HWND chkAtc = nullptr, chkShad = nullptr, chkPapi = nullptr, chkHud = nullptr, cbClouds = nullptr;
         HWND chkDynLight = nullptr;
+        HWND chkTreeShadows = nullptr;
+        HWND cmbAaMode = nullptr;
+        HWND cmbDisplayPreset = nullptr;
     };
     State st;
     st.r = &res;
@@ -550,6 +624,9 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
                     s->r->cloudMode = static_cast<int>(SendMessageA(s->cbClouds, CB_GETCURSEL, 0, 0));
                     if (s->r->cloudMode < 0) s->r->cloudMode = 0;
                     s->r->dynLighting = (SendMessageA(s->chkDynLight, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    s->r->treeShadows = (SendMessageA(s->chkTreeShadows, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    if (s->cmbAaMode) s->r->aaMode = static_cast<int>(SendMessageA(s->cmbAaMode, CB_GETCURSEL, 0, 0));
+                    if (s->cmbDisplayPreset) s->r->displayPreset = static_cast<int>(SendMessageA(s->cmbDisplayPreset, CB_GETCURSEL, 0, 0));
                     s->flyNow = true;
                     s->done = true;
                     DestroyWindow(hw);
@@ -578,7 +655,13 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
         reg = true;
     }
 
-    const int W = 544, H = 445;
+    HDC scrDc = GetDC(nullptr);
+    int dpiX = scrDc ? GetDeviceCaps(scrDc, LOGPIXELSX) : 96;
+    if (scrDc) ReleaseDC(nullptr, scrDc);
+    if (dpiX < 96) dpiX = 96;
+    auto S = [&](int px) -> int { return MulDiv(px, dpiX, 96); };
+
+    const int W = S(544), H = S(445);
     int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
     HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME, "FSXFreeFlightDlg",
@@ -587,11 +670,14 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
                                sx, sy, W, H, nullptr, nullptr, GetModuleHandleA(nullptr), &st);
     if (!dlg) return true;
 
-    HFONT hFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HFONT hFont = CreateFontA(-S(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+    if (!hFont) hFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     auto addCtrl = [&](const char* cls, const char* txt, DWORD style, DWORD exStyle,
                        int x, int y, int w, int h, int id) -> HWND {
         HWND cw = CreateWindowExA(exStyle, cls, txt, WS_CHILD | WS_VISIBLE | style,
-                                  x, y, w, h, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                  S(x), S(y), S(w), S(h), dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                   GetModuleHandleA(nullptr), nullptr);
         if (cw) SendMessageA(cw, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
         return cw;
@@ -617,7 +703,7 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
         TCITEMA ti = {};
         ti.mask = TCIF_TEXT;
         char t0[] = "Flight Setup";
-        char t1[] = "Graphics & Performance";
+        char t1[] = "Graphics && Performance";
         ti.pszText = t0; SendMessageA(st.tab, TCM_INSERTITEMA, 0, reinterpret_cast<LPARAM>(&ti));
         ti.pszText = t1; SendMessageA(st.tab, TCM_INSERTITEMA, 1, reinterpret_cast<LPARAM>(&ti));
     }
@@ -630,13 +716,13 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     }
     SendMessageA(st.cbAc, CB_SETCURSEL, res.acIdx, 0);
 
-    addTab0("BUTTON", "2. Departure & Flight Plan", BS_GROUPBOX, 0, 18, 100, 240, 82, 0);
+    addTab0("BUTTON", "2. Departure && Flight Plan", BS_GROUPBOX, 0, 18, 100, 240, 82, 0);
     addTab0("STATIC", "Departure ICAO:", 0, 0, 30, 122, 102, 18, 0);
     st.edIcao = addTab0("EDIT", res.icao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 138, 119, 106, 22, 2);
     addTab0("STATIC", "Dest ICAO (Opt):", 0, 0, 30, 152, 102, 18, 0);
     st.edDest = addTab0("EDIT", res.destIcao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 138, 149, 106, 22, 3);
 
-    addTab0("BUTTON", "3. Weather & Time of Day", BS_GROUPBOX, 0, 270, 100, 240, 82, 0);
+    addTab0("BUTTON", "3. Weather && Time of Day", BS_GROUPBOX, 0, 270, 100, 240, 82, 0);
     addTab0("STATIC", "Weather:", 0, 0, 282, 122, 60, 18, 0);
     st.cbWx = addTab0("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 119, 152, 180, 4);
     const char* kWxItems[11] = {
@@ -653,7 +739,7 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     for (int i = 0; i < 5; ++i) SendMessageA(st.cbTod, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kTodItems[i]));
     SendMessageA(st.cbTod, CB_SETCURSEL, res.todIdx % 5, 0);
 
-    addTab0("BUTTON", "4. Flight & Cockpit Options", BS_GROUPBOX, 0, 18, 192, 492, 118, 0);
+    addTab0("BUTTON", "4. Flight && Cockpit Options", BS_GROUPBOX, 0, 18, 192, 492, 118, 0);
     st.chkAtc  = addTab0("BUTTON", "Launch flight with ATC window open", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 214, 248, 20, 6);
     st.chkShad = addTab0("BUTTON", "Aircraft Ground Shadows", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 240, 220, 20, 7);
     st.chkPapi = addTab0("BUTTON", "PAPI && Approach Lights (Daytime)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 266, 248, 20, 8);
@@ -668,20 +754,45 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     SendMessageA(st.chkPapi, BM_SETCHECK, res.approachLightsOn ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageA(st.chkHud,  BM_SETCHECK, res.showHud ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    addTab0("STATIC", "FSX Keys: Numpad/Arrows Pitch-Roll | F1-F4 Thr | F5-F8 Flaps | G Gear | . Brakes | S/F9-F11 Views",
-            0, 0, 20, 322, 490, 20, 0);
+    addTab0("STATIC", "Keys: Arrows/Numpad Pitch-Roll | F1-F4 Thr | F5-F8 Flaps | G Gear | . Brakes | S/F9-F11",
+            SS_CENTER, 0, 16, 320, 496, 26, 0);
 
     // Tab 1: Graphics & Performance
-    addTab1("BUTTON", "Dynamic Lighting & Real-Time Shadows (DX11)", BS_GROUPBOX, 0, 18, 42, 492, 132, 0);
-    st.chkDynLight = addTab1("BUTTON", "Enable Dynamic Lighting && Shadows (2-Cascade CSM + Aircraft Lights)",
+    addTab1("BUTTON", "Dynamic Lighting & Real-Time Shadows (DX11)", BS_GROUPBOX, 0, 18, 42, 492, 162, 0);
+    st.chkDynLight = addTab1("BUTTON", "Enable Dynamic Lighting && Shadows (3-Cascade 4096x4096 CSM)",
                              BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 70, 464, 22, 11);
     SendMessageA(st.chkDynLight, BM_SETCHECK, res.dynLighting ? BST_CHECKED : BST_UNCHECKED, 0);
+    st.chkTreeShadows = addTab1("BUTTON", "Enable Alpha-Tested Tree Shadows (Leaf Silhouettes)",
+                                BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 96, 464, 22, 12);
+    SendMessageA(st.chkTreeShadows, BM_SETCHECK, res.treeShadows ? BST_CHECKED : BST_UNCHECKED, 0);
     addTab1("STATIC",
-            "When enabled: 2048x2048 texel-snapped Cascaded Shadow Maps (aircraft, hangars, autogen)\r\n"
-            "plus dynamic landing/taxi spot cones and pulsing nav/strobe/beacon lights.\r\n\r\n"
-            "Disable this option on lower-spec PCs or integrated GPUs for higher frame rates.\r\n"
-            "(Command-line shortcut: --no-dyn-light)",
-            0, 0, 32, 100, 462, 66, 0);
+            "When enabled: 3x 4096x4096 texel-snapped Cascaded Shadow Maps (45m aircraft,\r\n"
+            "650m airport, 4.5km autogen buildings & trees) plus dynamic aircraft lights.\r\n\r\n"
+            "Disable tree shadows or dynamic lighting on lower-spec PCs for higher FPS.\r\n"
+            "(Command-line: --no-dyn-light  --no-tree-shadows)",
+            0, 0, 32, 126, 462, 68, 0);
+
+    addTab1("BUTTON", "Anti-Aliasing / Upscaling", BS_GROUPBOX, 0, 18, 214, 492, 92, 0);
+    addTab1("STATIC", "Mode:", 0, 0, 32, 244, 52, 20, 0);
+    st.cmbAaMode = addTab1("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 88, 240, 268, 120, 13);
+    SendMessageA(st.cmbAaMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("MSAA 4x (HDR + Karis Resolve)"));
+    SendMessageA(st.cmbAaMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("NVIDIA DLAA (Streamline DLSS Preset K)"));
+    SendMessageA(st.cmbAaMode, CB_SETCURSEL, res.aaMode, 0);
+    addTab1("STATIC",
+            "DLAA uses NVIDIA Streamline (sl.interposer.dll + nvngx_dlss.dll).\r\n"
+            "Automatically falls back to MSAA 4x if Streamline/RTX is unavailable. (--dlaa)",
+            0, 0, 32, 270, 462, 32, 0);
+
+    addTab1("STATIC", "Display:", 0, 0, 32, 314, 54, 20, 0);
+    st.cmbDisplayPreset = addTab1("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 88, 310, 268, 160, 14);
+    SendMessageA(st.cmbDisplayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Windowed 1280x720"));
+    SendMessageA(st.cmbDisplayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Fullscreen Native Monitor"));
+    SendMessageA(st.cmbDisplayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Fullscreen 1080p (1920x1080)"));
+    SendMessageA(st.cmbDisplayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Fullscreen 1440p (2560x1440)"));
+    SendMessageA(st.cmbDisplayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Fullscreen UWQHD (3440x1440)"));
+    SendMessageA(st.cmbDisplayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Fullscreen 4K (3840x2160)"));
+    SendMessageA(st.cmbDisplayPreset, CB_SETCURSEL, res.displayPreset, 0);
+    addTab1("STATIC", "Alt+Enter = Toggle Fullscreen   |   Alt+R = Cycle Res", 0, 0, 364, 314, 150, 30, 0);
 
     addCtrl("BUTTON", "FLY NOW!", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 316, 364, 112, 32, 100);
     addCtrl("BUTTON", "Exit", WS_TABSTOP, 0, 438, 364, 78, 32, 101);
@@ -705,6 +816,8 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow) {
+    // Ensure 1:1 native pixel resolution on high-DPI / ultrawide (e.g. 3440x1440) monitors
+    SetProcessDPIAware();
     int headlessTicks = parse_flag_int(lpCmdLine, "--headless-ticks=", 10);
     if (lpCmdLine && strstr(lpCmdLine, "--headless") != nullptr) {
         g_headlessMode = true;
@@ -1107,6 +1220,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG3dGfx      = reinterpret_cast<G3DSetGfxFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(34))));
     auto pG3dCloudMode = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(35))));
     auto pG3dDynLight  = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(38))));
+    auto pG3dTreeShad  = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(39))));
+    auto pG2dSetAaMode = reinterpret_cast<int(__cdecl*)(int)>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(37))));
     struct FSX_JetwayDrawStateHost { float wx, wy, wz, headingDeg, progress; };
     using G3DSetJetwaysFn = void(__cdecl*)(const FSX_JetwayDrawStateHost*, int);
     auto pG3dJetways   = reinterpret_cast<G3DSetJetwaysFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(36))));
@@ -2101,6 +2216,58 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             livingWorld.populateForAirport(rwyStartX, rwyStartZ, static_cast<float>(apAltM),
                                            static_cast<float>(rwyHdgDeg), originLat, originLon,
                                            pTerrElev, gateSpots);
+
+            // Real CVX road-vector traffic (strictly follows kind == 1 polylines within 18 km of the airport)
+            if (pTerrVecCt && pTerrVecInfo && pTerrVecPt) {
+                int32_t vecCt = pTerrVecCt();
+                int roadSeed = 0;
+                for (int32_t vi = 0; vi < vecCt && roadSeed < 32; ++vi) {
+                    int32_t kind = 0, ptCt = 0;
+                    float widthM = 12.0f;
+                    char texBuf[64] = {};
+                    if (pTerrVecInfo(vi, &kind, &widthM, texBuf, sizeof(texBuf), &ptCt) != 0) continue;
+                    if (kind != 1 || ptCt < 2) continue;
+                    std::vector<std::pair<float, float>> pts;
+                    pts.reserve(static_cast<size_t>(ptCt));
+                    bool nearAirport = false;
+                    for (int32_t p = 0; p < ptCt; ++p) {
+                        double lat = 0.0, lon = 0.0;
+                        float altM = 0.0f;
+                        if (pTerrVecPt(vi, p, &lat, &lon, &altM) == 0) {
+                            float vx = static_cast<float>((lon - originLon) * mPerLon);
+                            float vz = static_cast<float>((lat - originLat) * 111130.55);
+                            if (hypotf(vx - rwyStartX, vz - rwyStartZ) < 18000.0f) nearAirport = true;
+                            pts.push_back({vx, vz});
+                        }
+                    }
+                    if (nearAirport && pts.size() >= 2) {
+                        livingWorld.addRoadPolyline(pts, static_cast<float>(apAltM), roadSeed++);
+                    }
+                }
+            }
+
+            // Apron service-vehicle paths strictly following real BGL taxiway edges between parking spots
+            if (pTerrParkCt && pTerrPark && tNodes.size() >= 2) {
+                std::vector<std::pair<float, float>> localParks;
+                int32_t pkCt = pTerrParkCt();
+                for (int32_t i = 0; i < pkCt && localParks.size() < 24; ++i) {
+                    FSX_BGLParking pk = {};
+                    if (pTerrPark(i, &pk) != 0) continue;
+                    float px = static_cast<float>((pk.lonDeg - originLon) * mPerLon);
+                    float pz = static_cast<float>((pk.latDeg - originLat) * 111130.55);
+                    if (hypotf(px - rwyStartX, pz - rwyStartZ) < 4000.0f) {
+                        localParks.push_back({px, pz});
+                    }
+                }
+                int svcSeed = 0;
+                for (size_t i = 0; i + 1 < localParks.size() && svcSeed < 6; i += 2) {
+                    auto route = findTaxiPath(localParks[i].first, localParks[i].second,
+                                              localParks[i + 1].first, localParks[i + 1].second);
+                    if (route.size() >= 2) {
+                        livingWorld.addApronServicePath(route, static_cast<float>(apAltM), svcSeed++);
+                    }
+                }
+            }
         }
         // Kick off dedicated background traffic thread (reads original trafficAircraft/Boats/Carriers.bgl)
         if (!automatedD3D11) {
@@ -2210,9 +2377,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         if (pG3dCloudMode) pG3dCloudMode(ffr.cloudMode);
         bool dynLightOn = ffr.dynLighting && !(lpCmdLine && strstr(lpCmdLine, "--no-dyn-light"));
         if (pG3dDynLight) pG3dDynLight(dynLightOn ? 1 : 0);
+        bool treeShadOn = ffr.treeShadows && !(lpCmdLine && strstr(lpCmdLine, "--no-tree-shadows"));
+        if (pG3dTreeShad) pG3dTreeShad(treeShadOn ? 1 : 0);
+        int aaMode = (lpCmdLine && strstr(lpCmdLine, "--dlaa")) ? 1 : ffr.aaMode;
+        if (pG2dSetAaMode) pG2dSetAaMode(aaMode);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
+        if (ffr.displayPreset > 0) ApplyDisplayPreset(hwnd, ffr.displayPreset);
+    } else if (lpCmdLine && strstr(lpCmdLine, "--dlaa") && pG2dSetAaMode) {
+        pG2dSetAaMode(1);
     }
     double flapsSetting = 0.0;
     bool fKeyWasDown = false;

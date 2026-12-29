@@ -462,14 +462,55 @@ void renderElementTree(PELEMENT_HEADER e, float ox, float oy, float sx, float sy
         blitBmpKeyed(bmp, px, py, sx, sy, true);
         break;
     }
+    case ELEMENT_TYPE_SLIDER: {
+        auto* sl = reinterpret_cast<PELEMENT_SLIDER>(e);
+        const CachedBmp* bmp = getGaugeBmp(sl->resource_id);
+        if (bmp) {
+            double valX = sl->source_var_x.var_value.n * (sl->scale_x != 0.0 ? sl->scale_x : 1.0);
+            double valY = sl->source_var_y.var_value.n * (sl->scale_y != 0.0 ? sl->scale_y : 1.0);
+            blitBmpKeyed(bmp, px + static_cast<float>(valX) * sx, py + static_cast<float>(valY) * sy, sx, sy, true);
+        }
+        break;
+    }
+    case ELEMENT_TYPE_SPRITE: {
+        auto* sp = reinterpret_cast<PELEMENT_SPRITE>(e);
+        const CachedBmp* bmp = getGaugeBmp(sp->resource_id);
+        if (bmp) {
+            float offX = static_cast<float>(sp->source_var_x.var_value.n * (sp->scale_x != 0.0 ? sp->scale_x : 0.0));
+            float offY = static_cast<float>(sp->source_var_y.var_value.n * (sp->scale_y != 0.0 ? sp->scale_y : 0.0));
+            blitBmpKeyed(bmp, px + offX * sx, py + offY * sy, sx, sy, true);
+        }
+        break;
+    }
+    case ELEMENT_TYPE_MOVING_IMAGE: {
+        auto* mv = reinterpret_cast<PELEMENT_MOVING_IMAGE>(e);
+        const CachedBmp* bmp = getGaugeBmp(mv->resource_id);
+        if (bmp) {
+            double vx = mv->source_var_x.var_value.n * (mv->scale_x != 0.0 ? mv->scale_x : 0.0);
+            double vy = mv->source_var_y.var_value.n * (mv->scale_y != 0.0 ? mv->scale_y : 0.0);
+            blitBmpKeyed(bmp, px + static_cast<float>(vx) * sx, py + static_cast<float>(vy) * sy, sx, sy, true);
+        }
+        break;
+    }
     case ELEMENT_TYPE_STRING: {
         auto* s = reinterpret_cast<PELEMENT_STRING>(e);
         if (s->update_cb) s->update_cb(s);
         if (s->string && s->string[0] && g_memDC) {
-            SetBkMode(g_memDC, TRANSPARENT);
+            SetBkMode(g_memDC, s->bg_color ? OPAQUE : TRANSPARENT);
+            if (s->bg_color) SetBkColor(g_memDC, s->bg_color);
             SetTextColor(g_memDC, s->fg_color ? s->fg_color : RGB(240, 240, 240));
+            int fontH = (s->img_size.y > 4) ? static_cast<int>(s->img_size.y * sy * 0.82f) : 14;
+            if (fontH < 8) fontH = 8;
+            if (fontH > 48) fontH = 48;
+            HFONT hf = CreateFontA(fontH, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                   ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN,
+                                   (s->font_name && s->font_name[0]) ? s->font_name : "Consolas");
+            HGDIOBJ oldF = hf ? SelectObject(g_memDC, hf) : nullptr;
             TextOutA(g_memDC, static_cast<int>(px), static_cast<int>(py),
                      s->string, static_cast<int>(strlen(s->string)));
+            if (oldF) SelectObject(g_memDC, oldF);
+            if (hf) DeleteObject(hf);
         }
         break;
     }

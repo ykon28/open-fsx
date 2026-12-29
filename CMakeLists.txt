@@ -48,6 +48,10 @@ add_library(g2d SHARED
 )
 set_target_properties(g2d PROPERTIES PREFIX "" OUTPUT_NAME "g2d")
 target_link_libraries(g2d PRIVATE d3d11 dxgi d3dcompiler)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/include/sl.h")
+    target_include_directories(g2d PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/include")
+    target_compile_definitions(g2d PRIVATE OPENFSX_HAS_STREAMLINE=1)
+endif()
 
 add_library(g3d SHARED
     shims/g3d_shim.cpp

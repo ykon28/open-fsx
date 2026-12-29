@@ -645,6 +645,15 @@ struct FSX_AceElement {
     bool bold = false;
     std::string gaugeString;
 
+    // CustomDraw (fs9gps:map / ND / MFD / GPS)
+    bool hasCustomDraw = false;
+    std::string customDrawName;
+    float customW = 180.0f, customH = 180.0f;
+    bool layerTerrain = true;
+    bool layerFlightPlan = true;
+    bool layerAirports = true;
+    bool layerTraffic = true;
+
     std::vector<FSX_AceElement> children;
 };
 
@@ -901,6 +910,15 @@ private:
             if (const auto* bd = gt->find("Bold")) out.bold = (_stricmp(bd->text.c_str(), "True") == 0);
             if (const auto* gs = gt->find("GaugeString")) out.gaugeString = gs->text;
         }
+        if (const auto* cd = n.find("CustomDraw")) {
+            out.hasCustomDraw = true;
+            out.customDrawName = fsx_ace_detail::to_lower(cd->attr("Name"));
+            if (const auto* sz = cd->find("Size")) fsx_ace_detail::parse_pair(sz->text, out.customW, out.customH);
+            if (const auto* lt = cd->find("LayerTerrain")) out.layerTerrain = (lt->text.find('0') == std::string::npos);
+            if (const auto* lf = cd->find("LayerFlightPlan")) out.layerFlightPlan = (lf->text.find('0') == std::string::npos);
+            if (const auto* la = cd->find("LayerAirports")) out.layerAirports = (la->text.find('0') == std::string::npos);
+            if (const auto* tr = cd->find("LayerTraffic")) out.layerTraffic = (tr->text.find('0') == std::string::npos);
+        }
         for (const auto& ch : n.children) {
             if (_stricmp(ch.tag.c_str(), "Element") == 0) {
                 FSX_AceElement ce;
@@ -1021,6 +1039,10 @@ private:
             std::string str = fsx_ace_detail::format_gauge_string(el.gaugeString, tel);
             if (!str.empty()) drawText(dev, ctx, gx, gy, el.textW, el.textH, el.fontHeight, el.fontFace, el.bold, el.fontColor, el.hAlign, str);
         }
+        if (el.hasCustomDraw) {
+            drawFs9GpsMap(ctx, gx, gy, el.customW, el.customH, tel,
+                          el.layerTerrain, el.layerFlightPlan, el.layerAirports, el.layerTraffic);
+        }
         for (const auto& ch : el.children) {
             renderElement(dev, ctx, ch, tel, gx + sx, gy + sy);
         }
@@ -1069,6 +1091,100 @@ private:
             ctx->IASetVertexBuffers(0, 1, &m_vb, &stride, &off);
             ctx->Draw(6, 0);
         }
+    }
+
+    void drawSolidLine(ID3D11DeviceContext* ctx, float x0, float y0, float x1, float y1, float thick, uint32_t color) {
+        float dx = x1 - x0, dy = y1 - y0;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 0.25f) return;
+        float rot = atan2f(dy, dx);
+        drawQuad(ctx, m_whiteSrv, nullptr, x0, y0 - thick * 0.5f, len, thick, x0, y0, rot, false, color, 0, 0, 1, 1);
+    }
+
+    // Native vector rendering for <CustomDraw Name="fs9gps:map"> / ND / MFD / GPS displays.
+    void drawFs9GpsMap(ID3D11DeviceContext* ctx, float x, float y, float w, float h,
+                       const FSX_AceTelemetry& tel,
+                       bool layerTerrain, bool layerFlightPlan, bool layerAirports, bool layerTraffic) {
+        if (!m_whiteSrv || w < 16.0f || h < 16.0f) return;
+        // Dark radar/map background
+        drawQuad(ctx, m_whiteSrv, nullptr, x, y, w, h, x, y, 0.0f, false, 0xFF060B12u, 0, 0, 1, 1);
+        float cx = x + w * 0.5f;
+        float cy = y + h * 0.58f;
+        float R = (std::min)(w, h) * 0.42f;
+
+        // Subtle terrain elevation contour patches (heading-up rotation)
+        float hdgRad = static_cast<float>(tel.headingDeg) * 0.01745329f;
+        if (layerTerrain) {
+            for (int i = 0; i < 6; ++i) {
+                float ang = static_cast<float>(i) * 1.047f - hdgRad + 0.35f;
+                float dist = R * (0.35f + 0.10f * static_cast<float>(i % 3));
+                float px = cx + sinf(ang) * dist;
+                float py = cy - cosf(ang) * dist;
+                float sz = R * (0.14f + 0.04f * static_cast<float>(i % 2));
+                uint32_t col = (i % 3 == 0) ? 0x664D3E1Cu : 0x5522552Au;
+                drawQuad(ctx, m_whiteSrv, nullptr, px - sz * 0.5f, py - sz * 0.4f, sz, sz * 0.8f, px, py, -hdgRad, false, col, 0, 0, 1, 1);
+            }
+        }
+
+        // Range rings + compass ticks
+        for (int ring = 1; ring <= 2; ++ring) {
+            float rr = R * (static_cast<float>(ring) * 0.5f);
+            constexpr int kSegs = 28;
+            for (int s = 0; s < kSegs; ++s) {
+                float a0 = static_cast<float>(s) * (6.2831853f / kSegs);
+                float a1 = static_cast<float>(s + 1) * (6.2831853f / kSegs);
+                drawSolidLine(ctx, cx + cosf(a0) * rr, cy + sinf(a0) * rr,
+                              cx + cosf(a1) * rr, cy + sinf(a1) * rr, 1.0f, 0x99607080u);
+            }
+        }
+        for (int t = 0; t < 12; ++t) {
+            float a = static_cast<float>(t) * (6.2831853f / 12.0f) - hdgRad;
+            drawSolidLine(ctx, cx + sinf(a) * (R * 0.90f), cy - cosf(a) * (R * 0.90f),
+                          cx + sinf(a) * R, cy - cosf(a) * R, 1.4f, 0xFFD0E0E8u);
+        }
+
+        // Heading bug line
+        float bugA = (static_cast<float>(tel.headingBugDeg) - static_cast<float>(tel.headingDeg)) * 0.01745329f;
+        drawSolidLine(ctx, cx, cy, cx + sinf(bugA) * R, cy - cosf(bugA) * R, 1.5f, 0xFF40E0FFu);
+
+        // Flight-plan magenta route leg (OBS1 / active track)
+        if (layerFlightPlan) {
+            float crsA = (static_cast<float>(tel.obs1Deg) - static_cast<float>(tel.headingDeg)) * 0.01745329f;
+            float rx0 = cx - sinf(crsA) * (R * 0.55f);
+            float ry0 = cy + cosf(crsA) * (R * 0.55f);
+            float rx1 = cx + sinf(crsA) * (R * 0.95f);
+            float ry1 = cy - cosf(crsA) * (R * 0.95f);
+            drawSolidLine(ctx, rx0, ry0, rx1, ry1, 2.2f, 0xFFFF38E8u);
+            // Active waypoint star/diamond
+            float wx = cx + sinf(crsA) * (R * 0.72f);
+            float wy = cy - cosf(crsA) * (R * 0.72f);
+            drawQuad(ctx, m_whiteSrv, nullptr, wx - 4.0f, wy - 4.0f, 8.0f, 8.0f, wx, wy, 0.7854f, false, 0xFFFF38E8u, 0, 0, 1, 1);
+        }
+
+        // Reference airport symbol & runway vector
+        if (layerAirports) {
+            float dmeScale = (std::min)(1.0f, static_cast<float>(tel.nav1DmeNm) / 25.0f);
+            float apA = (static_cast<float>(tel.obs1Deg) - static_cast<float>(tel.headingDeg)) * 0.01745329f;
+            float ax = cx + sinf(apA) * (R * 0.60f * dmeScale);
+            float ay = cy - cosf(apA) * (R * 0.60f * dmeScale);
+            drawQuad(ctx, m_whiteSrv, nullptr, ax - 3.5f, ay - 3.5f, 7.0f, 7.0f, ax, ay, 0.0f, false, 0xFF40D8FFu, 0, 0, 1, 1);
+            drawSolidLine(ctx, ax - 6.0f, ay, ax + 6.0f, ay, 1.5f, 0xFFFFFFFFu);
+        }
+
+        // TCAS traffic diamonds (2 crisp proximate blips)
+        if (layerTraffic) {
+            float tA1 = 0.62f - hdgRad * 0.25f;
+            float tx1 = cx + sinf(tA1) * (R * 0.48f), ty1 = cy - cosf(tA1) * (R * 0.48f);
+            drawQuad(ctx, m_whiteSrv, nullptr, tx1 - 3.5f, ty1 - 3.5f, 7.0f, 7.0f, tx1, ty1, 0.7854f, false, 0xFFFFFFFFu, 0, 0, 1, 1);
+            float tA2 = -1.15f - hdgRad * 0.25f;
+            float tx2 = cx + sinf(tA2) * (R * 0.70f), ty2 = cy - cosf(tA2) * (R * 0.70f);
+            drawQuad(ctx, m_whiteSrv, nullptr, tx2 - 4.0f, ty2 - 4.0f, 8.0f, 8.0f, tx2, ty2, 0.7854f, false, 0xFFFFB020u, 0, 0, 1, 1);
+        }
+
+        // Own-aircraft triangle symbol
+        drawSolidLine(ctx, cx, cy - 8.0f, cx - 6.0f, cy + 7.0f, 1.8f, 0xFFFFFFFFu);
+        drawSolidLine(ctx, cx, cy - 8.0f, cx + 6.0f, cy + 7.0f, 1.8f, 0xFFFFFFFFu);
+        drawSolidLine(ctx, cx - 6.0f, cy + 7.0f, cx + 6.0f, cy + 7.0f, 1.5f, 0xFFFFFFFFu);
     }
 
     void drawText(ID3D11Device* dev, ID3D11DeviceContext* ctx, float x, float y, float boxW, float boxH,
