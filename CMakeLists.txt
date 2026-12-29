@@ -237,7 +237,7 @@ add_executable(fsx_host_stub WIN32
     fsx_gauge_render.cpp
 )
 add_dependencies(fsx_host_stub API simscheduler g2d g3d terrain sim1 weather sound livingwater visualfx)
-target_link_libraries(fsx_host_stub PRIVATE ws2_32)
+target_link_libraries(fsx_host_stub PRIVATE ws2_32 comctl32)
 if(TARGET panels)
     add_dependencies(fsx_host_stub panels)
 endif()

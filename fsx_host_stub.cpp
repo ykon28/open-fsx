@@ -10,6 +10,7 @@
 #include "AFDSController.hpp"
 #include "fsx_traffic_engine.h"
 #include <windows.h>
+#include <commctrl.h>
 #include <shlobj.h>
 #include <mmsystem.h>
 #include <xinput.h>
@@ -492,15 +493,23 @@ struct FreeFlightDialogResult {
     bool approachLightsOn = true;
     bool showHud = false;
     int  cloudMode = 1; // 0 = Volumetric 3D, 1 = Classic FSX
+    bool dynLighting = true; // Tab 2: Dynamic Lighting & Real-Time CSM Shadows
 };
 
 static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, FreeFlightDialogResult& res) {
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_TAB_CLASSES};
+    InitCommonControlsEx(&icc);
+
     struct State {
         bool done = false;
         bool flyNow = false;
         FreeFlightDialogResult* r = nullptr;
+        HWND tab = nullptr;
+        std::vector<HWND> tab0Ctrls;
+        std::vector<HWND> tab1Ctrls;
         HWND cbAc = nullptr, edIcao = nullptr, edDest = nullptr, cbWx = nullptr, cbTod = nullptr;
         HWND chkAtc = nullptr, chkShad = nullptr, chkPapi = nullptr, chkHud = nullptr, cbClouds = nullptr;
+        HWND chkDynLight = nullptr;
     };
     State st;
     st.r = &res;
@@ -514,6 +523,15 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
                 auto* cs = reinterpret_cast<CREATESTRUCTA*>(lp);
                 SetWindowLongPtrA(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
                 return 0;
+            }
+            if (msg == WM_NOTIFY && s && lp) {
+                auto* nm = reinterpret_cast<NMHDR*>(lp);
+                if (nm->hwndFrom == s->tab && nm->code == TCN_SELCHANGE) {
+                    int sel = static_cast<int>(SendMessageA(s->tab, TCM_GETCURSEL, 0, 0));
+                    for (HWND c : s->tab0Ctrls) ShowWindow(c, (sel == 0) ? SW_SHOW : SW_HIDE);
+                    for (HWND c : s->tab1Ctrls) ShowWindow(c, (sel == 1) ? SW_SHOW : SW_HIDE);
+                    return 0;
+                }
             }
             if (msg == WM_COMMAND && s) {
                 if (LOWORD(wp) == 100) {
@@ -531,6 +549,7 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
                     s->r->showHud = (SendMessageA(s->chkHud, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s->r->cloudMode = static_cast<int>(SendMessageA(s->cbClouds, CB_GETCURSEL, 0, 0));
                     if (s->r->cloudMode < 0) s->r->cloudMode = 0;
+                    s->r->dynLighting = (SendMessageA(s->chkDynLight, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s->flyNow = true;
                     s->done = true;
                     DestroyWindow(hw);
@@ -559,7 +578,7 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
         reg = true;
     }
 
-    const int W = 540, H = 415;
+    const int W = 544, H = 445;
     int sx = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
     HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME, "FSXFreeFlightDlg",
@@ -577,23 +596,49 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
         if (cw) SendMessageA(cw, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
         return cw;
     };
+    auto addTab0 = [&](const char* cls, const char* txt, DWORD style, DWORD exStyle,
+                       int x, int y, int w, int h, int id) -> HWND {
+        HWND cw = addCtrl(cls, txt, style, exStyle, x, y, w, h, id);
+        if (cw) st.tab0Ctrls.push_back(cw);
+        return cw;
+    };
+    auto addTab1 = [&](const char* cls, const char* txt, DWORD style, DWORD exStyle,
+                       int x, int y, int w, int h, int id) -> HWND {
+        HWND cw = addCtrl(cls, txt, style, exStyle, x, y, w, h, id);
+        if (cw) {
+            ShowWindow(cw, SW_HIDE);
+            st.tab1Ctrls.push_back(cw);
+        }
+        return cw;
+    };
 
-    addCtrl("BUTTON", "1. Current Aircraft", BS_GROUPBOX, 0, 14, 10, 496, 56, 0);
-    st.cbAc = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 26, 30, 472, 220, 1);
+    st.tab = addCtrl(WC_TABCONTROLA, "", WS_CLIPSIBLINGS, 0, 8, 6, 514, 348, 200);
+    {
+        TCITEMA ti = {};
+        ti.mask = TCIF_TEXT;
+        char t0[] = "Flight Setup";
+        char t1[] = "Graphics & Performance";
+        ti.pszText = t0; SendMessageA(st.tab, TCM_INSERTITEMA, 0, reinterpret_cast<LPARAM>(&ti));
+        ti.pszText = t1; SendMessageA(st.tab, TCM_INSERTITEMA, 1, reinterpret_cast<LPARAM>(&ti));
+    }
+
+    // Tab 0: Flight Setup
+    addTab0("BUTTON", "1. Current Aircraft", BS_GROUPBOX, 0, 18, 36, 492, 56, 0);
+    st.cbAc = addTab0("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 30, 56, 468, 220, 1);
     for (const char* t : acTitles) {
         SendMessageA(st.cbAc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
     }
     SendMessageA(st.cbAc, CB_SETCURSEL, res.acIdx, 0);
 
-    addCtrl("BUTTON", "2. Departure & Flight Plan", BS_GROUPBOX, 0, 14, 74, 242, 82, 0);
-    addCtrl("STATIC", "Departure ICAO:", 0, 0, 26, 96, 105, 18, 0);
-    st.edIcao = addCtrl("EDIT", res.icao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 136, 93, 106, 22, 2);
-    addCtrl("STATIC", "Dest ICAO (Opt):", 0, 0, 26, 126, 105, 18, 0);
-    st.edDest = addCtrl("EDIT", res.destIcao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 136, 123, 106, 22, 3);
+    addTab0("BUTTON", "2. Departure & Flight Plan", BS_GROUPBOX, 0, 18, 100, 240, 82, 0);
+    addTab0("STATIC", "Departure ICAO:", 0, 0, 30, 122, 102, 18, 0);
+    st.edIcao = addTab0("EDIT", res.icao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 138, 119, 106, 22, 2);
+    addTab0("STATIC", "Dest ICAO (Opt):", 0, 0, 30, 152, 102, 18, 0);
+    st.edDest = addTab0("EDIT", res.destIcao, ES_UPPERCASE | WS_TABSTOP, WS_EX_CLIENTEDGE, 138, 149, 106, 22, 3);
 
-    addCtrl("BUTTON", "3. Weather & Time of Day", BS_GROUPBOX, 0, 268, 74, 242, 82, 0);
-    addCtrl("STATIC", "Weather:", 0, 0, 280, 96, 62, 18, 0);
-    st.cbWx = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 93, 152, 180, 4);
+    addTab0("BUTTON", "3. Weather & Time of Day", BS_GROUPBOX, 0, 270, 100, 240, 82, 0);
+    addTab0("STATIC", "Weather:", 0, 0, 282, 122, 60, 18, 0);
+    st.cbWx = addTab0("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 119, 152, 180, 4);
     const char* kWxItems[11] = {
         "Clear Skies", "Building Storms", "Cold Fronts", "Fair Weather", "Fogged In",
         "Gray and Rainy", "Heavy Snows", "Major Thunderstorm", "Stormy Weather", "Winter Wonderland",
@@ -602,19 +647,19 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     for (int i = 0; i < 11; ++i) SendMessageA(st.cbWx, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kWxItems[i]));
     SendMessageA(st.cbWx, CB_SETCURSEL, ((res.wxIdx % 11) + 11) % 11, 0);
 
-    addCtrl("STATIC", "Time:", 0, 0, 280, 126, 62, 18, 0);
-    st.cbTod = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 123, 152, 160, 5);
+    addTab0("STATIC", "Time:", 0, 0, 282, 152, 60, 18, 0);
+    st.cbTod = addTab0("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 149, 152, 160, 5);
     const char* kTodItems[5] = {"Afternoon (15:00)", "Dusk (18:24)", "Night (22:00)", "Dawn (06:12)", "Noon (12:00)"};
     for (int i = 0; i < 5; ++i) SendMessageA(st.cbTod, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kTodItems[i]));
     SendMessageA(st.cbTod, CB_SETCURSEL, res.todIdx % 5, 0);
 
-    addCtrl("BUTTON", "4. Flight & Graphics Options", BS_GROUPBOX, 0, 14, 166, 496, 118, 0);
-    st.chkAtc  = addCtrl("BUTTON", "Launch flight with ATC window open", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 188, 250, 20, 6);
-    st.chkShad = addCtrl("BUTTON", "Aircraft Ground Shadows", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 214, 220, 20, 7);
-    st.chkPapi = addCtrl("BUTTON", "PAPI && Approach Lights (Daytime)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 28, 240, 250, 20, 8);
-    st.chkHud  = addCtrl("BUTTON", "Show Flight HUD", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 290, 188, 200, 20, 9);
-    addCtrl("STATIC", "Clouds:", 0, 0, 290, 217, 52, 18, 0);
-    st.cbClouds = addCtrl("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 346, 214, 152, 120, 10);
+    addTab0("BUTTON", "4. Flight & Cockpit Options", BS_GROUPBOX, 0, 18, 192, 492, 118, 0);
+    st.chkAtc  = addTab0("BUTTON", "Launch flight with ATC window open", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 214, 248, 20, 6);
+    st.chkShad = addTab0("BUTTON", "Aircraft Ground Shadows", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 240, 220, 20, 7);
+    st.chkPapi = addTab0("BUTTON", "PAPI && Approach Lights (Daytime)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 266, 248, 20, 8);
+    st.chkHud  = addTab0("BUTTON", "Show Flight HUD", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 294, 214, 200, 20, 9);
+    addTab0("STATIC", "Clouds:", 0, 0, 294, 243, 50, 18, 0);
+    st.cbClouds = addTab0("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, 348, 240, 150, 120, 10);
     SendMessageA(st.cbClouds, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Volumetric 3D"));
     SendMessageA(st.cbClouds, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>("Classic FSX"));
     SendMessageA(st.cbClouds, CB_SETCURSEL, res.cloudMode % 2, 0);
@@ -623,11 +668,23 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     SendMessageA(st.chkPapi, BM_SETCHECK, res.approachLightsOn ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageA(st.chkHud,  BM_SETCHECK, res.showHud ? BST_CHECKED : BST_UNCHECKED, 0);
 
-    addCtrl("STATIC", "FSX Keys: Numpad/Arrows Pitch-Roll | F1-F4 Thr | F5-F8 Flaps | G Gear | . Brakes | S/F9-F11 Views",
-            0, 0, 16, 296, 494, 20, 0);
+    addTab0("STATIC", "FSX Keys: Numpad/Arrows Pitch-Roll | F1-F4 Thr | F5-F8 Flaps | G Gear | . Brakes | S/F9-F11 Views",
+            0, 0, 20, 322, 490, 20, 0);
 
-    addCtrl("BUTTON", "FLY NOW!", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 314, 330, 110, 32, 100);
-    addCtrl("BUTTON", "Exit", WS_TABSTOP, 0, 434, 330, 76, 32, 101);
+    // Tab 1: Graphics & Performance
+    addTab1("BUTTON", "Dynamic Lighting & Real-Time Shadows (DX11)", BS_GROUPBOX, 0, 18, 42, 492, 132, 0);
+    st.chkDynLight = addTab1("BUTTON", "Enable Dynamic Lighting && Shadows (2-Cascade CSM + Aircraft Lights)",
+                             BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 70, 464, 22, 11);
+    SendMessageA(st.chkDynLight, BM_SETCHECK, res.dynLighting ? BST_CHECKED : BST_UNCHECKED, 0);
+    addTab1("STATIC",
+            "When enabled: 2048x2048 texel-snapped Cascaded Shadow Maps (aircraft, hangars, autogen)\r\n"
+            "plus dynamic landing/taxi spot cones and pulsing nav/strobe/beacon lights.\r\n\r\n"
+            "Disable this option on lower-spec PCs or integrated GPUs for higher frame rates.\r\n"
+            "(Command-line shortcut: --no-dyn-light)",
+            0, 0, 32, 100, 462, 66, 0);
+
+    addCtrl("BUTTON", "FLY NOW!", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 316, 364, 112, 32, 100);
+    addCtrl("BUTTON", "Exit", WS_TABSTOP, 0, 438, 364, 78, 32, 101);
 
     MSG msg = {};
     while (!st.done && GetMessageA(&msg, nullptr, 0, 0) > 0) {
@@ -1049,6 +1106,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG3dUpdAi    = reinterpret_cast<G3DUpdateAiFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(33))));
     auto pG3dGfx      = reinterpret_cast<G3DSetGfxFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(34))));
     auto pG3dCloudMode = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(35))));
+    auto pG3dDynLight  = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(38))));
     struct FSX_JetwayDrawStateHost { float wx, wy, wz, headingDeg, progress; };
     using G3DSetJetwaysFn = void(__cdecl*)(const FSX_JetwayDrawStateHost*, int);
     auto pG3dJetways   = reinterpret_cast<G3DSetJetwaysFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(36))));
@@ -2150,6 +2208,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         showHud = ffr.showHud;
         if (pG3dGfx) pG3dGfx(shadowsOn ? 1 : 0, approachLightsOn ? 1 : 0);
         if (pG3dCloudMode) pG3dCloudMode(ffr.cloudMode);
+        bool dynLightOn = ffr.dynLighting && !(lpCmdLine && strstr(lpCmdLine, "--no-dyn-light"));
+        if (pG3dDynLight) pG3dDynLight(dynLightOn ? 1 : 0);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);

@@ -170,25 +170,139 @@ float4 PS_Text(PSI i) : SV_TARGET {
 }
 )";
 
+// Fullscreen Karis-weighted MSAA 4x HDR resolve + 6-mip Jimenez bloom + composite
 const char* kSgssaaHlsl = R"(
-Texture2DMS<float4, 4> g_msaaTex : register(t0);
+cbuffer PostCB : register(b0) {
+    float2 gSrcTexel;     // 1/srcW, 1/srcH
+    float  gThreshold;    // Bloom prefilter threshold
+    float  gSoftKnee;     // Soft knee [0..1]
+    float  gFilterRadius; // Tent spread
+    float  gMaxRadiance;  // Clamp firefly spikes
+    uint   gIsFirstPass;  // 1 on resolvedHDR -> mip0
+    float  gBloomStrength;
+};
+
+Texture2DMS<float4, 4> g_msaaTex    : register(t0);
+Texture2D<float4>      g_srcTex     : register(t1);
+Texture2D<float3>      g_bloomTex   : register(t2);
+SamplerState           g_linClamp   : register(s0);
+
 struct PS_RESOLVE_IN {
     float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
 };
+
 PS_RESOLVE_IN VS_Resolve(uint vid : SV_VertexID) {
     PS_RESOLVE_IN o;
     float2 uv = float2((vid << 1) & 2, vid & 2);
-    o.pos = float4(uv * 2.0f - 1.0f, 0.0f, 1.0f);
+    o.uv  = uv;
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
     return o;
 }
+
+float PeakChannel(float3 c) { return max(c.r, max(c.g, c.b)); }
+float KarisWeight(float3 c) { return 1.0f / (1.0f + PeakChannel(c)); }
+
+// 1. Peak-channel Karis-weighted MSAA 4x HDR resolve (suppresses R/G/B aviation light fireflies)
 float4 PS_Resolve(PS_RESOLVE_IN i) : SV_TARGET {
-    // 4x MSAA + 4x SGSSAA hardware sparse-grid subpixel resolve
     int2 coord = int2(i.pos.xy);
-    float4 c = g_msaaTex.Load(coord, 0)
-             + g_msaaTex.Load(coord, 1)
-             + g_msaaTex.Load(coord, 2)
-             + g_msaaTex.Load(coord, 3);
-    return c * 0.25f;
+    float3 sumC = float3(0.0f, 0.0f, 0.0f);
+    float  sumW = 0.0f;
+    [unroll]
+    for (uint s = 0; s < 4; ++s) {
+        float3 c = max(g_msaaTex.Load(coord, s).rgb, 0.0f);
+        float w  = KarisWeight(c);
+        sumC += c * w;
+        sumW += w;
+    }
+    return float4(sumC / max(sumW, 1e-5f), 1.0f);
+}
+
+float3 Prefilter(float3 c) {
+    c = min(max(c, 0.0f), gMaxRadiance);
+    float br   = PeakChannel(c);
+    float knee = gThreshold * gSoftKnee + 1e-5f;
+    float soft = clamp(br - gThreshold + knee, 0.0f, 2.0f * knee);
+    soft = (soft * soft) / (4.0f * knee);
+    float mult = max(soft, br - gThreshold) / max(br, 1e-5f);
+    return c * mult;
+}
+
+float3 SampleTap(float2 uv) {
+    float3 c = g_srcTex.SampleLevel(g_linClamp, uv, 0).rgb;
+    return (gIsFirstPass != 0) ? Prefilter(c) : max(c, 0.0f);
+}
+
+// 2. 13-tap Karis-prefiltered Jimenez downsample
+float4 PS_BloomDown(PS_RESOLVE_IN input) : SV_TARGET {
+    float2 uv = input.uv;
+    float dx = gSrcTexel.x, dy = gSrcTexel.y;
+    float3 a = SampleTap(uv + float2(-2.0f * dx, -2.0f * dy));
+    float3 b = SampleTap(uv + float2( 0.0f,      -2.0f * dy));
+    float3 c = SampleTap(uv + float2( 2.0f * dx, -2.0f * dy));
+    float3 d = SampleTap(uv + float2(-2.0f * dx,  0.0f));
+    float3 e = SampleTap(uv);
+    float3 f = SampleTap(uv + float2( 2.0f * dx,  0.0f));
+    float3 g = SampleTap(uv + float2(-2.0f * dx,  2.0f * dy));
+    float3 h = SampleTap(uv + float2( 0.0f,       2.0f * dy));
+    float3 ii = SampleTap(uv + float2( 2.0f * dx,  2.0f * dy));
+    float3 j = SampleTap(uv + float2(-dx, -dy));
+    float3 k = SampleTap(uv + float2( dx, -dy));
+    float3 l = SampleTap(uv + float2(-dx,  dy));
+    float3 m = SampleTap(uv + float2( dx,  dy));
+
+    float3 g0 = (j + k + l + m) * 0.25f;
+    float3 g1 = (a + b + d + e) * 0.25f;
+    float3 g2 = (b + c + e + f) * 0.25f;
+    float3 g3 = (d + e + g + h) * 0.25f;
+    float3 g4 = (e + f + h + ii) * 0.25f;
+
+    float3 res;
+    if (gIsFirstPass != 0) {
+        float w0 = 0.500f * KarisWeight(g0);
+        float w1 = 0.125f * KarisWeight(g1);
+        float w2 = 0.125f * KarisWeight(g2);
+        float w3 = 0.125f * KarisWeight(g3);
+        float w4 = 0.125f * KarisWeight(g4);
+        res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5f);
+    } else {
+        res = g0 * 0.500f + (g1 + g2 + g3 + g4) * 0.125f;
+    }
+    return float4(max(res, 0.0f), 1.0f);
+}
+
+// 3. 9-tap 3x3 tent upsample (additive blend onto mip[i-1])
+float4 PS_BloomUp(PS_RESOLVE_IN input) : SV_TARGET {
+    float2 uv = input.uv;
+    float dx = gSrcTexel.x * gFilterRadius;
+    float dy = gSrcTexel.y * gFilterRadius;
+    float3 s = float3(0.0f, 0.0f, 0.0f);
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2(-dx, -dy), 0).rgb * 1.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2(0.0f, -dy), 0).rgb * 2.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2( dx, -dy), 0).rgb * 1.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2(-dx, 0.0f), 0).rgb * 2.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv,                     0).rgb * 4.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2( dx, 0.0f), 0).rgb * 2.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2(-dx,  dy), 0).rgb * 1.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2(0.0f,  dy), 0).rgb * 2.0f;
+    s += g_srcTex.SampleLevel(g_linClamp, uv + float2( dx,  dy), 0).rgb * 1.0f;
+    return float4(s * (1.0f / 16.0f), 1.0f);
+}
+
+// 4. Final HDR + Bloom composite with subtle highlight roll-off & 1-LSB IGN dithering
+float4 PS_Composite(PS_RESOLVE_IN input) : SV_TARGET {
+    float3 hdr = g_srcTex.SampleLevel(g_linClamp, input.uv, 0).rgb;
+    float3 bloom = g_bloomTex.SampleLevel(g_linClamp, input.uv, 0).rgb;
+    float3 col = hdr + bloom * gBloomStrength;
+    // Gentle highlight compression preserves crisp daytime skies/clouds while softening bright HDR lights
+    float maxC = PeakChannel(col);
+    if (maxC > 0.92f) {
+        float rolled = 0.92f + (maxC - 0.92f) / (1.0f + (maxC - 0.92f) * 1.25f);
+        col *= (rolled / maxC);
+    }
+    float ign = frac(52.9829189f * frac(dot(input.pos.xy, float2(0.06711056f, 0.00583715f))));
+    col = saturate(col + (ign - 0.5f) / 255.0f);
+    return float4(col, 1.0f);
 }
 )";
 
@@ -545,7 +659,8 @@ public:
         m_context->OMSetRenderTargets(1, &targetRtv, m_dsv);
         m_context->ClearRenderTargetView(targetRtv, color);
         if (m_dsv) {
-            m_context->ClearDepthStencilView(m_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+            // Clear to 0.0f for Reverse-Z infinite depth buffer (far = 0.0, near = 1.0)
+        m_context->ClearDepthStencilView(m_dsv, D3D11_CLEAR_DEPTH, 0.0f, 0);
         }
         D3D11_VIEWPORT vp = {0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f};
         m_context->RSSetViewports(1, &vp);
@@ -661,18 +776,89 @@ public:
         if (m_ssaaSrv && m_rtv) {
             if (!m_resolveReady) initResolveResources();
             if (m_resolveReady) {
-                D3D11_VIEWPORT vp = {0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height), 0.0f, 1.0f};
-                m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
-                m_context->RSSetViewports(1, &vp);
+                struct PostCB {
+                    float texelX, texelY;
+                    float threshold, softKnee;
+                    float filterRadius, maxRadiance;
+                    uint32_t isFirstPass;
+                    float bloomStrength;
+                };
+                auto setVp = [&](uint32_t w, uint32_t h) {
+                    D3D11_VIEWPORT vp = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
+                    m_context->RSSetViewports(1, &vp);
+                };
                 m_context->IASetInputLayout(nullptr);
                 m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                m_context->RSSetState(nullptr); // Ensure CW fullscreen triangle is never culled by leftover g3d state
                 m_context->OMSetDepthStencilState(m_hudDs, 0);
                 m_context->VSSetShader(m_resolveVs, nullptr, 0);
-                m_context->PSSetShader(m_resolvePs, nullptr, 0);
-                m_context->PSSetShaderResources(0, 1, &m_ssaaSrv);
-                m_context->Draw(3, 0);
-                ID3D11ShaderResourceView* nullSrv = nullptr;
-                m_context->PSSetShaderResources(0, 1, &nullSrv);
+                m_context->PSSetSamplers(0, 1, &m_resolveSamp);
+                m_context->PSSetConstantBuffers(0, 1, &m_resolveCb);
+                ID3D11ShaderResourceView* nullSrvs[3] = {nullptr, nullptr, nullptr};
+
+                if (m_hdrResolvedRtv && m_hdrResolvedSrv && m_bloomDownPs && m_bloomUpPs && m_compositePs && m_bloomRtv[0]) {
+                    // 1. Karis-weighted MSAA 4x HDR resolve -> m_hdrResolvedTex
+                    setVp(m_width, m_height);
+                    m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                    m_context->OMSetRenderTargets(1, &m_hdrResolvedRtv, nullptr);
+                    m_context->PSSetShader(m_resolvePs, nullptr, 0);
+                    m_context->PSSetShaderResources(0, 1, &m_ssaaSrv);
+                    m_context->Draw(3, 0);
+                    m_context->PSSetShaderResources(0, 1, nullSrvs);
+
+                    // 2. 6-mip Karis-prefiltered Jimenez downsample pyramid (R11G11B10_FLOAT)
+                    m_context->PSSetShader(m_bloomDownPs, nullptr, 0);
+                    for (int m = 0; m < kBloomMips; ++m) {
+                        if (!m_bloomRtv[m]) break;
+                        uint32_t srcW = (m == 0) ? m_width : m_bloomW[m - 1];
+                        uint32_t srcH = (m == 0) ? m_height : m_bloomH[m - 1];
+                        ID3D11ShaderResourceView* srcSrv = (m == 0) ? m_hdrResolvedSrv : m_bloomSrv[m - 1];
+                        PostCB cb = {1.0f / static_cast<float>(srcW), 1.0f / static_cast<float>(srcH),
+                                     0.88f, 0.50f, 1.15f, 24.0f, (m == 0) ? 1u : 0u, 0.08f};
+                        m_context->UpdateSubresource(m_resolveCb, 0, nullptr, &cb, 0, 0);
+                        setVp(m_bloomW[m], m_bloomH[m]);
+                        m_context->OMSetRenderTargets(1, &m_bloomRtv[m], nullptr);
+                        m_context->PSSetShaderResources(1, 1, &srcSrv);
+                        m_context->Draw(3, 0);
+                        m_context->PSSetShaderResources(1, 1, nullSrvs);
+                    }
+
+                    // 3. 9-tap tent upsample (additive blend onto mip[m-1])
+                    m_context->PSSetShader(m_bloomUpPs, nullptr, 0);
+                    if (m_bloomAddBlend) m_context->OMSetBlendState(m_bloomAddBlend, nullptr, 0xffffffff);
+                    for (int m = kBloomMips - 1; m > 0; --m) {
+                        if (!m_bloomSrv[m] || !m_bloomRtv[m - 1]) continue;
+                        PostCB cb = {1.0f / static_cast<float>(m_bloomW[m]), 1.0f / static_cast<float>(m_bloomH[m]),
+                                     0.88f, 0.50f, 1.15f, 24.0f, 0u, 0.08f};
+                        m_context->UpdateSubresource(m_resolveCb, 0, nullptr, &cb, 0, 0);
+                        setVp(m_bloomW[m - 1], m_bloomH[m - 1]);
+                        m_context->OMSetRenderTargets(1, &m_bloomRtv[m - 1], nullptr);
+                        m_context->PSSetShaderResources(1, 1, &m_bloomSrv[m]);
+                        m_context->Draw(3, 0);
+                        m_context->PSSetShaderResources(1, 1, nullSrvs);
+                    }
+                    m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+
+                    // 4. Final HDR + Bloom composite -> backbuffer
+                    PostCB cbFinal = {1.0f / static_cast<float>(m_width), 1.0f / static_cast<float>(m_height),
+                                      0.88f, 0.50f, 1.15f, 24.0f, 0u, 0.08f};
+                    m_context->UpdateSubresource(m_resolveCb, 0, nullptr, &cbFinal, 0, 0);
+                    setVp(m_width, m_height);
+                    m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+                    m_context->PSSetShader(m_compositePs, nullptr, 0);
+                    m_context->PSSetShaderResources(1, 1, &m_hdrResolvedSrv);
+                    m_context->PSSetShaderResources(2, 1, &m_bloomSrv[0]);
+                    m_context->Draw(3, 0);
+                    m_context->PSSetShaderResources(0, 3, nullSrvs);
+                } else {
+                    // Fallback direct Karis resolve
+                    setVp(m_width, m_height);
+                    m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+                    m_context->PSSetShader(m_resolvePs, nullptr, 0);
+                    m_context->PSSetShaderResources(0, 1, &m_ssaaSrv);
+                    m_context->Draw(3, 0);
+                    m_context->PSSetShaderResources(0, 1, nullSrvs);
+                }
             }
         }
         // Capture the composited back buffer before Present() discards it.
@@ -2386,13 +2572,13 @@ private:
         ID3DBlob* psBlob = nullptr;
         ID3DBlob* errBlob = nullptr;
         if (FAILED(D3DCompile(kSgssaaHlsl, strlen(kSgssaaHlsl), "fsx_sgssaa.hlsl", nullptr, nullptr,
-                              "VS_Resolve", "vs_4_0", 0, 0, &vsBlob, &errBlob))) {
+                              "VS_Resolve", "vs_5_0", 0, 0, &vsBlob, &errBlob))) {
             if (errBlob) errBlob->Release();
             return -1;
         }
         if (errBlob) { errBlob->Release(); errBlob = nullptr; }
         if (FAILED(D3DCompile(kSgssaaHlsl, strlen(kSgssaaHlsl), "fsx_sgssaa.hlsl", nullptr, nullptr,
-                              "PS_Resolve", "ps_4_0", 0, 0, &psBlob, &errBlob))) {
+                              "PS_Resolve", "ps_5_0", 0, 0, &psBlob, &errBlob))) {
             if (errBlob) errBlob->Release();
             vsBlob->Release();
             return -1;
@@ -2407,8 +2593,33 @@ private:
         psBlob->Release();
         if (FAILED(hr)) return -1;
 
+        auto compilePs = [&](const char* entry, ID3D11PixelShader** outPs) {
+            ID3DBlob* b = nullptr;
+            ID3DBlob* e = nullptr;
+            if (SUCCEEDED(D3DCompile(kSgssaaHlsl, strlen(kSgssaaHlsl), "fsx_bloom.hlsl", nullptr, nullptr,
+                                     entry, "ps_5_0", 0, 0, &b, &e)) && b) {
+                m_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, outPs);
+                b->Release();
+            }
+            if (e) e->Release();
+        };
+        compilePs("PS_BloomDown", &m_bloomDownPs);
+        compilePs("PS_BloomUp",   &m_bloomUpPs);
+        compilePs("PS_Composite", &m_compositePs);
+
+        D3D11_BLEND_DESC addBd = {};
+        addBd.RenderTarget[0].BlendEnable = TRUE;
+        addBd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        addBd.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+        addBd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        addBd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        addBd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        addBd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        addBd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        m_device->CreateBlendState(&addBd, &m_bloomAddBlend);
+
         D3D11_BUFFER_DESC cbd = {};
-        cbd.ByteWidth = 16;
+        cbd.ByteWidth = 32; // PostCB (8 x 4 bytes)
         cbd.Usage = D3D11_USAGE_DEFAULT;
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         if (FAILED(m_device->CreateBuffer(&cbd, nullptr, &m_resolveCb))) return -1;
@@ -2426,14 +2637,27 @@ private:
 
     void releaseResolveResources() {
         m_resolveReady = false;
-        if (m_resolveSamp) { m_resolveSamp->Release(); m_resolveSamp = nullptr; }
-        if (m_resolveCb)   { m_resolveCb->Release();   m_resolveCb = nullptr; }
-        if (m_resolvePs)   { m_resolvePs->Release();   m_resolvePs = nullptr; }
-        if (m_resolveVs)   { m_resolveVs->Release();   m_resolveVs = nullptr; }
+        if (m_bloomAddBlend) { m_bloomAddBlend->Release(); m_bloomAddBlend = nullptr; }
+        if (m_compositePs)   { m_compositePs->Release();   m_compositePs = nullptr; }
+        if (m_bloomUpPs)     { m_bloomUpPs->Release();     m_bloomUpPs = nullptr; }
+        if (m_bloomDownPs)   { m_bloomDownPs->Release();   m_bloomDownPs = nullptr; }
+        if (m_resolveSamp)   { m_resolveSamp->Release();   m_resolveSamp = nullptr; }
+        if (m_resolveCb)     { m_resolveCb->Release();     m_resolveCb = nullptr; }
+        if (m_resolvePs)     { m_resolvePs->Release();     m_resolvePs = nullptr; }
+        if (m_resolveVs)     { m_resolveVs->Release();     m_resolveVs = nullptr; }
     }
 
     void releaseRenderTargets() {
         if (m_context) m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        for (int m = 0; m < kBloomMips; ++m) {
+            if (m_bloomSrv[m]) { m_bloomSrv[m]->Release(); m_bloomSrv[m] = nullptr; }
+            if (m_bloomRtv[m]) { m_bloomRtv[m]->Release(); m_bloomRtv[m] = nullptr; }
+            if (m_bloomTex[m]) { m_bloomTex[m]->Release(); m_bloomTex[m] = nullptr; }
+            m_bloomW[m] = m_bloomH[m] = 0;
+        }
+        if (m_hdrResolvedSrv) { m_hdrResolvedSrv->Release(); m_hdrResolvedSrv = nullptr; }
+        if (m_hdrResolvedRtv) { m_hdrResolvedRtv->Release(); m_hdrResolvedRtv = nullptr; }
+        if (m_hdrResolvedTex) { m_hdrResolvedTex->Release(); m_hdrResolvedTex = nullptr; }
         if (m_dsv) { m_dsv->Release(); m_dsv = nullptr; }
         if (m_depthTex) { m_depthTex->Release(); m_depthTex = nullptr; }
         if (m_ssaaSrv) { m_ssaaSrv->Release(); m_ssaaSrv = nullptr; }
@@ -2452,8 +2676,14 @@ private:
 
         UINT q4 = 0;
         UINT msaaCount = 1;
-        if (SUCCEEDED(m_device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &q4)) && q4 > 0) {
+        DXGI_FORMAT hdrFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (SUCCEEDED(m_device->CheckMultisampleQualityLevels(hdrFmt, 4, &q4)) && q4 > 0) {
             msaaCount = 4;
+        } else {
+            hdrFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            if (SUCCEEDED(m_device->CheckMultisampleQualityLevels(hdrFmt, 4, &q4)) && q4 > 0) {
+                msaaCount = 4;
+            }
         }
 
         if (msaaCount == 4) {
@@ -2462,21 +2692,61 @@ private:
             ssDesc.Height = height;
             ssDesc.MipLevels = 1;
             ssDesc.ArraySize = 1;
-            ssDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            ssDesc.Format = hdrFmt;
             ssDesc.SampleDesc.Count = 4;
             ssDesc.SampleDesc.Quality = 0;
             ssDesc.Usage = D3D11_USAGE_DEFAULT;
             ssDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
             if (SUCCEEDED(m_device->CreateTexture2D(&ssDesc, nullptr, &m_ssaaTex)) && m_ssaaTex) {
                 D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-                rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                rtvDesc.Format = hdrFmt;
                 rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
                 m_device->CreateRenderTargetView(m_ssaaTex, &rtvDesc, &m_ssaaRtv);
 
                 D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-                srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                srvDesc.Format = hdrFmt;
                 srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
                 m_device->CreateShaderResourceView(m_ssaaTex, &srvDesc, &m_ssaaSrv);
+            }
+        }
+
+        // Single-sampled resolved HDR target + 6-mip R11G11B10_FLOAT bloom pyramid
+        if (m_ssaaRtv) {
+            D3D11_TEXTURE2D_DESC hd = {};
+            hd.Width = width;
+            hd.Height = height;
+            hd.MipLevels = 1;
+            hd.ArraySize = 1;
+            hd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            hd.SampleDesc.Count = 1;
+            hd.Usage = D3D11_USAGE_DEFAULT;
+            hd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(m_device->CreateTexture2D(&hd, nullptr, &m_hdrResolvedTex)) && m_hdrResolvedTex) {
+                m_device->CreateRenderTargetView(m_hdrResolvedTex, nullptr, &m_hdrResolvedRtv);
+                m_device->CreateShaderResourceView(m_hdrResolvedTex, nullptr, &m_hdrResolvedSrv);
+            }
+            uint32_t bw = width / 2;
+            uint32_t bh = height / 2;
+            for (int m = 0; m < kBloomMips; ++m) {
+                if (bw < 2) bw = 2;
+                if (bh < 2) bh = 2;
+                m_bloomW[m] = bw;
+                m_bloomH[m] = bh;
+                D3D11_TEXTURE2D_DESC bd = {};
+                bd.Width = bw;
+                bd.Height = bh;
+                bd.MipLevels = 1;
+                bd.ArraySize = 1;
+                bd.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+                bd.SampleDesc.Count = 1;
+                bd.Usage = D3D11_USAGE_DEFAULT;
+                bd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                if (SUCCEEDED(m_device->CreateTexture2D(&bd, nullptr, &m_bloomTex[m])) && m_bloomTex[m]) {
+                    m_device->CreateRenderTargetView(m_bloomTex[m], nullptr, &m_bloomRtv[m]);
+                    m_device->CreateShaderResourceView(m_bloomTex[m], nullptr, &m_bloomSrv[m]);
+                }
+                bw /= 2;
+                bh /= 2;
             }
         }
 
@@ -2514,6 +2784,19 @@ private:
     ID3D11ShaderResourceView* m_ssaaSrv    = nullptr;
     ID3D11Texture2D*        m_depthTex     = nullptr;
     ID3D11DepthStencilView* m_dsv          = nullptr;
+    static constexpr int kBloomMips = 6;
+    ID3D11Texture2D*        m_hdrResolvedTex = nullptr;
+    ID3D11RenderTargetView* m_hdrResolvedRtv = nullptr;
+    ID3D11ShaderResourceView* m_hdrResolvedSrv = nullptr;
+    ID3D11Texture2D*        m_bloomTex[kBloomMips] = {};
+    ID3D11RenderTargetView* m_bloomRtv[kBloomMips] = {};
+    ID3D11ShaderResourceView* m_bloomSrv[kBloomMips] = {};
+    uint32_t                m_bloomW[kBloomMips] = {};
+    uint32_t                m_bloomH[kBloomMips] = {};
+    ID3D11PixelShader*      m_bloomDownPs    = nullptr;
+    ID3D11PixelShader*      m_bloomUpPs      = nullptr;
+    ID3D11PixelShader*      m_compositePs    = nullptr;
+    ID3D11BlendState*       m_bloomAddBlend  = nullptr;
     ID3D11VertexShader*     m_resolveVs    = nullptr;
     ID3D11PixelShader*      m_resolvePs    = nullptr;
     ID3D11Buffer*           m_resolveCb    = nullptr;
