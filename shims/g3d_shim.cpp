@@ -582,13 +582,14 @@ const char* kCleanRoomHlsl2 = R"(
         }
     }
     float sunFactor = lerp(0.14f, 1.08f, dayFactor);
-    float shadowFactor = (waterMask < 0.999f && texFlags.w < 0.5f && terrainRect.w >= -0.5f)
+    bool isBacklitGauge = (texFlags.z < -0.5f);
+    float shadowFactor = (!isBacklitGauge && waterMask < 0.999f && texFlags.w < 0.5f && terrainRect.w >= -0.5f)
         ? sampleCsmShadow(wPos, viewDist)
         : 1.0f;
     float ambientTerm = lerp(0.14f, 0.52f, dayFactor);
-    float litShade = ambientTerm + (sunFactor - ambientTerm) * lerp(1.0f, shadowFactor, dayFactor);
+    float litShade = isBacklitGauge ? 1.0f : (ambientTerm + (sunFactor - ambientTerm) * lerp(1.0f, shadowFactor, dayFactor));
     float4 litCol = float4(input.col.rgb * texCol.rgb * litShade, input.col.a * texCol.a);
-    if (texFlags.w < 0.5f && waterMask < 0.999f) {
+    if (!isBacklitGauge && texFlags.w < 0.5f && waterMask < 0.999f) {
         litCol.rgb += texCol.rgb * evalDynLights(wPos) * (0.28f + 0.72f * nightFactor);
     }
     if (texFlags.z > 0.5f) {
@@ -766,16 +767,21 @@ const char* kCleanRoomHlsl2 = R"(
     }
     // Authentic FSX FuncLibrary.fxh FogPS exponential atmospheric scattering (1:1 port),
     // combined with the 43.5..67.5 km camera-centered horizon dissolve (no stepping or seams).
-    float3 fragViewDir = normalize(wPos - camPos.xyz);
-    float mieGlow = pow(saturate(dot(fragViewDir, sun)), 6.0f) * dayFactor * (0.35f + 0.65f * duskFactor);
-    float3 scatterFog = fogColor.rgb + lerp(float3(1.0f, 0.58f, 0.26f), float3(1.0f, 0.92f, 0.78f), saturate(sun.y * 2.0f)) * mieGlow * 0.42f;
-    float altHazeScale = 1.0f - saturate((wPos.y - 600.0f) / 3800.0f) * 0.35f;
-    float fogDensity = (1.0f / max(sunDir.w, 1000.0f)) * altHazeScale;
-    float fogCoeff = saturate(exp(-viewDist * fogDensity)); // FSX: 1.0 / pow(E, dist * density)
-    float camHorizDist = length(wPos.xz - camPos.xz);
-    float tEdge = smoothstep(43500.0f, 67500.0f, camHorizDist);
-    float finalFog = max(1.0f - fogCoeff, tEdge * tEdge);
-    float3 outRgb = lerp(litCol.rgb, scatterFog, finalFog);
+    // Skip atmospheric fog and horizon dissolve on camera-relative Virtual Cockpit geometry
+    // (wPos is local ~0,0,0 while camPos is world-space, which otherwise washes out the cockpit!)
+    float3 outRgb = litCol.rgb;
+    if (texFlags.y >= -0.5f && fogColor.w < 1e8f) {
+        float3 fragViewDir = normalize(wPos - camPos.xyz);
+        float mieGlow = pow(saturate(dot(fragViewDir, sun)), 6.0f) * dayFactor * (0.35f + 0.65f * duskFactor);
+        float3 scatterFog = fogColor.rgb + lerp(float3(1.0f, 0.58f, 0.26f), float3(1.0f, 0.92f, 0.78f), saturate(sun.y * 2.0f)) * mieGlow * 0.42f;
+        float altHazeScale = 1.0f - saturate((wPos.y - 600.0f) / 3800.0f) * 0.35f;
+        float fogDensity = (1.0f / max(sunDir.w, 1000.0f)) * altHazeScale;
+        float fogCoeff = saturate(exp(-viewDist * fogDensity)); // FSX: 1.0 / pow(E, dist * density)
+        float camHorizDist = length(wPos.xz - camPos.xz);
+        float tEdge = smoothstep(43500.0f, 67500.0f, camHorizDist);
+        float finalFog = max(1.0f - fogCoeff, tEdge * tEdge);
+        outRgb = lerp(litCol.rgb, scatterFog, finalFog);
+    }
     // Soft Reinhard-style highlight roll-off above 0.85 to prevent harsh clipping
     float maxC = max(outRgb.r, max(outRgb.g, outRgb.b));
     if (maxC > 0.88f) {
@@ -9818,8 +9824,12 @@ int __cdecl G3D_RenderFrame(void) {
                     XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(nm * mdlRotOnly * viewVc * projVc));
                     XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(nm * mdlRotOnly));
                     fc.fogColor.w = 1e9f;
-                    // texFlags.y = -1.0f disables terrain waterMask shader on VC glass & blue gauges
-                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, -1.0f, 0.0f, 0.0f);
+                    // texFlags.y = -1.0f disables terrain waterMask & fog on VC geometry;
+                    // texFlags.z = -1.0f marks backlit VC gauge screens (PFD/ND/EICAS) immune to shadows & dimming.
+                    bool isVcGauge = (b.srv != nullptr) &&
+                                     (b.srv == g_vcSrv1 || b.srv == g_vcSrv2 || b.srv == g_vcSrv3 ||
+                                      b.srv == g_vcSrv4 || b.srv == g_vcB737Srv);
+                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, -1.0f, isVcGauge ? -1.0f : 0.0f, 0.0f);
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                     if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
                     g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);

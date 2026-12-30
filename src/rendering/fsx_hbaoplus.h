@@ -121,8 +121,12 @@ private:
         if (!m_enabled || !m_available || !m_ctx || !ctx || !depthSrv || !targetRtv || !projRowMajor16) {
             return false;
         }
-        // Build a standard positive-forward LH projection view for HBAO+ depth linearization
-        // (note: HBAO+ expects standard [0..1] depth range; Reverse-Z uses DepthClampMode edge).
+        // Skip legacy HBAO+ inside the Virtual Cockpit: GFSDK_SSAO_D3D11 v3.x predates
+        // Reverse-Z infinite projection (zNear=0.05) and swims badly during head-look.
+        // The camera-relative 1024x1024 VC shadow frustum handles cockpit depth cleanly.
+        if (isCockpit) {
+            return false;
+        }
         GFSDK_SSAO_InputData_D3D11 input{};
         input.DepthData.DepthTextureType = GFSDK_SSAO_HARDWARE_DEPTHS;
         input.DepthData.pFullResDepthTextureSRV = depthSrv;
@@ -132,9 +136,9 @@ private:
 
         GFSDK_SSAO_Parameters params{};
         params.DepthClampMode = GFSDK_SSAO_CLAMP_TO_EDGE;
-        params.Radius = isCockpit ? 0.45f : 2.2f;
-        params.Bias = isCockpit ? 0.08f : 0.14f;
-        params.PowerExponent = isCockpit ? 1.4f : 1.7f;
+        params.Radius = 1.8f;
+        params.Bias = 0.16f;
+        params.PowerExponent = 1.4f;
         params.SmallScaleAO = 1.0f;
         params.LargeScaleAO = 1.0f;
         params.Blur.Enable = true;
