@@ -1218,6 +1218,133 @@ ID3D11RenderTargetView*   g_vcRtv4 = nullptr;
 ID3D11ShaderResourceView* g_vcSrv4 = nullptr;
 ID3D11RenderTargetView*   g_vcB737Rtv = nullptr;
 ID3D11ShaderResourceView* g_vcB737Srv = nullptr;
+
+// Dedicated 256x256 live FMS/CDU screen texture projected onto the two dummy B737 CDU faces
+ID3D11Texture2D*          g_vcFmcTex = nullptr;
+ID3D11ShaderResourceView* g_vcFmcSrv = nullptr;
+ID3D11Buffer*             g_vcFmcVb  = nullptr;
+bool                      g_vcFmcQuadsBuilt = false;
+bool                      g_vcFmcDirty      = true;
+struct FmcDisplayState {
+    char   origin[8]    = "LGAV";
+    char   dest[8]      = "LGZA";
+    char   activeLeg[12]= "---";
+    int    cruiseAltFt  = 24000;
+    int    lnavOn       = 0;
+    int    vnavOn       = 0;
+    double distNm       = 0.0;
+} g_fmcState;
+
+void update_vc_fmc_texture() {
+    if (!g_dev || !g_ctx) return;
+    if (!g_vcFmcTex || !g_vcFmcSrv) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = 256; td.Height = 256; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &g_vcFmcTex))) return;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = td.Format;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        if (FAILED(g_dev->CreateShaderResourceView(g_vcFmcTex, &sd, &g_vcFmcSrv))) return;
+    }
+    if (!g_vcFmcDirty) return;
+    g_vcFmcDirty = false;
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = 256;
+    bmi.bmiHeader.biHeight = -256; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC memDc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(memDc);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+    RECT full = {0, 0, 256, 256};
+    HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
+    FillRect(memDc, &full, bg);
+    DeleteObject(bg);
+    SetBkMode(memDc, TRANSPARENT);
+
+    HFONT fTitle = CreateFontA(22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
+    HFONT fLbl   = CreateFontA(15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
+    HFONT fData  = CreateFontA(22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
+    HGDIOBJ oldF = SelectObject(memDc, fTitle);
+
+    SetTextColor(memDc, RGB(235, 240, 245));
+    TextOutA(memDc, 14, 10, "ACT RTE", 7);
+    SetTextColor(memDc, RGB(105, 220, 250));
+    TextOutA(memDc, 160, 14, "OPENFSX", 7);
+
+    char buf[64];
+    SelectObject(memDc, fLbl);
+    SetTextColor(memDc, RGB(105, 220, 250));
+    TextOutA(memDc, 14, 48, "ORIGIN / DEST", 13);
+    SelectObject(memDc, fData);
+    SetTextColor(memDc, RGB(255, 255, 255));
+    std::snprintf(buf, sizeof(buf), "%s -> %s", g_fmcState.origin, g_fmcState.dest);
+    TextOutA(memDc, 14, 66, buf, static_cast<int>(strlen(buf)));
+
+    SelectObject(memDc, fLbl);
+    SetTextColor(memDc, RGB(105, 220, 250));
+    TextOutA(memDc, 14, 106, "ACTIVE LEG", 10);
+    SelectObject(memDc, fData);
+    SetTextColor(memDc, RGB(255, 100, 255));
+    std::snprintf(buf, sizeof(buf), "%s", g_fmcState.activeLeg[0] ? g_fmcState.activeLeg : "---");
+    TextOutA(memDc, 14, 124, buf, static_cast<int>(strlen(buf)));
+    SetTextColor(memDc, RGB(255, 255, 255));
+    std::snprintf(buf, sizeof(buf), "%.1fNM", g_fmcState.distNm);
+    TextOutA(memDc, 140, 124, buf, static_cast<int>(strlen(buf)));
+
+    SelectObject(memDc, fLbl);
+    SetTextColor(memDc, RGB(105, 220, 250));
+    TextOutA(memDc, 14, 164, "CRZ ALT", 7);
+    SelectObject(memDc, fData);
+    SetTextColor(memDc, RGB(90, 255, 120));
+    std::snprintf(buf, sizeof(buf), "FL%03d", g_fmcState.cruiseAltFt / 100);
+    TextOutA(memDc, 14, 182, buf, static_cast<int>(strlen(buf)));
+
+    // LNAV / VNAV bottom annunciators
+    SelectObject(memDc, fData);
+    SetTextColor(memDc, g_fmcState.lnavOn ? RGB(80, 255, 115) : RGB(80, 90, 100));
+    TextOutA(memDc, 18, 222, "LNAV", 4);
+    SetTextColor(memDc, g_fmcState.vnavOn ? RGB(80, 255, 115) : RGB(80, 90, 100));
+    TextOutA(memDc, 166, 222, "VNAV", 4);
+
+    // Subtle divider line
+    HPEN p = CreatePen(PS_SOLID, 1, RGB(60, 75, 92));
+    HGDIOBJ oldP = SelectObject(memDc, p);
+    MoveToEx(memDc, 12, 216, nullptr); LineTo(memDc, 244, 216);
+    SelectObject(memDc, oldP); DeleteObject(p);
+    SelectObject(memDc, oldF);
+    DeleteObject(fTitle); DeleteObject(fLbl); DeleteObject(fData);
+
+    GdiFlush();
+    // Convert luminance to alpha so the dark background is completely transparent on the 3D CDU glass
+    uint8_t* px = static_cast<uint8_t*>(bits);
+    for (int i = 0; i < 256 * 256; ++i) {
+        const uint8_t b = px[i * 4 + 0];
+        const uint8_t g = px[i * 4 + 1];
+        const uint8_t r = px[i * 4 + 2];
+        const int peak = (r > g ? (r > b ? r : b) : (g > b ? g : b));
+        px[i * 4 + 3] = (peak <= 8) ? 0 : static_cast<uint8_t>(peak < 180 ? (peak * 255 / 180) : 255);
+    }
+    g_ctx->UpdateSubresource(g_vcFmcTex, 0, nullptr, bits, 256 * 4, 0);
+
+    SelectObject(memDc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(memDc);
+}
 ID3D11ShaderResourceView* g_kaDecalsSrv = nullptr;
 struct B737CabTexSet {
     bool loaded = false;
@@ -2710,6 +2837,10 @@ void __cdecl G3D_Deinit(void) {
     if (g_vc2dPs)        { g_vc2dPs->Release();        g_vc2dPs = nullptr; }
     if (g_vc2dVs)        { g_vc2dVs->Release();        g_vc2dVs = nullptr; }
     if (g_kaDecalsSrv)   { g_kaDecalsSrv->Release();   g_kaDecalsSrv = nullptr; }
+    if (g_vcFmcVb)       { g_vcFmcVb->Release();       g_vcFmcVb = nullptr; }
+    if (g_vcFmcSrv)      { g_vcFmcSrv->Release();      g_vcFmcSrv = nullptr; }
+    if (g_vcFmcTex)      { g_vcFmcTex->Release();      g_vcFmcTex = nullptr; }
+    g_vcFmcQuadsBuilt = false;
     if (g_vcB737Srv)     { g_vcB737Srv->Release();     g_vcB737Srv = nullptr; }
     if (g_vcB737Rtv)     { g_vcB737Rtv->Release();     g_vcB737Rtv = nullptr; }
     if (g_vcSrv4)        { g_vcSrv4->Release();        g_vcSrv4 = nullptr; }
@@ -7781,6 +7912,86 @@ int __cdecl G3D_RaycastCockpit(int mouseX, int mouseY, int winW, int winH,
             }
         }
     }
+    if (bestAction == 0 && g_vcKind == VC_KIND_B737 && g_vcB737Srv != nullptr) {
+        // Locate the lower EICAS screen center in VC-local space from $737_1 UV [0.68..0.95, 0.52..0.79]
+        float minEicasY = 1e9f;
+        float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+        bool foundEicas = false;
+        for (const auto& b : g_vcBatches) {
+            if (b.vis == VIS_HIDDEN || b.srv != g_vcB737Srv) continue;
+            XMMATRIX nodeM = (b.nodeIdx < g_vcNodeMats.size()) ? g_vcNodeMats[b.nodeIdx] : XMMatrixIdentity();
+            for (UINT ii = 0; ii + 2 < b.indexCount; ii += 3) {
+                uint32_t i0 = g_vcCpuIndices[b.startIndex + ii + 0];
+                uint32_t i1 = g_vcCpuIndices[b.startIndex + ii + 1];
+                uint32_t i2 = g_vcCpuIndices[b.startIndex + ii + 2];
+                if (i0 >= g_vcCpuVerts.size() || i1 >= g_vcCpuVerts.size() || i2 >= g_vcCpuVerts.size()) continue;
+                const auto& v0 = g_vcCpuVerts[i0];
+                const auto& v1 = g_vcCpuVerts[i1];
+                const auto& v2 = g_vcCpuVerts[i2];
+                float cu = (v0.u + v1.u + v2.u) / 3.0f;
+                float cv = (v0.v + v1.v + v2.v) / 3.0f;
+                if (cu >= 0.68f && cu <= 0.95f && cv >= 0.52f && cv <= 0.79f) {
+                    XMVECTOR p0 = XMVector3TransformCoord(XMVectorSet(v0.x, v0.y, v0.z, 1.0f), nodeM);
+                    XMVECTOR p1 = XMVector3TransformCoord(XMVectorSet(v1.x, v1.y, v1.z, 1.0f), nodeM);
+                    XMVECTOR p2 = XMVector3TransformCoord(XMVectorSet(v2.x, v2.y, v2.z, 1.0f), nodeM);
+                    XMVECTOR cPt = (p0 + p1 + p2) * (1.0f / 3.0f);
+                    float cy = XMVectorGetY(cPt);
+                    if (cy < minEicasY) {
+                        minEicasY = cy;
+                        ex = XMVectorGetX(cPt);
+                        ey = cy;
+                        ez = XMVectorGetZ(cPt);
+                        foundEicas = true;
+                    }
+                }
+            }
+        }
+        if (foundEicas) {
+            // Check ray intersection against the two dummy CDU units flanking the lower EICAS
+            for (const auto& b : g_vcBatches) {
+                if (b.vis == VIS_HIDDEN || b.srv == g_vcB737Srv) continue;
+                XMMATRIX nodeM = (b.nodeIdx < g_vcNodeMats.size()) ? g_vcNodeMats[b.nodeIdx] : XMMatrixIdentity();
+                for (UINT ii = 0; ii + 2 < b.indexCount; ii += 3) {
+                    uint32_t i0 = g_vcCpuIndices[b.startIndex + ii + 0];
+                    uint32_t i1 = g_vcCpuIndices[b.startIndex + ii + 1];
+                    uint32_t i2 = g_vcCpuIndices[b.startIndex + ii + 2];
+                    if (i0 >= g_vcCpuVerts.size() || i1 >= g_vcCpuVerts.size() || i2 >= g_vcCpuVerts.size()) continue;
+                    const auto& v0 = g_vcCpuVerts[i0];
+                    const auto& v1 = g_vcCpuVerts[i1];
+                    const auto& v2 = g_vcCpuVerts[i2];
+                    XMVECTOR a = XMVector3TransformCoord(XMVectorSet(v0.x, v0.y, v0.z, 1.0f), nodeM);
+                    XMVECTOR bPt = XMVector3TransformCoord(XMVectorSet(v1.x, v1.y, v1.z, 1.0f), nodeM);
+                    XMVECTOR c = XMVector3TransformCoord(XMVectorSet(v2.x, v2.y, v2.z, 1.0f), nodeM);
+                    XMVECTOR e1 = bPt - a, e2 = c - a;
+                    XMVECTOR pvec = XMVector3Cross(rayDir, e2);
+                    float det = XMVectorGetX(XMVector3Dot(e1, pvec));
+                    if (fabsf(det) < 1e-6f) continue;
+                    float invDet = 1.0f / det;
+                    XMVECTOR tvec = pNear - a;
+                    float uBary = XMVectorGetX(XMVector3Dot(tvec, pvec)) * invDet;
+                    if (uBary < 0.0f || uBary > 1.0f) continue;
+                    XMVECTOR qvec = XMVector3Cross(tvec, e1);
+                    float vBary = XMVectorGetX(XMVector3Dot(rayDir, qvec)) * invDet;
+                    if (vBary < 0.0f || uBary + vBary > 1.0f) continue;
+                    float tHit = XMVectorGetX(XMVector3Dot(e2, qvec)) * invDet;
+                    if (tHit > 0.02f && tHit < bestT) {
+                        XMVECTOR hitPt = pNear + rayDir * tHit;
+                        float dx = XMVectorGetX(hitPt) - ex;
+                        float dy = XMVectorGetY(hitPt) - ey;
+                        float dz = XMVectorGetZ(hitPt) - ez;
+                        const bool inLeftCdu  = (dx >= -0.34f && dx <= -0.07f && dy >= -0.15f && dy <= 0.17f && fabsf(dz) <= 0.18f);
+                        const bool inRightCdu = (dx >=  0.07f && dx <=  0.34f && dy >= -0.15f && dy <= 0.17f && fabsf(dz) <= 0.18f);
+                        if (inLeftCdu || inRightCdu) {
+                            bestT = tHit;
+                            bestAction = 116; // B737-800 FMC / MCDU dummy clickspot
+                            bestU = inRightCdu ? 1.0f : 0.0f;
+                            bestV = 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (bestAction == 0) return -1;
     if (outAction) *outAction = bestAction;
     if (outU) *outU = bestU;
@@ -9840,6 +10051,127 @@ int __cdecl G3D_RenderFrame(void) {
                     if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
                 }
             }
+            // Project live 256x256 FMS display texture (g_vcFmcSrv) onto two oriented 3D quads
+            // ~2.5 mm in front of the left and right dummy B737-800 CDU screen faces.
+            if (g_vcKind == VC_KIND_B737 && g_vcB737Srv != nullptr) {
+                if (!g_vcFmcQuadsBuilt) {
+                    g_vcFmcQuadsBuilt = true;
+                    XMVECTOR eCenter = XMVectorZero();
+                    XMVECTOR eNormal = XMVectorSet(0.0f, 0.35f, -0.93f, 0.0f);
+                    bool found = false;
+                    // Collect lower EICAS triangles (separated from upper EICAS by Y midpoint)
+                    struct TriInfo { XMVECTOR c; XMVECTOR n; };
+                    std::vector<TriInfo> eTris;
+                    float ySumAll = 0.0f;
+                    for (const auto& b : g_vcBatches) {
+                        if (b.vis == VIS_HIDDEN || b.srv != g_vcB737Srv) continue;
+                        XMMATRIX nm = (b.nodeIdx < g_vcNodeMats.size()) ? g_vcNodeMats[b.nodeIdx] : XMMatrixIdentity();
+                        for (UINT ii = 0; ii + 2 < b.indexCount; ii += 3) {
+                            uint32_t i0 = g_vcCpuIndices[b.startIndex + ii + 0];
+                            uint32_t i1 = g_vcCpuIndices[b.startIndex + ii + 1];
+                            uint32_t i2 = g_vcCpuIndices[b.startIndex + ii + 2];
+                            if (i0 >= g_vcCpuVerts.size() || i1 >= g_vcCpuVerts.size() || i2 >= g_vcCpuVerts.size()) continue;
+                            const auto& v0 = g_vcCpuVerts[i0];
+                            const auto& v1 = g_vcCpuVerts[i1];
+                            const auto& v2 = g_vcCpuVerts[i2];
+                            float cu = (v0.u + v1.u + v2.u) / 3.0f;
+                            float cv = (v0.v + v1.v + v2.v) / 3.0f;
+                            if (cu >= 0.68f && cu <= 0.95f && cv >= 0.52f && cv <= 0.79f) {
+                                XMVECTOR p0 = XMVector3TransformCoord(XMVectorSet(v0.x, v0.y, v0.z, 1.0f), nm);
+                                XMVECTOR p1 = XMVector3TransformCoord(XMVectorSet(v1.x, v1.y, v1.z, 1.0f), nm);
+                                XMVECTOR p2 = XMVector3TransformCoord(XMVectorSet(v2.x, v2.y, v2.z, 1.0f), nm);
+                                XMVECTOR cPt = (p0 + p1 + p2) * (1.0f / 3.0f);
+                                XMVECTOR nrm = XMVector3Normalize(XMVector3Cross(p1 - p0, p2 - p0));
+                                if (XMVectorGetZ(nrm) > 0.0f) nrm = -nrm; // face pilot (-Z)
+                                eTris.push_back({cPt, nrm});
+                                ySumAll += XMVectorGetY(cPt);
+                            }
+                        }
+                    }
+                    if (!eTris.empty()) {
+                        const float yMid = ySumAll / static_cast<float>(eTris.size());
+                        XMVECTOR cSum = XMVectorZero(), nSum = XMVectorZero();
+                        int cnt = 0;
+                        for (const auto& t : eTris) {
+                            if (XMVectorGetY(t.c) <= yMid + 0.01f) {
+                                cSum += t.c;
+                                nSum += t.n;
+                                ++cnt;
+                            }
+                        }
+                        if (cnt > 0) {
+                            eCenter = cSum * (1.0f / static_cast<float>(cnt));
+                            eNormal = XMVector3Normalize(nSum);
+                            found = true;
+                        }
+                    }
+                    if (found && g_dev) {
+                        XMVECTOR rightV = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+                        XMVECTOR upV    = XMVector3Normalize(XMVector3Cross(eNormal, rightV));
+                        if (XMVectorGetY(upV) < 0.0f) upV = -upV;
+                        const float hw = 0.044f, hh = 0.039f;
+                        const float offsets[2] = {-0.172f, +0.172f};
+                        VertexPosColor qv[24]; // Double-sided (front + back) so culling never hides it
+                        int vi = 0;
+                        for (int qi = 0; qi < 2; ++qi) {
+                            XMVECTOR ctr = eCenter + rightV * offsets[qi] + upV * 0.056f + eNormal * 0.009f;
+                            XMVECTOR bl = ctr - rightV * hw - upV * hh;
+                            XMVECTOR br = ctr + rightV * hw - upV * hh;
+                            XMVECTOR tl = ctr - rightV * hw + upV * hh;
+                            XMVECTOR tr = ctr + rightV * hw + upV * hh;
+                            auto setV = [&](VertexPosColor& v, XMVECTOR p, float u, float tv) {
+                                v = {};
+                                v.x = XMVectorGetX(p); v.y = XMVectorGetY(p); v.z = XMVectorGetZ(p);
+                                v.u = u; v.v = tv;
+                                v.r = 1.0f; v.g = 1.0f; v.b = 1.0f; v.a = 1.0f;
+                            };
+                            // Front winding
+                            setV(qv[vi++], bl, 0.0f, 1.0f);
+                            setV(qv[vi++], tl, 0.0f, 0.0f);
+                            setV(qv[vi++], tr, 1.0f, 0.0f);
+                            setV(qv[vi++], bl, 0.0f, 1.0f);
+                            setV(qv[vi++], tr, 1.0f, 0.0f);
+                            setV(qv[vi++], br, 1.0f, 1.0f);
+                            // Back winding
+                            setV(qv[vi++], bl, 0.0f, 1.0f);
+                            setV(qv[vi++], tr, 1.0f, 0.0f);
+                            setV(qv[vi++], tl, 0.0f, 0.0f);
+                            setV(qv[vi++], bl, 0.0f, 1.0f);
+                            setV(qv[vi++], br, 1.0f, 1.0f);
+                            setV(qv[vi++], tr, 1.0f, 0.0f);
+                        }
+                        D3D11_BUFFER_DESC bd = {};
+                        bd.ByteWidth = sizeof(qv);
+                        bd.Usage = D3D11_USAGE_DEFAULT;
+                        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                        D3D11_SUBRESOURCE_DATA sd = {}; sd.pSysMem = qv;
+                        g_dev->CreateBuffer(&bd, &sd, &g_vcFmcVb);
+                    }
+                    {
+                        char msg[160];
+                        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                                    "[FMC-3D] found=%d eCenter=(%.3f,%.3f,%.3f) eNormal=(%.3f,%.3f,%.3f) vb=%p\n",
+                                    found ? 1 : 0,
+                                    XMVectorGetX(eCenter), XMVectorGetY(eCenter), XMVectorGetZ(eCenter),
+                                    XMVectorGetX(eNormal), XMVectorGetY(eNormal), XMVectorGetZ(eNormal),
+                                    g_vcFmcVb);
+                        OutputDebugStringA(msg);
+                    }
+                }
+                update_vc_fmc_texture();
+                if (g_vcFmcVb && g_vcFmcSrv) {
+                    XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlRotOnly * viewVc * projVc));
+                    XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(mdlRotOnly));
+                    fc.fogColor.w = 1e9f;
+                    fc.texFlags = XMFLOAT4(1.0f, -1.0f, -1.0f, 0.0f); // backlit unshadowed CRT
+                    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                    if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                    g_ctx->IASetVertexBuffers(0, 1, &g_vcFmcVb, &stride, &offset);
+                    g_ctx->PSSetShaderResources(0, 1, &g_vcFmcSrv);
+                    g_ctx->Draw(24, 0);
+                    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                }
+            }
         }
         ++g_bucketDraws[BUCKET_OPAQUE];
     }
@@ -9857,6 +10189,19 @@ int __cdecl G3D_RenderFrame(void) {
     }
 
     return 0;
+}
+
+void __cdecl G3D_SetFmcDisplay(const char* origin, const char* dest,
+                               const char* activeLeg, int cruiseAltFt,
+                               int lnavOn, int vnavOn, double distNm) {
+    _snprintf_s(g_fmcState.origin, sizeof(g_fmcState.origin), _TRUNCATE, "%s", origin ? origin : "----");
+    _snprintf_s(g_fmcState.dest, sizeof(g_fmcState.dest), _TRUNCATE, "%s", dest ? dest : "----");
+    _snprintf_s(g_fmcState.activeLeg, sizeof(g_fmcState.activeLeg), _TRUNCATE, "%s", activeLeg ? activeLeg : "---");
+    g_fmcState.cruiseAltFt = cruiseAltFt;
+    g_fmcState.lnavOn = lnavOn ? 1 : 0;
+    g_fmcState.vnavOn = vnavOn ? 1 : 0;
+    g_fmcState.distNm = distNm;
+    g_vcFmcDirty = true;
 }
 
 uint32_t __cdecl G3D_GetRenderQueueCount(void) {

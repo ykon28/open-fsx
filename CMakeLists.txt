@@ -100,7 +100,7 @@ add_library(sound SHARED
     shims/sound_shim.def
 )
 set_target_properties(sound PROPERTIES PREFIX "" OUTPUT_NAME "sound")
-target_link_libraries(sound PRIVATE winmm)
+target_link_libraries(sound PRIVATE winmm ole32)
 
 add_library(simprop SHARED
     shims/simprop_shim.cpp
@@ -451,3 +451,27 @@ add_executable(afds_test
 )
 target_link_libraries(afds_test PRIVATE afds_core)
 add_test(NAME afds_test COMMAND afds_test)
+
+# ---------------------------------------------------------------------------
+# 64-bit Native Navigation Database, Flight Planner, fs9gps & ATC modules
+# ---------------------------------------------------------------------------
+add_library(nav_core STATIC
+    src/systems/nav/NavDatabase.cpp
+    src/systems/nav/McduWindow.cpp
+)
+target_include_directories(nav_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/systems/nav")
+target_link_libraries(nav_core PUBLIC gdiplus user32 gdi32)
+
+add_library(atc_core STATIC
+    src/systems/atc/ATCController.cpp
+)
+target_include_directories(atc_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/systems/atc")
+target_link_libraries(atc_core PUBLIC nav_core)
+
+target_link_libraries(fsx_host_stub PRIVATE nav_core atc_core)
+
+add_executable(nav_atc_test
+    tests/nav_atc_test.cpp
+)
+target_link_libraries(nav_atc_test PRIVATE nav_core atc_core afds_core)
+add_test(NAME nav_atc_test COMMAND nav_atc_test)

@@ -40,3 +40,4 @@ EXPORTS
     G3D_SetAutopilotExtra               @37  NONAME
     G3D_SetDynamicLighting              @38  NONAME
     G3D_SetTreeShadows                  @39  NONAME
+    G3D_SetFmcDisplay                   @40  NONAME

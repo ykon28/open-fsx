@@ -2,6 +2,7 @@
 // default FSX B737-800 MCP hardware inventory.
 #pragma once
 
+#include "AutopilotProfiles.hpp"
 #include "FlightPID.hpp"
 #include "MCPState.hpp"
 
@@ -53,6 +54,20 @@ public:
     bool isAppArmed() const { return m_appArmed; }
     bool isDisengageWarningActive() const { return m_disengageWarning; }
     void setDefaultBankLimitDeg(double deg) { m_defaultBankLimitDeg = deg; }
+    void setProfile(AircraftAPType type);
+    const AutopilotProfile& profile() const { return m_profile; }
+
+    // Inject live FMS/fs9gps LNAV/VNAV guidance targets into the AFDS
+    struct RouteGuidance {
+        bool   hasActiveLeg    = false;
+        double desiredTrackDeg = 0.0;
+        double xteNm           = 0.0;
+        int    targetAltFt     = 0;
+        int    targetVsFpm     = 0;
+        int    targetSpeedKts  = 0;
+        bool   handOffToApp    = false;
+    };
+    void applyRouteGuidance(const RouteGuidance& g);
 
     // Internal test access
     const FlightPID& pid() const { return m_pid; }
@@ -63,9 +78,11 @@ private:
     static double iasToMach(double iasKts, double altFt);
     static double machToIas(double mach, double altFt);
 
-    MCPState  m_mcp;
-    FMAState  m_fma;
-    FlightPID m_pid;
+    MCPState         m_mcp;
+    FMAState         m_fma;
+    FlightPID        m_pid;
+    AutopilotProfile m_profile;
+    RouteGuidance    m_routeGuidance;
 
     bool   m_cmdEngaged        = false;
     bool   m_appArmed          = false;

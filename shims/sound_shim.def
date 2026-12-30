@@ -11,3 +11,4 @@ EXPORTS
     Sound_LoadAircraftSoundSet          @9   NONAME
     Sound_UpdateSpatialSources          @10  NONAME
     Sound_SetEnvState                   @11  NONAME
+    Sound_SpeakAtc                      @12  NONAME

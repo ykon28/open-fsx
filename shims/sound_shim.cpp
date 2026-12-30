@@ -1,8 +1,11 @@
 // Clean-room sound.dll implementation (real FSX C172 WAV mixer + waveOut fallback)
 #include <windows.h>
 #include <mmsystem.h>
+#include <sapi.h>
 #include <ctype.h>
 #include <math.h>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +41,40 @@ volatile LONG g_engineRunning = 1;
 volatile LONG g_audioStop = 0;
 HANDLE g_audioThread = nullptr;
 std::mutex g_soundMutex;
+
+// Asynchronous SAPI TTS radio voice worker
+HANDLE g_ttsThread = nullptr;
+std::mutex g_ttsMutex;
+std::condition_variable g_ttsCv;
+std::deque<std::wstring> g_ttsQueue;
+bool g_ttsStop = false;
+
+DWORD WINAPI atc_tts_thread(LPVOID) {
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    ISpVoice* pVoice = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice,
+                                  reinterpret_cast<void**>(&pVoice));
+    if (SUCCEEDED(hr) && pVoice) {
+        pVoice->SetVolume(85);
+        pVoice->SetRate(1); // Slightly brisk ATC radio cadence
+    }
+    while (true) {
+        std::wstring msg;
+        {
+            std::unique_lock<std::mutex> lk(g_ttsMutex);
+            g_ttsCv.wait(lk, [] { return g_ttsStop || !g_ttsQueue.empty(); });
+            if (g_ttsStop) break;
+            msg = std::move(g_ttsQueue.front());
+            g_ttsQueue.pop_front();
+        }
+        if (pVoice && !g_muted && !g_noAudioDevice && !msg.empty()) {
+            pVoice->Speak(msg.c_str(), SPF_IS_NOT_XML | SPF_PURGEBEFORESPEAK, nullptr);
+        }
+    }
+    if (pVoice) pVoice->Release();
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+    return 0;
+}
 
 struct SoundLayer {
     std::vector<int16_t> wav;
@@ -630,6 +667,17 @@ void __cdecl Sound_Deinit(void) {
         CloseHandle(g_audioThread);
         g_audioThread = nullptr;
     }
+    {
+        std::lock_guard<std::mutex> lk(g_ttsMutex);
+        g_ttsStop = true;
+        g_ttsQueue.clear();
+    }
+    g_ttsCv.notify_all();
+    if (g_ttsThread) {
+        WaitForSingleObject(g_ttsThread, 1500);
+        CloseHandle(g_ttsThread);
+        g_ttsThread = nullptr;
+    }
     g_soundInitialized = false;
     g_noAudioDevice = false;
 }
@@ -691,6 +739,26 @@ void __cdecl Sound_SetEnvState(double iasKts, int onGround, int gearMoving, int 
     InterlockedExchange(&g_interiorView, isInteriorView ? 1 : 0);
     InterlockedExchange(&g_starterOn, starterOn ? 1 : 0);
     InterlockedExchange(&g_engineRunning, engineRunning ? 1 : 0);
+}
+
+int __cdecl Sound_SpeakAtc(const char* text, double /*freqMhz*/) {
+    if (!g_soundInitialized || !text || !text[0] || g_muted || g_noAudioDevice) return 0;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+    if (n <= 1) return 0;
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, &w[0], n);
+    {
+        std::lock_guard<std::mutex> lk(g_ttsMutex);
+        if (!g_ttsThread) {
+            g_ttsStop = false;
+            g_ttsThread = CreateThread(nullptr, 0, atc_tts_thread, nullptr, 0, nullptr);
+        }
+        // Keep queue fresh: replace older pending radio calls if flooded
+        if (g_ttsQueue.size() >= 3) g_ttsQueue.pop_front();
+        g_ttsQueue.push_back(std::move(w));
+    }
+    g_ttsCv.notify_one();
+    return 1;
 }
 
 } // extern "C"

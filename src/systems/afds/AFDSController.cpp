@@ -52,7 +52,35 @@ void AFDSController::setFlightDirector(bool on) {
     updateLightsAndDisplays();
 }
 
+void AFDSController::setProfile(AircraftAPType type) {
+    m_profile = makeAutopilotProfile(type);
+    m_defaultBankLimitDeg = m_profile.defaultBankLimitDeg;
+    if (!m_profile.hasAutothrottle) {
+        m_mcp.atArmSwitch = false;
+        m_fma.at_mode_active = ATMode::NONE;
+    }
+    if (!m_profile.hasFdSwitch) {
+        m_mcp.fdSwitch = true;
+    }
+    updateLightsAndDisplays();
+}
+
+void AFDSController::applyRouteGuidance(const RouteGuidance& g) {
+    m_routeGuidance = g;
+    if (g.handOffToApp) return;
+    if (m_fma.pitch_mode_active == PitchMode::VNAV && g.hasActiveLeg) {
+        if (g.targetAltFt > 0) {
+            m_heldAltitudeFt = static_cast<double>(g.targetAltFt);
+        }
+        if (g.targetSpeedKts > 0 && !m_mcp.machMode) {
+            m_mcp.iasTargetKt = clampd(static_cast<double>(g.targetSpeedKts),
+                                       m_profile.minIasKt, m_profile.maxIasKt);
+        }
+    }
+}
+
 void AFDSController::setAtArm(bool on) {
+    if (!m_profile.hasAutothrottle && on) return;
     m_mcp.atArmSwitch = on;
     if (!on) {
         // Interlock: turning A/T ARM OFF immediately disengages active A/T modes
@@ -156,11 +184,11 @@ void AFDSController::pressAltHld(double currentIndicatedAltFt) {
         const double diff = mcpAlt - currentIndicatedAltFt;
         if (diff > 200.0) {
             m_heldAltitudeFt = mcpAlt;
-            if (m_mcp.vsTargetFpm <= 0) m_mcp.vsTargetFpm = 2100;
+            if (m_mcp.vsTargetFpm <= 0) m_mcp.vsTargetFpm = static_cast<int>(m_profile.defaultClimbVsFpm);
             m_fma.pitch_mode_active = PitchMode::ALT_ACQ;
         } else if (diff < -200.0) {
             m_heldAltitudeFt = mcpAlt;
-            if (m_mcp.vsTargetFpm >= 0) m_mcp.vsTargetFpm = -2000;
+            if (m_mcp.vsTargetFpm >= 0) m_mcp.vsTargetFpm = -static_cast<int>(m_profile.defaultDescVsFpm);
             m_fma.pitch_mode_active = PitchMode::ALT_ACQ;
         } else {
             m_heldAltitudeFt = currentIndicatedAltFt;
@@ -194,8 +222,8 @@ bool AFDSController::pressCmd(const AFDSSimInputs& in) {
         disconnectAP();
         return true;
     }
-    // Block CMD engagement below 400 ft AGL during climbout
-    if (in.radioAltFt < 400.0) return false;
+    // Block CMD engagement below aircraft profile AGL floor during climbout
+    if (in.radioAltFt < m_profile.minCmdAgLFt) return false;
     // Reject CMD engagement outside yoke nullzone (|pitch| > 0.05 or |roll| > 0.05)
     if (std::fabs(in.yokePitch) > 0.05 || std::fabs(in.yokeRoll) > 0.05) return false;
 
@@ -329,7 +357,7 @@ AFDSOutputs AFDSController::update(const AFDSSimInputs& in, double currentThrott
     }
 
     // 1. Automatic CWS reversion when manual yoke exceeds breakout threshold (0.12)
-    if (m_cmdEngaged) {
+    if (m_cmdEngaged && m_profile.hasCws) {
         if (std::fabs(in.yokePitch) > 0.12) {
             if (!m_cwsPitch) {
                 m_cwsPitch = true;
@@ -369,7 +397,7 @@ AFDSOutputs AFDSController::update(const AFDSSimInputs& in, double currentThrott
 
     // 4. Single-CMD Autoland sequence (1500 ft self-test -> LAND 3 -> 50 ft FLARE -> 27 ft RETARD)
     const bool freqsMatch = std::fabs(in.nav1FreqMhz - in.nav2FreqMhz) < 0.01;
-    if (appBothActive && m_cmdEngaged && m_mcp.fdSwitch && in.nav1IsIls && freqsMatch) {
+    if (m_profile.hasAutoland && appBothActive && m_cmdEngaged && m_mcp.fdSwitch && in.nav1IsIls && freqsMatch) {
         if (!m_autolandArmed && in.radioAltFt <= 1500.0 && !in.onGround) {
             m_autolandArmed = true;
             m_autolandSelfTestSec = 0.0;
@@ -430,7 +458,11 @@ AFDSOutputs AFDSController::update(const AFDSSimInputs& in, double currentThrott
     }
     case RollMode::LNAV: {
         if (in.radioAltFt < 200.0) bankLimit = 8.0;
-        const double desired = in.gpsHasActiveLeg ? (in.gpsDesiredTrkDeg - in.gpsXteNm * 25.0) : in.headingDeg;
+        const bool   useInjected = m_routeGuidance.hasActiveLeg;
+        const double trk  = useInjected ? m_routeGuidance.desiredTrackDeg : in.gpsDesiredTrkDeg;
+        const double xte  = useInjected ? m_routeGuidance.xteNm : in.gpsXteNm;
+        const bool   hasLeg = useInjected || in.gpsHasActiveLeg;
+        const double desired = hasLeg ? (trk - xte * 25.0) : in.headingDeg;
         targetBankDeg = clampd(wrap180(desired - in.headingDeg) * 1.2, -bankLimit, bankLimit);
         break;
     }
@@ -459,6 +491,10 @@ AFDSOutputs AFDSController::update(const AFDSSimInputs& in, double currentThrott
         const double climbCap = hasUserVs ? static_cast<double>(std::abs(m_mcp.vsTargetFpm)) : 2100.0;
         const double descCap  = hasUserVs ? static_cast<double>(std::abs(m_mcp.vsTargetFpm)) : 2000.0;
         const double tgtVs    = clampd(altErr * 3.0, -descCap, climbCap);
+        elevatorCmd = m_pid.computePitchFromVs(tgtVs, in.vsFpm, in.pitchDeg, in.indicatedAltFt, dt, targetPitchDeg);
+    } else if (m_fma.pitch_mode_active == PitchMode::VNAV && m_routeGuidance.hasActiveLeg) {
+        const double tgtVs = clampd(static_cast<double>(m_routeGuidance.targetVsFpm),
+                                    m_profile.minVsFpm, m_profile.maxVsFpm);
         elevatorCmd = m_pid.computePitchFromVs(tgtVs, in.vsFpm, in.pitchDeg, in.indicatedAltFt, dt, targetPitchDeg);
     } else if (m_fma.pitch_mode_active == PitchMode::VS) {
         const double tgtVs = clampd(static_cast<double>(m_mcp.vsTargetFpm), -2500.0, 2500.0);
