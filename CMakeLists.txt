@@ -52,6 +52,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/include/sl.h")
     target_include_directories(g2d PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/include")
     target_compile_definitions(g2d PRIVATE OPENFSX_HAS_STREAMLINE=1)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/hbaoplus/include/GFSDK_SSAO.h")
+    target_include_directories(g2d PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/hbaoplus/include")
+    target_compile_definitions(g2d PRIVATE OPENFSX_HAS_HBAOPLUS=1)
+endif()
 
 add_library(g3d SHARED
     shims/g3d_shim.cpp

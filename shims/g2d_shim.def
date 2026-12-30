@@ -33,3 +33,4 @@ EXPORTS
     G2D_DrawRect2D                      @36  NONAME
     G2D_SetAntiAliasingMode             @37  NONAME
     G2D_SetCameraMatrices               @38  NONAME
+    G2D_SetHbaoEnabled                  @39  NONAME

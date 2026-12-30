@@ -230,9 +230,10 @@ float sampleCsmShadow(float3 wPos, float viewDist) {
         float2(-0.75f,  0.50f), float2( 0.00f,  0.85f), float2( 0.75f,  0.50f)
     };
     float lit = 0.0f;
+    float pcfSpread = (idx == 0u) ? 1.45f : 1.1f;
     [unroll]
     for (int i = 0; i < 9; ++i) {
-        lit += g_shadowCsm.SampleCmpLevelZero(g_shadowCmpSamp, float3(uv + kTap[i] * texel * 1.1f, (float)idx), pr.z - bias);
+        lit += g_shadowCsm.SampleCmpLevelZero(g_shadowCmpSamp, float3(uv + kTap[i] * texel * pcfSpread, (float)idx), pr.z - bias);
     }
     lit /= 9.0f;
     // Smooth fade over outer 18% of farthest cascade so shadows never pop off abruptly
@@ -8083,7 +8084,7 @@ int __cdecl G3D_RenderFrame(void) {
             }
 
             // Build 3 texel-snapped 4096x4096 cascades:
-            //   0: 45 m   (razor-sharp aircraft shadow)
+            //   0: 18 m   (ultra-sharp aircraft self-shadow: ~0.88 cm/texel)
             //   1: 650 m  (airport/ramp + nearby buildings & trees)
             //   2: 4500 m (9.0 km diameter dedicated autogen buildings & trees cascade)
             XMVECTOR focusWS = XMVectorSet(g_mdlX, mdlDrawY, g_mdlZ, 1.0f);
@@ -8091,7 +8092,7 @@ int __cdecl G3D_RenderFrame(void) {
                 static_cast<float>(skyState.sunDirX),
                 (sunY > 0.06f) ? sunY : 0.06f,
                 static_cast<float>(skyState.sunDirZ), 0.0f));
-            const float radii[3] = {45.0f, 650.0f, 4500.0f};
+            const float radii[3] = {18.0f, 650.0f, 4500.0f};
             XMMATRIX lvp[3];
             for (UINT ci = 0; ci < 3; ++ci) {
                 lvp[ci] = openfsx::rendering::BuildTexelSnappedCascade(focusWS, sunDirV, radii[ci], openfsx::rendering::kShadowMapSize);
@@ -8099,8 +8100,8 @@ int __cdecl G3D_RenderFrame(void) {
             }
             // Scale bias inversely with each cascade's ortho depth range so wide cascades
             // never swallow small building/tree shadows (previous 0.0026 over 22.5km was 58.5m!).
-            lcb.cascadeParams  = XMFLOAT4(45.0f, 650.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
-            lcb.meta           = XMFLOAT4((sunY > -0.05f || lCount > 0) ? 1.0f : 0.0f, static_cast<float>(lCount), 0.00065f, 0.00050f);
+            lcb.cascadeParams  = XMFLOAT4(18.0f, 650.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
+            lcb.meta           = XMFLOAT4((sunY > -0.05f || lCount > 0) ? 1.0f : 0.0f, static_cast<float>(lCount), 0.00055f, 0.00050f);
             lcb.cascadeParams2 = XMFLOAT4(4500.0f, 0.00025f, 0.0f, 0.0f);
 
             // Render depth-only CSM slices when sun is above horizon
@@ -8128,13 +8129,26 @@ int __cdecl G3D_RenderFrame(void) {
                     g_ctx->OMSetRenderTargets(1, &noRtv, g_shadowCsmDsv[ci]);
                     g_ctx->ClearDepthStencilView(g_shadowCsmDsv[ci], D3D11_CLEAR_DEPTH, 1.0f, 0);
 
-                    // Exterior aircraft caster (cascades 0 & 1)
+                    // Exterior aircraft caster (cascades 0 & 1): filter hidden/alpha parts and apply
+                    // real node transforms so bind-pose wheels/spinners/glass never cast stray shadow spots.
                     if (ci < 2 && g_mdlVb && g_mdlIb && g_mdlIdxCount > 0) {
-                        XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlWorld * lvp[ci]));
-                        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                         g_ctx->IASetVertexBuffers(0, 1, &g_mdlVb, &stride, &offset);
                         g_ctx->IASetIndexBuffer(g_mdlIb, DXGI_FORMAT_R32_UINT, 0);
-                        g_ctx->DrawIndexed(g_mdlIdxCount, 0, 0);
+                        if (!g_mdlBatches.empty()) {
+                            for (const auto& mb : g_mdlBatches) {
+                                if (mb.isAlpha) continue;
+                                if (mb.vis == VIS_HIDDEN || mb.vis == VIS_PROP_STILL ||
+                                    mb.vis == VIS_PROP_SLOW || mb.vis == VIS_PROP_BLUR) continue;
+                                XMMATRIX nm = (mb.nodeIdx < g_mdlNodeMats.size()) ? g_mdlNodeMats[mb.nodeIdx] : XMMatrixIdentity();
+                                XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(nm * mdlWorld * lvp[ci]));
+                                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                                g_ctx->DrawIndexed(mb.indexCount, mb.startIndex, 0);
+                            }
+                        } else {
+                            XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlWorld * lvp[ci]));
+                            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                            g_ctx->DrawIndexed(g_mdlIdxCount, 0, 0);
+                        }
                     }
                     // Autogen buildings & trees casters (cascade 1 mid-range + dedicated cascade 2 4096x4096)
                     if (ci >= 1) {
@@ -8174,10 +8188,12 @@ int __cdecl G3D_RenderFrame(void) {
                 XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
                 g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
             }
-            // Dedicated tight 1024x1024 (~4m) VC shadow frustum when inside Virtual Cockpit
+            // Dedicated tight 1024x1024 (~4m) VC shadow frustum in camera-relative local space
+            // (matches VC rendering at line 9772: fc.worldMat = nm * mdlRotOnly, zero world offset!)
             bool useVcShadow = (g_cockpitMode == 1 && g_vcShadowDsv && g_vcShadowSrv && g_vcVb && g_vcIb && !g_vcBatches.empty() && sunY > 0.02f);
             if (useVcShadow) {
-                XMVECTOR vcFocus = XMVectorSet(g_mdlX, mdlDrawY + g_vcEyeY, g_mdlZ, 1.0f);
+                XMMATRIX vcMdlRot = XMMatrixRotationRollPitchYaw(-g_mdlPitch * kDegToRad, g_mdlHeading * kDegToRad, -g_mdlBank * kDegToRad);
+                XMVECTOR vcFocus = XMVector3TransformNormal(XMVectorSet(g_vcEyeX, g_vcEyeY, g_vcEyeZ, 1.0f), vcMdlRot);
                 XMMATRIX vcLvp = openfsx::rendering::BuildTexelSnappedCascade(
                     vcFocus, sunDirV, openfsx::rendering::kVcShadowRadiusM, openfsx::rendering::kVcShadowMapSize);
                 XMStoreFloat4x4(&lcb.lightViewProj[0], XMMatrixTranspose(vcLvp));
@@ -8210,7 +8226,7 @@ int __cdecl G3D_RenderFrame(void) {
                 g_ctx->OMSetRenderTargets(1, &noRtv, g_vcShadowDsv);
                 g_ctx->ClearDepthStencilView(g_vcShadowDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
 
-                XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mdlWorld * vcLvp));
+                XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(vcMdlRot * vcLvp));
                 g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                 g_ctx->IASetVertexBuffers(0, 1, &g_vcVb, &stride, &offset);
                 g_ctx->IASetIndexBuffer(g_vcIb, DXGI_FORMAT_R32_UINT, 0);
@@ -9734,6 +9750,36 @@ int __cdecl G3D_RenderFrame(void) {
         XMVECTOR vcEyeLocal = XMVector3TransformNormal(XMVectorSet(g_vcEyeX, g_vcEyeY, g_vcEyeZ, 1.0f), mdlRotOnly);
         XMMATRIX viewVc     = XMMatrixLookToLH(vcEyeLocal, fwd, up);
         XMMATRIX projVc     = build_reverse_z_inf_lh(60.0f * kDegToRad, g_viewportAspect, 0.05f);
+        // Inside the VC, depth was cleared and rendered with zNear=0.05 in camera-relative space.
+        // Publish VC projection + identity clipToPrevClip so DLAA never smears the cockpit floor
+        // or ghosts terrain/sky through pillars using the exterior zNear=2.0 camera motion vectors.
+        if (g_hG2d) {
+            using SetCamMatsFn = void(__cdecl*)(const float*, const float*, const float*, const float*,
+                                                const float*, const float*, const float*, const float*);
+            static SetCamMatsFn s_vcSetCamMats = nullptr;
+            static bool s_vcResolved = false;
+            if (!s_vcResolved) {
+                s_vcResolved = true;
+                s_vcSetCamMats = reinterpret_cast<SetCamMatsFn>(
+                    reinterpret_cast<void*>(GetProcAddress(g_hG2d, MAKEINTRESOURCEA(38))));
+            }
+            if (s_vcSetCamMats) {
+                XMMATRIX invPVc = XMMatrixInverse(nullptr, projVc);
+                XMMATRIX idM = XMMatrixIdentity();
+                XMFLOAT4X4 mP, mInvP, mId;
+                XMStoreFloat4x4(&mP, projVc);
+                XMStoreFloat4x4(&mInvP, invPVc);
+                XMStoreFloat4x4(&mId, idM);
+                XMVECTOR rgt = XMVector3Normalize(XMVector3Cross(up, fwd));
+                XMFLOAT3 fPos, fFwd, fRgt, fUp;
+                XMStoreFloat3(&fPos, vcEyeLocal);
+                XMStoreFloat3(&fFwd, fwd);
+                XMStoreFloat3(&fRgt, rgt);
+                XMStoreFloat3(&fUp, up);
+                s_vcSetCamMats(&mP._11, &mInvP._11, &mId._11, &mId._11,
+                               &fPos.x, &fFwd.x, &fRgt.x, &fUp.x);
+            }
+        }
         g_ctx->IASetInputLayout(g_layout);
         g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         g_ctx->VSSetShader(g_vs, nullptr, 0);
@@ -9742,6 +9788,7 @@ int __cdecl G3D_RenderFrame(void) {
         g_ctx->PSSetConstantBuffers(0, 1, &g_cb);
         if (g_texSamp) g_ctx->PSSetSamplers(0, 1, &g_texSamp);
         g_ctx->RSSetState(g_rsSolid);
+        g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
         g_ctx->IASetVertexBuffers(0, 1, &g_vcVb, &stride, &offset);
         g_ctx->IASetIndexBuffer(g_vcIb, DXGI_FORMAT_R32_UINT, 0);

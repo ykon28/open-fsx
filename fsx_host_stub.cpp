@@ -563,6 +563,7 @@ struct FreeFlightDialogResult {
     int  cloudMode = 1; // 0 = Volumetric 3D, 1 = Classic FSX
     bool dynLighting = true; // Tab 2: Dynamic Lighting & Real-Time CSM Shadows
     bool treeShadows = true; // Tab 2: Alpha-tested tree shadows in CSM
+    bool hbaoPlus = false;   // Tab 2: NVIDIA HBAO+ Ambient Occlusion (MSAA & DLAA)
     int  aaMode = 0;         // Tab 2: 0 = MSAA 4x (HDR + Karis), 1 = NVIDIA DLAA (Streamline DLSS)
     int  displayPreset = 0;  // Tab 2: 0=Windowed 720p, 1=Native FS, 2=1080p, 3=1440p, 4=3440x1440, 5=4K
 };
@@ -582,6 +583,7 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
         HWND chkAtc = nullptr, chkShad = nullptr, chkPapi = nullptr, chkHud = nullptr, cbClouds = nullptr;
         HWND chkDynLight = nullptr;
         HWND chkTreeShadows = nullptr;
+        HWND chkHbao = nullptr;
         HWND cmbAaMode = nullptr;
         HWND cmbDisplayPreset = nullptr;
     };
@@ -625,6 +627,7 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
                     if (s->r->cloudMode < 0) s->r->cloudMode = 0;
                     s->r->dynLighting = (SendMessageA(s->chkDynLight, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     s->r->treeShadows = (SendMessageA(s->chkTreeShadows, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    if (s->chkHbao) s->r->hbaoPlus = (SendMessageA(s->chkHbao, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     if (s->cmbAaMode) s->r->aaMode = static_cast<int>(SendMessageA(s->cmbAaMode, CB_GETCURSEL, 0, 0));
                     if (s->cmbDisplayPreset) s->r->displayPreset = static_cast<int>(SendMessageA(s->cmbDisplayPreset, CB_GETCURSEL, 0, 0));
                     s->flyNow = true;
@@ -765,12 +768,14 @@ static bool show_free_flight_dialog(const std::vector<const char*>& acTitles, Fr
     st.chkTreeShadows = addTab1("BUTTON", "Enable Alpha-Tested Tree Shadows (Leaf Silhouettes)",
                                 BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 96, 464, 22, 12);
     SendMessageA(st.chkTreeShadows, BM_SETCHECK, res.treeShadows ? BST_CHECKED : BST_UNCHECKED, 0);
+    st.chkHbao = addTab1("BUTTON", "Enable NVIDIA HBAO+ Ambient Occlusion (MSAA && DLAA)",
+                         BS_AUTOCHECKBOX | WS_TABSTOP, 0, 32, 122, 464, 22, 15);
+    SendMessageA(st.chkHbao, BM_SETCHECK, res.hbaoPlus ? BST_CHECKED : BST_UNCHECKED, 0);
     addTab1("STATIC",
-            "When enabled: 3x 4096x4096 texel-snapped Cascaded Shadow Maps (45m aircraft,\r\n"
-            "650m airport, 4.5km autogen buildings & trees) plus dynamic aircraft lights.\r\n\r\n"
-            "Disable tree shadows or dynamic lighting on lower-spec PCs for higher FPS.\r\n"
-            "(Command-line: --no-dyn-light  --no-tree-shadows)",
-            0, 0, 32, 126, 462, 68, 0);
+            "3x 4096x4096 CSM (18m aircraft, 650m airport, 4.5km autogen) + dynamic lights.\r\n"
+            "Disable tree shadows/HBAO+/lighting on lower-spec PCs for higher FPS.\r\n"
+            "(CLI: --no-dyn-light  --no-tree-shadows  --hbao  --dlaa)",
+            0, 0, 32, 150, 462, 46, 0);
 
     addTab1("BUTTON", "Anti-Aliasing / Upscaling", BS_GROUPBOX, 0, 18, 214, 492, 92, 0);
     addTab1("STATIC", "Mode:", 0, 0, 32, 244, 52, 20, 0);
@@ -1222,6 +1227,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG3dDynLight  = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(38))));
     auto pG3dTreeShad  = reinterpret_cast<G3DSetCloudModeFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(39))));
     auto pG2dSetAaMode = reinterpret_cast<int(__cdecl*)(int)>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(37))));
+    auto pG2dSetHbao   = reinterpret_cast<int(__cdecl*)(int)>(reinterpret_cast<void*>(GetProcAddress(hG2d, MAKEINTRESOURCEA(39))));
     struct FSX_JetwayDrawStateHost { float wx, wy, wz, headingDeg, progress; };
     using G3DSetJetwaysFn = void(__cdecl*)(const FSX_JetwayDrawStateHost*, int);
     auto pG3dJetways   = reinterpret_cast<G3DSetJetwaysFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(36))));
@@ -2381,12 +2387,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         if (pG3dTreeShad) pG3dTreeShad(treeShadOn ? 1 : 0);
         int aaMode = (lpCmdLine && strstr(lpCmdLine, "--dlaa")) ? 1 : ffr.aaMode;
         if (pG2dSetAaMode) pG2dSetAaMode(aaMode);
+        bool hbaoOn = (ffr.hbaoPlus || (lpCmdLine && strstr(lpCmdLine, "--hbao"))) && !(lpCmdLine && strstr(lpCmdLine, "--no-hbao"));
+        if (pG2dSetHbao) pG2dSetHbao(hbaoOn ? 1 : 0);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
         if (ffr.displayPreset > 0) ApplyDisplayPreset(hwnd, ffr.displayPreset);
-    } else if (lpCmdLine && strstr(lpCmdLine, "--dlaa") && pG2dSetAaMode) {
-        pG2dSetAaMode(1);
+    } else {
+        if (lpCmdLine && strstr(lpCmdLine, "--dlaa") && pG2dSetAaMode) pG2dSetAaMode(1);
+        if (lpCmdLine && strstr(lpCmdLine, "--hbao") && pG2dSetHbao) pG2dSetHbao(1);
     }
     double flapsSetting = 0.0;
     bool fKeyWasDown = false;

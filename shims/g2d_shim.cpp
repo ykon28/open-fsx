@@ -10,8 +10,10 @@
 #include "fsx_gauge_res.h"
 #include "../fsx_frame_stats.h"
 #include "../src/rendering/fsx_streamline.h"
+#include "../src/rendering/fsx_hbaoplus.h"
 
 static openfsx::rendering::FsxStreamline g_streamline;
+static openfsx::rendering::FsxHbaoPlus   g_hbao;
 static openfsx::rendering::FsxStreamline::CameraMatrices g_dlaaCam = {};
 
 namespace {
@@ -841,12 +843,28 @@ public:
                             if (m_dlaaMvecRtv) { const float z[4] = {0,0,0,0}; m_context->ClearRenderTargetView(m_dlaaMvecRtv, z); }
                             if (m_dlaaDepthRtv) { const float z[4] = {0,0,0,0}; m_context->ClearRenderTargetView(m_dlaaDepthRtv, z); }
                         }
+                        if (g_hbao.isEnabled() && g_hbao.isAvailable() && m_dlaaDepthSrv && g_dlaaCam.valid) {
+                            bool isCockpit = (g_dlaaCam.viewToClip[14] < 0.2f);
+                            g_hbao.renderForDlaa(m_context, m_dlaaDepthSrv, m_hdrResolvedRtv, g_dlaaCam.viewToClip, isCockpit);
+                        }
                         if (g_streamline.evaluateDlaa(m_context, m_hdrResolvedTex, m_dlaaOutTex,
                                                       m_dlaaDepthTex, m_dlaaMvecTex,
                                                       m_width, m_height, m_dlaaFrameIdx++, m_dlaaFrameIdx == 1, &g_dlaaCam)) {
                             activeHdrSrv = m_dlaaOutSrv;
                         }
                         // Restore fullscreen post-pass state after Streamline/NGX evaluate
+                        m_context->IASetInputLayout(nullptr);
+                        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        m_context->RSSetState(nullptr);
+                        m_context->OMSetDepthStencilState(m_hudDs, 0);
+                        m_context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                        m_context->VSSetShader(m_resolveVs, nullptr, 0);
+                        m_context->PSSetSamplers(0, 1, &m_resolveSamp);
+                        m_context->PSSetConstantBuffers(0, 1, &m_resolveCb);
+                    } else if (g_hbao.isEnabled() && g_hbao.isAvailable() && m_depthMsSrv && g_dlaaCam.valid) {
+                        // MSAA 4x path: HBAO+ consumes native Texture2DMS depth directly
+                        bool isCockpit = (g_dlaaCam.viewToClip[14] < 0.2f);
+                        g_hbao.renderForMsaa(m_context, m_depthMsSrv, m_hdrResolvedRtv, g_dlaaCam.viewToClip, isCockpit);
                         m_context->IASetInputLayout(nullptr);
                         m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         m_context->RSSetState(nullptr);
@@ -2770,6 +2788,7 @@ PREP_OUT PS_DlaaPrep(VS_OUT i) {
         if (m_dlaaOutTex) { m_dlaaOutTex->Release(); m_dlaaOutTex = nullptr; }
         if (m_dlaaMvecRtv) { m_dlaaMvecRtv->Release(); m_dlaaMvecRtv = nullptr; }
         if (m_dlaaMvecTex) { m_dlaaMvecTex->Release(); m_dlaaMvecTex = nullptr; }
+        if (m_dlaaDepthSrv) { m_dlaaDepthSrv->Release(); m_dlaaDepthSrv = nullptr; }
         if (m_dlaaDepthRtv) { m_dlaaDepthRtv->Release(); m_dlaaDepthRtv = nullptr; }
         if (m_dlaaDepthTex) { m_dlaaDepthTex->Release(); m_dlaaDepthTex = nullptr; }
         if (m_depthMsSrv)   { m_depthMsSrv->Release();   m_depthMsSrv = nullptr; }
@@ -2858,6 +2877,7 @@ PREP_OUT PS_DlaaPrep(VS_OUT i) {
             dp.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
             if (SUCCEEDED(m_device->CreateTexture2D(&dp, nullptr, &m_dlaaDepthTex)) && m_dlaaDepthTex) {
                 m_device->CreateRenderTargetView(m_dlaaDepthTex, nullptr, &m_dlaaDepthRtv);
+                m_device->CreateShaderResourceView(m_dlaaDepthTex, nullptr, &m_dlaaDepthSrv);
             }
             uint32_t bw = width / 2;
             uint32_t bh = height / 2;
@@ -2950,6 +2970,7 @@ PREP_OUT PS_DlaaPrep(VS_OUT i) {
     ID3D11RenderTargetView* m_dlaaMvecRtv    = nullptr;
     ID3D11Texture2D*        m_dlaaDepthTex   = nullptr;
     ID3D11RenderTargetView* m_dlaaDepthRtv   = nullptr;
+    ID3D11ShaderResourceView* m_dlaaDepthSrv = nullptr;
     ID3D11ShaderResourceView* m_depthMsSrv   = nullptr;
     ID3D11PixelShader*      m_dlaaPrepPs     = nullptr;
     ID3D11Buffer*           m_dlaaPrepCb     = nullptr;
@@ -3026,6 +3047,7 @@ void __cdecl G2D_Init(void) {
 }
 
 void __cdecl G2D_Deinit(void) {
+    g_hbao.shutdown();
     g_streamline.shutdown();
     g_2dRendererReady = 0;
     g_isD3D10PlusActive = 0;
@@ -3181,6 +3203,23 @@ void __cdecl G2D_SetCameraMatrices(const float* viewToClip16, const float* clipT
     if (camRight3) memcpy(g_dlaaCam.camRight, camRight3, sizeof(g_dlaaCam.camRight));
     if (camUp3)    memcpy(g_dlaaCam.camUp,    camUp3,    sizeof(g_dlaaCam.camUp));
     g_dlaaCam.valid = true;
+}
+
+int __cdecl G2D_SetHbaoEnabled(int enabled) {
+    if (!enabled) {
+        g_hbao.setEnabled(false);
+        fprintf(stderr, "[G2D] HBAO+ disabled\n");
+        fflush(stderr);
+        return 0;
+    }
+    if (g_device && !g_hbao.isAvailable()) {
+        ID3D11Device* dev = static_cast<ID3D11Device*>(g_device->GetD3D11Device());
+        g_hbao.init(dev);
+    }
+    g_hbao.setEnabled(g_hbao.isAvailable());
+    fprintf(stderr, "[G2D] HBAO+ %s (%s)\n", g_hbao.isAvailable() ? "ENABLED" : "UNAVAILABLE", g_hbao.statusText());
+    fflush(stderr);
+    return g_hbao.isAvailable() ? 1 : 0;
 }
 
 } // extern "C"
