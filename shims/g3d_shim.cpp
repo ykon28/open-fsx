@@ -4329,7 +4329,7 @@ void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMet
     pushCap(x0, z0);
     pushCap(x1, z1);
     // Subtle FSX yellow centerline (0.44m wide), kept safely below runway height (+0.52m).
-    pushSeg(g_taxiMarkVerts, 0.22f, 0.11f, 0.88f, 0.86f, 0.78f, 0.025f, 0.075f, 12.0f);
+    pushSeg(g_taxiMarkVerts, 0.22f, 0.012f, 0.88f, 0.86f, 0.78f, 0.025f, 0.075f, 12.0f);
     // Blue taxiway edge lights every ~50m
     int nLights = static_cast<int>(len / 50.0f);
     if (nLights > 24) nLights = 24;
@@ -4825,9 +4825,9 @@ void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
     pushRect(g_rwySurfVerts, 0.0f, 0.0f, hw, hl, 0.0f, 0.0f, widthMeters / 10.0f, lengthMeters / 10.0f);
 
     // Authentic FSX white runway markings (left half of runway_marks.dds: U = 0.05..0.42)
-    // 1. Left & right edge stripes
-    pushRect(g_rwyMarkVerts, -(hw - 1.2f), 0.0f, 0.45f, hl - 4.0f, 0.08f, 0.05f, 0.42f, lengthMeters / 20.0f);
-    pushRect(g_rwyMarkVerts,  (hw - 1.2f), 0.0f, 0.45f, hl - 4.0f, 0.08f, 0.05f, 0.42f, lengthMeters / 20.0f);
+    // 1. Left & right edge stripes (flush at +0.008m so painted stripes never cast double-shadow parallax)
+    pushRect(g_rwyMarkVerts, -(hw - 1.2f), 0.0f, 0.45f, hl - 4.0f, 0.008f, 0.05f, 0.42f, lengthMeters / 20.0f);
+    pushRect(g_rwyMarkVerts,  (hw - 1.2f), 0.0f, 0.45f, hl - 4.0f, 0.008f, 0.05f, 0.42f, lengthMeters / 20.0f);
 
     // 2. Threshold piano-key bars + Aiming points + Touchdown bars at both ends
     for (int endSign = -1; endSign <= 1; endSign += 2) {
@@ -4838,31 +4838,31 @@ void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
             float t = (static_cast<float>(b) + 0.5f) / static_cast<float>(nBars) - 0.5f;
             float bx = t * span;
             if (fabsf(bx) < 1.8f) continue;
-            pushRect(g_rwyMarkVerts, bx, endL, 0.62f, 14.0f, 0.08f, 0.05f, 0.42f, 2.0f);
+            pushRect(g_rwyMarkVerts, bx, endL, 0.62f, 14.0f, 0.008f, 0.05f, 0.42f, 2.0f);
         }
         // Aiming point blocks (300m from threshold)
         if (lengthMeters > 800.0f) {
             float aimL = endSign * (hl - 300.0f);
             float aimX = hw * 0.42f;
-            pushRect(g_rwyMarkVerts, -aimX, aimL, 2.6f, 22.0f, 0.08f, 0.05f, 0.42f, 2.0f);
-            pushRect(g_rwyMarkVerts,  aimX, aimL, 2.6f, 22.0f, 0.08f, 0.05f, 0.42f, 2.0f);
+            pushRect(g_rwyMarkVerts, -aimX, aimL, 2.6f, 22.0f, 0.008f, 0.05f, 0.42f, 2.0f);
+            pushRect(g_rwyMarkVerts,  aimX, aimL, 2.6f, 22.0f, 0.008f, 0.05f, 0.42f, 2.0f);
         }
         // Touchdown zone bars (150m & 450m from threshold)
         if (lengthMeters > 1100.0f) {
             for (float tdOff : {150.0f, 450.0f}) {
                 float tdL = endSign * (hl - tdOff);
                 float tdX = hw * 0.36f;
-                pushRect(g_rwyMarkVerts, -tdX - 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
-                pushRect(g_rwyMarkVerts, -tdX + 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
-                pushRect(g_rwyMarkVerts,  tdX - 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
-                pushRect(g_rwyMarkVerts,  tdX + 1.5f, tdL, 0.7f, 11.0f, 0.08f, 0.05f, 0.42f, 1.0f);
+                pushRect(g_rwyMarkVerts, -tdX - 1.5f, tdL, 0.7f, 11.0f, 0.008f, 0.05f, 0.42f, 1.0f);
+                pushRect(g_rwyMarkVerts, -tdX + 1.5f, tdL, 0.7f, 11.0f, 0.008f, 0.05f, 0.42f, 1.0f);
+                pushRect(g_rwyMarkVerts,  tdX - 1.5f, tdL, 0.7f, 11.0f, 0.008f, 0.05f, 0.42f, 1.0f);
+                pushRect(g_rwyMarkVerts,  tdX + 1.5f, tdL, 0.7f, 11.0f, 0.008f, 0.05f, 0.42f, 1.0f);
             }
         }
     }
 
     // 3. Dashed runway centerline (36m dash, 24m gap)
     for (float l = -(hl - 72.0f); l < (hl - 72.0f); l += 60.0f) {
-        pushRect(g_rwyMarkVerts, 0.0f, l, 0.55f, 18.0f, 0.08f, 0.05f, 0.42f, 2.0f);
+        pushRect(g_rwyMarkVerts, 0.0f, l, 0.55f, 18.0f, 0.008f, 0.05f, 0.42f, 2.0f);
     }
 
     // 4. ICAO / FSX Runway Designator Numbers at both ends (e.g. "16" / "34")
@@ -4888,7 +4888,7 @@ void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
         const float dH = 7.5f;  // half-height of digit (15m tall)
         const float t  = 0.85f; // stroke half-thickness (1.7m)
         auto seg = [&](float lx, float ly, float hwS, float hlS) {
-            pushRect(g_rwyMarkVerts, offX + dirSign * lx, offL + dirSign * ly, hwS, hlS, 0.08f, 0.05f, 0.42f, 1.0f);
+            pushRect(g_rwyMarkVerts, offX + dirSign * lx, offL + dirSign * ly, hwS, hlS, 0.008f, 0.05f, 0.42f, 1.0f);
         };
         if (m & 0x01) seg(0.0f,  dH - t, dW, t);              // A (top)
         if (m & 0x02) seg(dW - t,  dH * 0.5f, t, dH * 0.5f);  // B (top-right)
@@ -8090,7 +8090,7 @@ int __cdecl G3D_RenderFrame(void) {
             }
 
             // Build 3 texel-snapped 4096x4096 cascades:
-            //   0: 18 m   (ultra-sharp aircraft self-shadow: ~0.88 cm/texel)
+            //   0: 35 m   (covers entire aircraft + chase camera distance: ~1.7 cm/texel, zero seam!)
             //   1: 650 m  (airport/ramp + nearby buildings & trees)
             //   2: 4500 m (9.0 km diameter dedicated autogen buildings & trees cascade)
             XMVECTOR focusWS = XMVectorSet(g_mdlX, mdlDrawY, g_mdlZ, 1.0f);
@@ -8098,7 +8098,7 @@ int __cdecl G3D_RenderFrame(void) {
                 static_cast<float>(skyState.sunDirX),
                 (sunY > 0.06f) ? sunY : 0.06f,
                 static_cast<float>(skyState.sunDirZ), 0.0f));
-            const float radii[3] = {18.0f, 650.0f, 4500.0f};
+            const float radii[3] = {35.0f, 650.0f, 4500.0f};
             XMMATRIX lvp[3];
             for (UINT ci = 0; ci < 3; ++ci) {
                 lvp[ci] = openfsx::rendering::BuildTexelSnappedCascade(focusWS, sunDirV, radii[ci], openfsx::rendering::kShadowMapSize);
@@ -8106,7 +8106,7 @@ int __cdecl G3D_RenderFrame(void) {
             }
             // Scale bias inversely with each cascade's ortho depth range so wide cascades
             // never swallow small building/tree shadows (previous 0.0026 over 22.5km was 58.5m!).
-            lcb.cascadeParams  = XMFLOAT4(18.0f, 650.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
+            lcb.cascadeParams  = XMFLOAT4(35.0f, 650.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
             lcb.meta           = XMFLOAT4((sunY > -0.05f || lCount > 0) ? 1.0f : 0.0f, static_cast<float>(lCount), 0.00055f, 0.00050f);
             lcb.cascadeParams2 = XMFLOAT4(4500.0f, 0.00025f, 0.0f, 0.0f);
 
@@ -9058,7 +9058,8 @@ int __cdecl G3D_RenderFrame(void) {
         ++g_bucketDraws[BUCKET_OPAQUE];
 
         // Dynamic Aircraft Ground Shadow (fades with height AGL, projected onto terrain/runway)
-        if (g_shadowsOn && sunY > 0.02f) {
+        // Skip legacy planar projected shadow when real 3-cascade CSM shadows are active
+        if (g_shadowsOn && !g_dynLightingOn && sunY > 0.02f) {
             float agl = mdlDrawY - groundH;
             if (agl >= -2.0f && agl < 180.0f) {
                 if (!g_shadowVb) {
