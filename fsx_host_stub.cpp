@@ -8,6 +8,7 @@
 #include "fsx_glass_avionics.h"
 #include "fsx_living_world.h"
 #include "AFDSController.hpp"
+#include "src/aircraft/AircraftRegistry.hpp"
 #include "NavDatabase.hpp"
 #include "McduWindow.hpp"
 #include "ATCController.hpp"
@@ -1968,14 +1969,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto selectApProfileForFolder = [&](const char* folder) {
         using openfsx::afds::AircraftAPType;
         if (!folder) return;
-        std::string f(folder);
-        for (auto& ch : f) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
-        if (f.find("A321") != std::string::npos)      afdsCtrl.setProfile(AircraftAPType::A321);
-        else if (f.find("747") != std::string::npos)  afdsCtrl.setProfile(AircraftAPType::B747_400);
-        else if (f.find("CRJ") != std::string::npos)  afdsCtrl.setProfile(AircraftAPType::CRJ_700);
-        else if (f.find("LEAR") != std::string::npos) afdsCtrl.setProfile(AircraftAPType::Lear45);
-        else if (f.find("737") != std::string::npos)  afdsCtrl.setProfile(AircraftAPType::B737_800);
-        else                                          afdsCtrl.setProfile(AircraftAPType::KAP140);
+        if (const auto* t = openfsx::aircraft::findByFsxFolder(folder)) {
+            if (strcmp(t->apProfileName, "A321") == 0)         afdsCtrl.setProfile(AircraftAPType::A321);
+            else if (strcmp(t->apProfileName, "B747_400") == 0) afdsCtrl.setProfile(AircraftAPType::B747_400);
+            else if (strcmp(t->apProfileName, "CRJ_700") == 0)  afdsCtrl.setProfile(AircraftAPType::CRJ_700);
+            else if (strcmp(t->apProfileName, "Lear45") == 0)   afdsCtrl.setProfile(AircraftAPType::Lear45);
+            else if (strcmp(t->apProfileName, "B737_800") == 0) afdsCtrl.setProfile(AircraftAPType::B737_800);
+            else                                                afdsCtrl.setProfile(AircraftAPType::KAP140);
+            return;
+        }
+        afdsCtrl.setProfile(AircraftAPType::KAP140);
     };
     if (activeAcIdx >= 0 && activeAcIdx < static_cast<int>(aircraftList.size())) {
         selectApProfileForFolder(aircraftList[static_cast<size_t>(activeAcIdx)].folder);

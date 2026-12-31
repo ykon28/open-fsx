@@ -76,6 +76,8 @@ struct DynamicLight {
 };
 StructuredBuffer<DynamicLight> g_dynLights : register(t13);
 Texture2DArray<float>          g_shadowCsm : register(t14);
+Texture2D                      g_specTex   : register(t15);
+Texture2D                      g_bumpTex   : register(t16);
 SamplerState g_samp          : register(s0);
 SamplerState g_clampSamp     : register(s1);
 SamplerState g_waterBumpSamp : register(s2);
@@ -230,7 +232,7 @@ float sampleCsmShadow(float3 wPos, float viewDist) {
         float2(-0.75f,  0.50f), float2( 0.00f,  0.85f), float2( 0.75f,  0.50f)
     };
     float lit = 0.0f;
-    float pcfSpread = (idx == 0u) ? 1.45f : 1.1f;
+    float pcfSpread = (idx == 0u) ? 0.90f : 1.05f;
     [unroll]
     for (int i = 0; i < 9; ++i) {
         lit += g_shadowCsm.SampleCmpLevelZero(g_shadowCmpSamp, float3(uv + kTap[i] * texel * pcfSpread, (float)idx), pr.z - bias);
@@ -592,7 +594,46 @@ const char* kCleanRoomHlsl2 = R"(
     if (!isBacklitGauge && texFlags.w < 0.5f && waterMask < 0.999f) {
         litCol.rgb += texCol.rgb * evalDynLights(wPos) * (0.28f + 0.72f * nightFactor);
     }
-    if (texFlags.z > 0.5f) {
+    float3 dpxW = ddx(wPos);
+    float3 dpyW = ddy(wPos);
+    if (texFlags.w < -1.5f) {
+        // Exterior aircraft specular & bump/normal-map relief (t15 = *_spec.dds, t16 = *_bump.dds)
+        float3 V = normalize(camPos.xyz - wPos);
+        float3 N = normalize(cross(dpxW, dpyW) + 1e-6f);
+        if (dot(N, V) < 0.0f) N = -N;
+        float4 bumpS = g_bumpTex.SampleLevel(g_samp, input.uv, 0);
+        // Handle both standard tangent-space RGB and FSX DXT5nm (A=X, G=Y) normal maps smoothly
+        float nx = (bumpS.r > 0.01f && bumpS.a > 0.98f) ? (bumpS.r * 2.0f - 1.0f) : (bumpS.a * 2.0f - 1.0f);
+        float ny = bumpS.g * 2.0f - 1.0f;
+        float3 T = normalize(dpxW + 1e-6f);
+        float3 B = normalize(cross(N, T) + 1e-6f);
+        float3 Nb = normalize(N + (T * nx + B * ny) * 0.22f);
+        float3 sDir = normalize(sunDir.xyz);
+        float3 H = normalize(sDir + V);
+        float ndl = saturate(dot(Nb, sDir));
+        float3 specCol = g_specTex.SampleLevel(g_samp, input.uv, 0).rgb;
+        float specPow = pow(max(dot(Nb, H), 0.0f), 32.0f);
+        litCol.rgb *= lerp(0.88f, 1.08f, ndl);
+        litCol.rgb += specCol * specPow * dayFactor * 0.55f * shadowFactor;
+    }
+    if (texFlags.z > 1.5f) {
+        // Exterior aircraft cabin/canopy glass: Schlick Fresnel + sky/ground environment reflection + sun glint
+        // (NEVER bound during VC pass so interior windshield remains completely untouched)
+        float3 V = normalize(camPos.xyz - wPos);
+        float3 N = normalize(cross(dpxW, dpyW) + 1e-6f);
+        if (dot(N, V) < 0.0f) N = -N;
+        float ndv = saturate(dot(N, V));
+        float fresnel = 0.10f + 0.90f * pow(1.0f - ndv, 4.0f);
+        float3 R = reflect(-V, N);
+        float3 sDir = normalize(sunDir.xyz);
+        float3 skyRefl = lerp(float3(0.32f, 0.30f, 0.27f),
+                              lerp(float3(0.62f, 0.78f, 0.95f), float3(0.18f, 0.42f, 0.82f), saturate(R.y * 1.6f)),
+                              saturate(R.y * 3.0f + 0.15f)) * lerp(0.18f, 1.05f, dayFactor);
+        float sunSpec = pow(max(dot(R, sDir), 0.0f), 64.0f) * dayFactor * 1.25f;
+        float3 glassTint = float3(0.14f, 0.22f, 0.30f) * ambientTerm;
+        litCol.rgb = lerp(glassTint, skyRefl, fresnel) + float3(1.0f, 0.97f, 0.90f) * sunSpec;
+        litCol.a = saturate(0.20f + fresnel * 0.56f + sunSpec * 0.45f);
+    } else if (texFlags.z > 0.5f) {
         // Soft coverage ramp for MSAA 4x Alpha-to-Coverage (prevents hard-clipping edge samples)
         litCol.a = saturate((litCol.a - 0.15f) / 0.55f);
         clip(litCol.a - 0.02f);
@@ -1056,9 +1097,16 @@ struct MdlPartBatch {
     bool     alphaClip;
     ID3D11ShaderResourceView* lmSrv = nullptr;
     bool     isAdditive = false;
+    bool     isExteriorGlass = false;
+    ID3D11ShaderResourceView* specSrv = nullptr;
+    ID3D11ShaderResourceView* bumpSrv = nullptr;
 };
 std::vector<ID3D11ShaderResourceView*> g_mdlSrvs;
 std::vector<MdlPartBatch>              g_mdlBatches;
+ID3D11ShaderResourceView*              g_regDecalSrv = nullptr;
+ID3D11Texture2D*                       g_regDecalTex = nullptr;
+std::string                            g_activeAircraftAtcId;
+std::string                            g_activeAcFallbackTexDir;
 std::vector<MdlScenNode>               g_mdlScen;
 std::vector<XMFLOAT4X4>                g_mdlBaseTrans;
 std::vector<MdlAnimStream>             g_mdlStreams;
@@ -1953,8 +2001,14 @@ int __cdecl G3D_Init(void) {
 
     std::string hlslSrc = std::string(kCleanRoomHlsl1) + kCleanRoomHlsl2;
     HRESULT hr = D3DCompile(hlslSrc.c_str(), hlslSrc.size(), "fsx_3d.hlsl",
-                            nullptr, nullptr, "VS_Main", "vs_4_0", 0, 0, &vsBlob, &errBlob);
-    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
+                            nullptr, nullptr, "VS_Main", "vs_5_0", 0, 0, &vsBlob, &errBlob);
+    if (errBlob) {
+        if (FAILED(hr)) {
+            fprintf(stderr, "[G3D] VS_Main D3DCompile ERROR:\n%s\n", static_cast<const char*>(errBlob->GetBufferPointer()));
+            fflush(stderr);
+        }
+        errBlob->Release(); errBlob = nullptr;
+    }
     if (FAILED(hr) || !vsBlob) return -1;
 
     hr = D3DCompile(hlslSrc.c_str(), hlslSrc.size(), "fsx_3d.hlsl",
@@ -2840,6 +2894,8 @@ void __cdecl G3D_Deinit(void) {
     if (g_vcFmcVb)       { g_vcFmcVb->Release();       g_vcFmcVb = nullptr; }
     if (g_vcFmcSrv)      { g_vcFmcSrv->Release();      g_vcFmcSrv = nullptr; }
     if (g_vcFmcTex)      { g_vcFmcTex->Release();      g_vcFmcTex = nullptr; }
+    if (g_regDecalSrv)   { g_regDecalSrv->Release();   g_regDecalSrv = nullptr; }
+    if (g_regDecalTex)   { g_regDecalTex->Release();   g_regDecalTex = nullptr; }
     g_vcFmcQuadsBuilt = false;
     if (g_vcB737Srv)     { g_vcB737Srv->Release();     g_vcB737Srv = nullptr; }
     if (g_vcB737Rtv)     { g_vcB737Rtv->Release();     g_vcB737Rtv = nullptr; }
@@ -7085,7 +7141,12 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 outSrvs.push_back(load_scenery_tex_cached(nm, texDir.c_str()));
                             } else if (!texDir.empty()) {
                                 std::string full = texDir + nm;
-                                outSrvs.push_back(load_fsx_texture_srv(full.c_str()));
+                                ID3D11ShaderResourceView* s = load_fsx_texture_srv(full.c_str());
+                                if (!s && !g_activeAcFallbackTexDir.empty()) {
+                                    std::string fb = g_activeAcFallbackTexDir + nm;
+                                    s = load_fsx_texture_srv(fb.c_str());
+                                }
+                                outSrvs.push_back(s);
                             } else {
                                 outSrvs.push_back(nullptr);
                             }
@@ -7387,6 +7448,9 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 bool partAlpha    = false;
                                 bool partClip     = false;
                                 bool partAdditive = false;
+                                bool partExtGlass = false;
+                                ID3D11ShaderResourceView* partSpecSrv = nullptr;
+                                ID3D11ShaderResourceView* partBumpSrv = nullptr;
                                 if (mateIdx < mates.size()) {
                                     const auto& mi = mates[mateIdx];
                                     std::string upperTex;
@@ -7396,6 +7460,35 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                     if (mi.tidx >= 0 && static_cast<size_t>(mi.tidx) < texNames.size()) {
                                         upperTex = texNames[static_cast<size_t>(mi.tidx)];
                                         for (char& ch : upperTex) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
+                                        // Bind dynamic tail-registration decal on NNUMBER / reg-plate materials
+                                        if (!isStaticScenery && g_regDecalSrv &&
+                                            (upperTex.find("NNUMBER") != std::string::npos ||
+                                             upperTex.find("TAILNUM") != std::string::npos ||
+                                             upperTex.find("REG_DECAL") != std::string::npos)) {
+                                            partSrv = g_regDecalSrv;
+                                        }
+                                        // Auto-discover companion *_spec.dds / *_bump.dds maps for exterior aircraft
+                                        if (!isStaticScenery && !texDir.empty()) {
+                                            const std::string& orig = texNames[static_cast<size_t>(mi.tidx)];
+                                            const size_t dot = orig.find_last_of('.');
+                                            if (dot != std::string::npos && upperTex.find("_SPEC") == std::string::npos &&
+                                                upperTex.find("_BUMP") == std::string::npos && upperTex.find("REFLECT") == std::string::npos &&
+                                                upperTex.find("PROP") == std::string::npos && upperTex.find("LM") == std::string::npos) {
+                                                const std::string stem = orig.substr(0, dot);
+                                                auto probe = [&](const char* suffix) -> ID3D11ShaderResourceView* {
+                                                    std::string cand = stem + suffix;
+                                                    ID3D11ShaderResourceView* s = load_scenery_tex_cached(cand.c_str(), texDir.c_str());
+                                                    if (!s && !g_activeAcFallbackTexDir.empty()) {
+                                                        s = load_scenery_tex_cached(cand.c_str(), g_activeAcFallbackTexDir.c_str());
+                                                    }
+                                                    return s;
+                                                };
+                                                partSpecSrv = probe("_spec.dds");
+                                                if (!partSpecSrv) partSpecSrv = probe("_Specular.dds");
+                                                partBumpSrv = probe("_bump.dds");
+                                                if (!partBumpSrv) partBumpSrv = probe("_Bump.dds");
+                                            }
+                                        }
                                     }
                                     // True FSX MDLX blend state: 5/6 (SRCALPHA/INVSRCALPHA), 5/4 (SRCALPHA/INVSRCCOLOR), 2/2 or 5/2 = ADDITIVE
                                     const bool hasSrcAlphaBlend = (mi.srcBlend == 5u && (mi.dstBlend == 6u || mi.dstBlend == 4u));
@@ -7406,6 +7499,8 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                                                 upperTex.find("DECAL") != std::string::npos ||
                                                                 upperTex.find("NNUMBER") != std::string::npos);
                                     const bool isReflectionTex = (upperTex.find("REFLECT") != std::string::npos);
+                                    partExtGlass = (!isStaticScenery && !isPropOrDecal && !hasAdditiveBlend &&
+                                                    (isReflectionTex || (effAlpha > 0.015f && effAlpha < 0.99f)));
                                     if (!isStaticScenery && hasAdditiveBlend) {
                                         partAlpha = true;
                                         partAdditive = true;
@@ -7507,7 +7602,7 @@ static int load_mdl_from_buffer(const uint8_t* rawPtr, size_t rawBytes, const ch
                                 if (addedIdx > 0) {
                                     VisCond vcond = (!isStaticScenery && nodeIdx < outScen.size()) ? outScen[nodeIdx].vis : VIS_ALWAYS;
                                     if (vcond == VIS_PROP_BLUR || vcond == VIS_PROP_SLOW) partAlpha = true;
-                                    newBatches.push_back({startIdx, addedIdx, partSrv, isStaticScenery ? 0u : nodeIdx, vcond, partAlpha, partClip, partLmSrv, partAdditive});
+                                    newBatches.push_back({startIdx, addedIdx, partSrv, isStaticScenery ? 0u : nodeIdx, vcond, partAlpha, partClip, partLmSrv, partAdditive, partExtGlass, partSpecSrv, partBumpSrv});
                                 }
                             }
                         }
@@ -7700,6 +7795,87 @@ static void load_aircraft_effects_cfg(const std::string& aircraftDir) {
     if (!waterFx.empty()) parse_fsx_fx_file(waterFx.c_str(), g_fxWater);
 }
 
+static void build_aircraft_reg_decal(const std::string& atcId) {
+    if (!g_dev || !g_ctx || atcId.empty()) return;
+    if (g_regDecalSrv) { g_regDecalSrv->Release(); g_regDecalSrv = nullptr; }
+    if (g_regDecalTex) { g_regDecalTex->Release(); g_regDecalTex = nullptr; }
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = 256; td.Height = 64; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &g_regDecalTex))) return;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = td.Format; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
+    if (FAILED(g_dev->CreateShaderResourceView(g_regDecalTex, &sd, &g_regDecalSrv))) return;
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = 256; bmi.bmiHeader.biHeight = -64;
+    bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp && bits) {
+        HGDIOBJ oldB = SelectObject(dc, bmp);
+        RECT rc = {0, 0, 256, 64};
+        HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect(dc, &rc, bg); DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT);
+        HFONT f = CreateFontA(46, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, VARIABLE_PITCH | FF_SWISS, "Arial");
+        HGDIOBJ oldF = SelectObject(dc, f);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextA(dc, atcId.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        GdiFlush();
+        uint8_t* px = static_cast<uint8_t*>(bits);
+        for (int i = 0; i < 256 * 64; ++i) {
+            const uint8_t lum = px[i * 4 + 2];
+            // Dark charcoal registration lettering with smooth anti-aliased alpha
+            px[i * 4 + 0] = 28;
+            px[i * 4 + 1] = 26;
+            px[i * 4 + 2] = 22;
+            px[i * 4 + 3] = (lum <= 16) ? 0 : lum;
+        }
+        g_ctx->UpdateSubresource(g_regDecalTex, 0, nullptr, bits, 256 * 4, 0);
+        SelectObject(dc, oldF); DeleteObject(f);
+        SelectObject(dc, oldB);
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+static void parse_aircraft_fltsim0(const std::string& acDir, std::string& outTextureSub, std::string& outAtcId) {
+    outTextureSub.clear();
+    outAtcId.clear();
+    std::string cfgPath = acDir + "aircraft.cfg";
+    FILE* f = fopen(cfgPath.c_str(), "rb");
+    if (!f) return;
+    char line[512];
+    bool inFltsim0 = false;
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '[' ) {
+            char* end = strchr(p, ']');
+            if (end) {
+                std::string sec(p + 1, static_cast<size_t>(end - p - 1));
+                inFltsim0 = (_stricmp(sec.c_str(), "fltsim.0") == 0);
+            }
+            continue;
+        }
+        if (!inFltsim0) continue;
+        char* eq = strchr(p, '=');
+        if (!eq) continue;
+        std::string key(p, static_cast<size_t>(eq - p));
+        while (!key.empty() && isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+        std::string val(eq + 1);
+        while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ' || val.back() == '\t')) val.pop_back();
+        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+        if (_stricmp(key.c_str(), "texture") == 0) outTextureSub = val;
+        else if (_stricmp(key.c_str(), "atc_id") == 0) outAtcId = val;
+    }
+    fclose(f);
+}
+
 int __cdecl G3D_LoadAircraftMDL(const char* mdlPath) {
     if (!mdlPath) return -1;
     FILE* f = fopen(mdlPath, "rb");
@@ -7715,7 +7891,19 @@ int __cdecl G3D_LoadAircraftMDL(const char* mdlPath) {
         size_t s2 = mp.find_last_of("\\/", s1 - 1);
         if (s2 != std::string::npos) {
             acDir = mp.substr(0, s2 + 1);
-            texDir = acDir + "texture\\";
+            g_activeAcFallbackTexDir = acDir + "texture\\";
+            std::string texSub, atcId;
+            parse_aircraft_fltsim0(acDir, texSub, atcId);
+            if (!texSub.empty()) {
+                std::string cand = acDir + "texture." + texSub + "\\";
+                if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) texDir = cand;
+            }
+            if (texDir.empty()) {
+                std::string t1 = acDir + "texture.1\\";
+                texDir = (GetFileAttributesA(t1.c_str()) != INVALID_FILE_ATTRIBUTES) ? t1 : g_activeAcFallbackTexDir;
+            }
+            g_activeAircraftAtcId = atcId.empty() ? "N172SP" : atcId;
+            build_aircraft_reg_decal(g_activeAircraftAtcId);
         }
     }
     load_aircraft_effects_cfg(acDir);
@@ -8049,7 +8237,9 @@ int __cdecl G3D_RenderFrame(void) {
     update_terrain_grid_around_camera();
 
     float groundH = terrain_height(g_mdlX, g_mdlZ);
-    float gearClear = (g_vcKind == VC_KIND_KINGAIR) ? 0.08f : 0.68f;
+    float gearClear = (g_vcKind == VC_KIND_C172) ? 0.04f
+                    : (g_vcKind == VC_KIND_B737) ? 0.92f
+                    : (g_vcKind == VC_KIND_KINGAIR) ? 0.08f : 0.68f;
     float minDrawY = groundH + gearClear - g_mdlMinY;
     float mdlDrawY = (g_mdlY < minDrawY) ? minDrawY : g_mdlY;
 
@@ -8309,7 +8499,7 @@ int __cdecl G3D_RenderFrame(void) {
                 static_cast<float>(skyState.sunDirX),
                 (sunY > 0.06f) ? sunY : 0.06f,
                 static_cast<float>(skyState.sunDirZ), 0.0f));
-            const float radii[3] = {35.0f, 650.0f, 4500.0f};
+            const float radii[3] = {55.0f, 650.0f, 4500.0f};
             XMMATRIX lvp[3];
             for (UINT ci = 0; ci < 3; ++ci) {
                 lvp[ci] = openfsx::rendering::BuildTexelSnappedCascade(focusWS, sunDirV, radii[ci], openfsx::rendering::kShadowMapSize);
@@ -9246,11 +9436,24 @@ int __cdecl G3D_RenderFrame(void) {
                     XMMATRIX mw = nm * mdlDrawWorld;
                     XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(mw * view * proj));
                     XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(mw));
-                    // texFlags.y = -1.0f disables terrain waterMask shader on aircraft glass & blue liveries
-                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, -1.0f, 0.0f, 0.0f);
+                    // texFlags.y = -1.0f disables terrain waterMask shader on aircraft glass & blue liveries;
+                    // texFlags.z = 2.0f enables exterior Fresnel/environment glass reflection pass (never used in VC);
+                    // texFlags.w = -2.0f enables exterior specular + bump/normal-map shading (t15 = spec, t16 = bump).
+                    const bool hasSpecBump = (!wantAlphaPass && b.specSrv && b.bumpSrv);
+                    fc.texFlags = XMFLOAT4(b.srv ? 1.0f : 0.0f, -1.0f,
+                                           (wantAlphaPass && b.isExteriorGlass) ? 2.0f : 0.0f,
+                                           hasSpecBump ? -2.0f : 0.0f);
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                     if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                    if (hasSpecBump) {
+                        ID3D11ShaderResourceView* sbSrvs[2] = {b.specSrv, b.bumpSrv};
+                        g_ctx->PSSetShaderResources(15, 2, sbSrvs);
+                    }
                     g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
+                    if (hasSpecBump) {
+                        ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+                        g_ctx->PSSetShaderResources(15, 2, nullSrvs);
+                    }
                 }
                 if (wantAlphaPass) {
                     g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);

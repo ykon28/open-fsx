@@ -9,6 +9,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../src/aircraft/AircraftRegistry.hpp"
 #include <windows.h>
 #include <ctype.h>
 #include <math.h>
@@ -228,47 +229,11 @@ double g_fuelScale = 1.0;       // Per-aircraft JSBSim fuel burn tuning factor
 
 void apply_aircraft_jsbsim_tuning(const char* jsbModel) {
     g_fuelScale = 1.0;
-    if (!jsbModel) return;
-    if (strcmp(jsbModel, "737") == 0) {
-        g_params.elevatorEffectiveness = 0.92;
-        g_params.aileronEffectiveness  = 0.95;
-        g_params.rudderEffectiveness   = 0.90;
-        g_fuelScale = 1.08;
-    } else if (strcmp(jsbModel, "A320") == 0) {
-        g_params.elevatorEffectiveness = 0.88;
-        g_params.aileronEffectiveness  = 0.92;
-        g_params.rudderEffectiveness   = 0.88;
-        g_fuelScale = 0.96;
-    } else if (strcmp(jsbModel, "B747") == 0) {
-        g_params.elevatorEffectiveness = 0.80;
-        g_params.aileronEffectiveness  = 0.78;
-        g_params.rudderEffectiveness   = 0.82;
-        g_fuelScale = 2.15;
-    } else if (strcmp(jsbModel, "fokker100") == 0) { // CRJ_700
-        g_params.elevatorEffectiveness = 0.96;
-        g_params.aileronEffectiveness  = 1.00;
-        g_params.rudderEffectiveness   = 0.94;
-        g_fuelScale = 0.82;
-    } else if (strcmp(jsbModel, "global5000") == 0) { // Lear45
-        g_params.elevatorEffectiveness = 1.05;
-        g_params.aileronEffectiveness  = 1.12;
-        g_params.rudderEffectiveness   = 0.98;
-        g_fuelScale = 0.72;
-    } else if (strcmp(jsbModel, "f15") == 0) { // FA-18
-        g_params.elevatorEffectiveness = 1.25;
-        g_params.aileronEffectiveness  = 1.30;
-        g_params.rudderEffectiveness   = 1.10;
-        g_fuelScale = 1.95;
-    } else if (strcmp(jsbModel, "c310") == 0) { // Baron 58
-        g_params.elevatorEffectiveness = 0.98;
-        g_params.aileronEffectiveness  = 1.02;
-        g_params.rudderEffectiveness   = 0.95;
-        g_fuelScale = 1.15;
-    } else if (strcmp(jsbModel, "J3Cub") == 0) {
-        g_params.elevatorEffectiveness = 1.04;
-        g_params.aileronEffectiveness  = 0.92;
-        g_params.rudderEffectiveness   = 1.08;
-        g_fuelScale = 0.45;
+    if (const auto* t = openfsx::aircraft::findByJsbModel(jsbModel)) {
+        g_params.elevatorEffectiveness = t->elevatorEffectiveness;
+        g_params.aileronEffectiveness  = t->aileronEffectiveness;
+        g_params.rudderEffectiveness   = t->rudderEffectiveness;
+        g_fuelScale                    = t->fuelScale;
     }
 }
 
