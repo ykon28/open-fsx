@@ -49,3 +49,9 @@ EXPORTS
     Terrain_FindNearestNavaidByFreq     @63  NONAME
     Terrain_ComputeNavReceiver          @64  NONAME
     Terrain_RasterizeWaterMask          @65  NONAME
+    Terrain_LoadPhotorealBGL            @66  NONAME
+    Terrain_GetPhotorealTileCount       @67  NONAME
+    Terrain_FindPhotorealTileAt         @68  NONAME
+    Terrain_DecodePhotorealTileRGBA     @69  NONAME
+    Terrain_QueryPhotorealLeaves        @70  NONAME
+    Terrain_DecodePhotorealByIndex      @71  NONAME

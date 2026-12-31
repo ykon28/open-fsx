@@ -562,37 +562,76 @@ const char* kCleanRoomHlsl2 = R"(
     }
 
     float4 texCol = float4(1.0f, 1.0f, 1.0f, 1.0f);
+)";
+
+const char* kCleanRoomHlsl3 = R"(
+    bool isPhotorealDraw = (windParams.z < -1.5f);
+    bool isTerrainDraw = (hasSdfMask || windParams.z < -0.5f);
+    float3 dpdxT = ddx(wPos);
+    float3 dpdyT = ddy(wPos);
+    float detG = g_detailTex.Sample(g_samp, wPos.xz * 0.048f).g;
     if (texFlags.x > 0.5f && waterMask < 0.999f) {
         if (texFlags.y > 0.5f) {
             float4 t0 = g_tex.Sample(g_samp, input.uv);
             float4 t1 = g_tex1.Sample(g_samp, input.uv);
             float4 t2 = g_tex2.Sample(g_samp, input.uv);
             float4 t3 = g_tex3.Sample(g_samp, input.uv);
+            // Organic domain-warped + height/luminance-aware 4-corner landclass blending
+            // breaks linear tile boundaries into natural vegetation/soil patches.
+            float warp1 = (noise2D(wPos.xz * 0.0014f) - 0.5f) * 0.24f;
+            float warp2 = (noise2D(wPos.xz * 0.0042f + float2(11.3f, 5.7f)) - 0.5f) * 0.12f;
+            float warp  = warp1 + warp2;
+            float4 lum = float4(
+                dot(t0.rgb, float3(0.30f, 0.59f, 0.11f)),
+                dot(t1.rgb, float3(0.30f, 0.59f, 0.11f)),
+                dot(t2.rgb, float3(0.30f, 0.59f, 0.11f)),
+                dot(t3.rgb, float3(0.30f, 0.59f, 0.11f)));
             float4 w = input.blendW;
-            float detail = (t0.g - 0.5f) * 0.16f;
-            w = saturate(w + float4(detail, -detail * 0.5f, -detail * 0.5f, detail * 0.5f));
+            w += float4(warp, -warp * 0.45f, -warp * 0.55f, warp * 0.35f) * step(0.001f, w);
+            float4 h = (w + lum * 0.22f);
+            float maxH = max(max(h.x, h.y), max(h.z, h.w)) - 0.28f;
+            w = max(h - maxH, 0.0f) * step(0.001f, input.blendW);
             float wsum = max(w.x + w.y + w.z + w.w, 0.0001f);
             w /= wsum;
             texCol = t0 * w.x + t1 * w.y + t2 * w.z + t3 * w.w;
+        } else if (isPhotorealDraw) {
+            // Clamp sampler removes wrapping edge seams between adjacent QMID photoreal tiles
+            texCol = g_tex.Sample(g_clampSamp, input.uv);
         } else {
             texCol = g_tex.Sample(g_samp, input.uv);
         }
-        if (texFlags.y > 0.5f) {
-            // Slope-based stratified limestone/rock cliff blending for steep coastal islands (e.g. Zakynthos / LGAD)
-            float3 dpdx = ddx(wPos);
-            float3 dpdy = ddy(wPos);
-            float3 geoN = cross(dpdx, dpdy);
-            float geoLen = length(geoN);
-            float slope = (geoLen > 1e-6f) ? (1.0f - abs(geoN.y) / geoLen) : 0.0f;
-            float cliffBlend = smoothstep(0.08f, 0.28f, slope) * smoothstep(2.0f, 12.0f, wPos.y);
-            if (cliffBlend > 0.01f) {
-                float strata = 0.5f + 0.5f * sin(wPos.y * 0.24f + noise2D(wPos.xz * 0.008f) * 3.2f);
-                float rockN = noise2D(wPos.xz * 0.028f + float2(wPos.y * 0.02f, 0.0f));
-                float3 rockDark  = float3(0.36f, 0.34f, 0.30f);
-                float3 rockLight = float3(0.62f, 0.58f, 0.50f);
-                float3 cliffCol  = lerp(rockDark, rockLight, strata * 0.55f + rockN * 0.45f);
-                float cliffFade = 1.0f - smoothstep(14000.0f, 38000.0f, viewDist);
-                texCol.rgb = lerp(texCol.rgb, cliffCol, cliffBlend * lerp(0.45f, 0.85f, cliffFade));
+        if (isTerrainDraw) {
+            // Subtle macro anti-tiling variation across generic landclass (skip on real aerial photos)
+            if (!isPhotorealDraw) {
+                float macroN = noise2D(wPos.xz * 0.00055f) * 0.65f + noise2D(wPos.xz * 0.0018f + float2(3.7f, 8.1f)) * 0.35f;
+                float macroFade = 1.0f - smoothstep(18000.0f, 45000.0f, viewDist);
+                texCol.rgb *= lerp(1.0f, 0.92f + macroN * 0.16f, macroFade);
+            }
+
+            // Real FSX detail1.bmp (t10) micro-detail overlay for crisp low-altitude ground/grass/rock relief
+            float detFade = 1.0f - smoothstep(450.0f, 2400.0f, viewDist);
+            if (detFade > 0.005f) {
+                float detStrength = isPhotorealDraw ? 0.35f : 0.58f;
+                float detMul = lerp(1.0f, saturate(detG * 1.65f + 0.175f), detFade * detStrength);
+                texCol.rgb *= detMul;
+            }
+
+            // Slope-based stratified limestone/rock cliff blending for generic landclass mountains
+            if (!isPhotorealDraw) {
+                float3 geoN = cross(dpdxT, dpdyT);
+                float geoLen = length(geoN);
+                float slope = (geoLen > 1e-6f) ? (1.0f - abs(geoN.y) / geoLen) : 0.0f;
+                float cliffBlend = smoothstep(0.09f, 0.30f, slope) * smoothstep(2.0f, 12.0f, wPos.y);
+                if (cliffBlend > 0.01f) {
+                    float strata = 0.5f + 0.5f * sin(wPos.y * 0.24f + noise2D(wPos.xz * 0.008f) * 3.2f);
+                    float rockN = noise2D(wPos.xz * 0.028f + float2(wPos.y * 0.02f, 0.0f));
+                    float3 rockDark  = float3(0.36f, 0.34f, 0.30f);
+                    float3 rockLight = float3(0.62f, 0.58f, 0.50f);
+                    float3 cliffCol  = lerp(rockDark, rockLight, strata * 0.55f + rockN * 0.45f);
+                    cliffCol *= lerp(1.0f, saturate(detG * 1.8f + 0.1f), detFade * 0.72f);
+                    float cliffFade = 1.0f - smoothstep(14000.0f, 38000.0f, viewDist);
+                    texCol.rgb = lerp(texCol.rgb, cliffCol, cliffBlend * lerp(0.45f, 0.85f, cliffFade));
+                }
             }
         }
     }
@@ -674,7 +713,7 @@ const char* kCleanRoomHlsl2 = R"(
         }
     }
     if (windParams.w > 0.5f && nightFactor > 0.05f) {
-        float3 lmCol = g_lmTex.Sample(g_samp, input.uv).rgb;
+        float3 lmCol = isPhotorealDraw ? g_lmTex.Sample(g_clampSamp, input.uv).rgb : g_lmTex.Sample(g_samp, input.uv).rgb;
         litCol.rgb += lmCol * nightFactor * 1.15f;
     }
     if (waterMask < 0.999f && shoreZone > 0.01f && hasSdfMask && viewDist < 4000.0f) {
@@ -687,10 +726,12 @@ const char* kCleanRoomHlsl2 = R"(
         float shoreSlope = (geoLenS > 1e-6f) ? (1.0f - abs(geoNS.y) / geoLenS) : 0.0f;
         float flatShore = 1.0f - smoothstep(0.08f, 0.24f, shoreSlope);
         float beachFade = 1.0f - smoothstep(1000.0f, 4000.0f, viewDist);
-        float beachMask = (1.0f - smoothstep(-55.0f, -4.0f, -shoreDistM)) * (1.0f - waterMask) * beachFade * flatShore;
+        float beachVar  = (noise2D(wPos.xz * 0.009f) - 0.5f) * 18.0f;
+        float beachMask = (1.0f - smoothstep(-58.0f + beachVar, -4.0f, -shoreDistM)) * (1.0f - waterMask) * beachFade * flatShore;
         float wetBand   = (1.0f - smoothstep(-16.0f, 0.0f, -shoreDistM)) * (1.0f - waterMask);
-        float3 drySand  = float3(0.76f, 0.70f, 0.54f) * sunFactor;
-        float3 wetSand  = float3(0.46f, 0.42f, 0.34f) * sunFactor;
+        float sandGrain = lerp(1.0f, saturate(detG * 1.55f + 0.22f), (1.0f - smoothstep(300.0f, 1600.0f, viewDist)) * 0.55f);
+        float3 drySand  = float3(0.76f, 0.70f, 0.54f) * sunFactor * sandGrain;
+        float3 wetSand  = float3(0.46f, 0.42f, 0.34f) * sunFactor * sandGrain;
         litCol.rgb = lerp(litCol.rgb, lerp(drySand, wetSand, wetBand), beachMask * 0.78f);
     }
 
@@ -1485,6 +1526,18 @@ using TerrRastWmFn   = int(__cdecl*)(double, double, double, double, int32_t, in
 using TerrGetMdlFn   = int(__cdecl*)(const char*, const uint8_t*, uint8_t*, uint32_t, uint32_t*, char*, int);
 using TerrExclAgnFn  = int(__cdecl*)(double, double);
 using TerrRegClassFn = int(__cdecl*)(double, double, int, uint8_t*, uint8_t*, uint8_t*);
+struct FSX_PhotoLeaf {
+    int32_t dayIndex;
+    int32_t nightIndex;
+    int32_t level;
+    int32_t pad;
+    double  lat0, lat1, lon0, lon1;
+};
+using TerrPhotoCountFn     = int32_t(__cdecl*)(void);
+using TerrPhotoFindFn      = int(__cdecl*)(double, double, int, int32_t, int32_t*, double*, uint32_t*, uint32_t*);
+using TerrPhotoDecodeFn    = int(__cdecl*)(double, double, int, int32_t, uint8_t*, int32_t*, double*);
+using TerrPhotoQueryFn     = int32_t(__cdecl*)(double, double, double, int, FSX_PhotoLeaf*, int32_t);
+using TerrPhotoDecodeIdxFn = int(__cdecl*)(int32_t, uint8_t*);
 HMODULE        g_hTerr        = nullptr;
 TerrElevFn     g_pTerrElev    = nullptr;
 TerrGetLcTexFn g_pTerrLcTex   = nullptr;
@@ -1494,6 +1547,28 @@ TerrRastWmFn   g_pTerrRastWm  = nullptr;
 TerrGetMdlFn   g_pTerrGetMdl  = nullptr;
 TerrExclAgnFn  g_pTerrExclAgn = nullptr;
 TerrRegClassFn g_pTerrRegClass = nullptr;
+TerrPhotoCountFn     g_pTerrPhotoCount     = nullptr;
+TerrPhotoFindFn      g_pTerrPhotoFind      = nullptr;
+TerrPhotoDecodeFn    g_pTerrPhotoDecode    = nullptr;
+TerrPhotoQueryFn     g_pTerrPhotoQuery     = nullptr;
+TerrPhotoDecodeIdxFn g_pTerrPhotoDecodeIdx = nullptr;
+
+struct PhotoGpuTile {
+    ID3D11ShaderResourceView* srv   = nullptr;
+    ID3D11ShaderResourceView* lmSrv = nullptr;
+    double lat0 = 0, lat1 = 0, lon0 = 0, lon1 = 0;
+};
+struct PhotoDrawItem {
+    ID3D11ShaderResourceView* srv   = nullptr;
+    ID3D11ShaderResourceView* lmSrv = nullptr;
+    UINT startVertex = 0;
+    UINT vertexCount = 0;
+};
+std::unordered_map<uint64_t, PhotoGpuTile> g_photoCache;
+std::vector<PhotoDrawItem>                 g_photoDrawList;
+ID3D11Buffer*                              g_photoVb = nullptr;
+UINT                                       g_photoVbCap = 0;
+bool                                       g_photoLoggedOnce = false;
 double         g_originLat   = 37.92013;
 double         g_originLon   = 21.29265;
 int            g_lastCellX   = 0x7fffffff;
@@ -1595,7 +1670,9 @@ constexpr UINT              kMaxAgnBldgVerts = 1572864;
 std::unordered_map<std::string, std::vector<VertexPosColor>> g_vecStrips;
 ID3D11Buffer*                g_vecVb = nullptr;
 std::vector<AgnTexBucketGpu> g_vecDrawList;
+std::vector<ID3D11ShaderResourceView*> g_vecLmSrvs;
 std::vector<bool>            g_vecIsWater;
+std::vector<bool>            g_vecIsShore;
 bool                         g_vecDirty = false;
 struct RiverSeg {
     float x0, z0, x1, z1, pad;
@@ -2047,7 +2124,7 @@ int __cdecl G3D_Init(void) {
     ID3DBlob* psBlob = nullptr;
     ID3DBlob* errBlob = nullptr;
 
-    std::string hlslSrc = std::string(kCleanRoomHlsl1) + kCleanRoomHlsl2;
+    std::string hlslSrc = std::string(kCleanRoomHlsl1) + kCleanRoomHlsl2 + kCleanRoomHlsl3;
     HRESULT hr = D3DCompile(hlslSrc.c_str(), hlslSrc.size(), "fsx_3d.hlsl",
                             nullptr, nullptr, "VS_Main", "vs_5_0", 0, 0, &vsBlob, &errBlob);
     if (errBlob) {
@@ -2506,6 +2583,11 @@ void PS_ShadowAlpha(VS_OUT input) {
         g_pTerrGetMdl  = reinterpret_cast<TerrGetMdlFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(49))));
         g_pTerrExclAgn = reinterpret_cast<TerrExclAgnFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(50))));
         g_pTerrRegClass = reinterpret_cast<TerrRegClassFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(57))));
+        g_pTerrPhotoCount     = reinterpret_cast<TerrPhotoCountFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(67))));
+        g_pTerrPhotoFind      = reinterpret_cast<TerrPhotoFindFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(68))));
+        g_pTerrPhotoDecode    = reinterpret_cast<TerrPhotoDecodeFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(69))));
+        g_pTerrPhotoQuery     = reinterpret_cast<TerrPhotoQueryFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(70))));
+        g_pTerrPhotoDecodeIdx = reinterpret_cast<TerrPhotoDecodeIdxFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(71))));
     }
     g_agnDb.ensureLoaded(get_fsx_root());
     g_hWeather = LoadLibraryA("weather.dll");
@@ -2814,12 +2896,28 @@ void __cdecl G3D_Deinit(void) {
     g_pTerrGetMdl = nullptr;
     g_pTerrExclAgn = nullptr;
     g_pTerrRegClass = nullptr;
+    g_pTerrPhotoCount     = nullptr;
+    g_pTerrPhotoFind      = nullptr;
+    g_pTerrPhotoDecode    = nullptr;
+    g_pTerrPhotoQuery     = nullptr;
+    g_pTerrPhotoDecodeIdx = nullptr;
+    for (auto& kv : g_photoCache) {
+        if (kv.second.srv)   kv.second.srv->Release();
+        if (kv.second.lmSrv) kv.second.lmSrv->Release();
+    }
+    g_photoCache.clear();
+    g_photoDrawList.clear();
+    if (g_photoVb) { g_photoVb->Release(); g_photoVb = nullptr; g_photoVbCap = 0; }
+    g_photoLoggedOnce = false;
     g_vecStrips.clear();
     {
         std::lock_guard<std::mutex> lk(g_riverSegMtx);
         g_riverSegs.clear();
     }
     g_vecDrawList.clear();
+    g_vecLmSrvs.clear();
+    g_vecIsWater.clear();
+    g_vecIsShore.clear();
     g_agnTreeDrawList.clear();
     g_agnBldgDrawList.clear();
     g_agnTreeBucketsCpu.clear();
@@ -3553,6 +3651,15 @@ static bool point_in_2d_poly(const std::vector<std::pair<float, float>>& pts, fl
     return inside;
 }
 
+static int g_seasonMonthOverride = 0; // 0 = follow system clock month (1..12)
+static int get_current_season_month() {
+    if (g_seasonMonthOverride >= 1 && g_seasonMonthOverride <= 12) return g_seasonMonthOverride;
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    int m = static_cast<int>(st.wMonth);
+    return (m >= 1 && m <= 12) ? m : 6;
+}
+
 static void build_autogen_into(float centerX, float centerZ,
                                const std::vector<VertexPosColor>& apBgSnap,
                                std::vector<AgnTexBucketCpu>& outTreeBuckets,
@@ -3788,11 +3895,12 @@ static void build_autogen_into(float centerX, float centerZ,
             float tileW = tc.tileW;
             float tileH = tc.tileH;
 
+            const int seaMonth = get_current_season_month();
             char prefix[32] = {};
-            if (g_pTerrLcTex(cLat, cLon, 6, prefix, sizeof(prefix)) != 0 || strlen(prefix) < 7) continue;
+            if (g_pTerrLcTex(cLat, cLon, seaMonth, prefix, sizeof(prefix)) != 0 || strlen(prefix) < 7) continue;
 
             uint8_t regByte = 14, lcByte = 0, seaByte = 3;
-            if (g_pTerrRegClass) g_pTerrRegClass(cLat, cLon, 6, &regByte, &lcByte, &seaByte);
+            if (g_pTerrRegClass) g_pTerrRegClass(cLat, cLon, seaMonth, &regByte, &lcByte, &seaByte);
             int32_t regId = static_cast<int32_t>(regByte);
             int32_t seaId = static_cast<int32_t>(seaByte);
 
@@ -4137,6 +4245,7 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
     double origLat0 = 0, origLat1 = 0, origLon0 = 0, origLon1 = 0;
     fsx_qmid15_bounds(origQx, origQy, origLat0, origLat1, origLon0, origLon1);
 
+    const int chunkSeasonMonth = get_current_season_month();
     auto fillGridRows = [&](int r0, int r1) {
         for (int gz = r0; gz < r1; ++gz) {
             float wz = baseZ + gz * cellSize;
@@ -4154,7 +4263,7 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
                 res.gridPts[idx] = {wx, wy, wz, r, g, b, 1.0f, u, v, 0,0,0,0};
                 if (wy > 0.5f && g_pTerrLcTex) {
                     char prefix[32] = {};
-                    if (g_pTerrLcTex(lat, lon, 6, prefix, sizeof(prefix)) == 0) {
+                    if (g_pTerrLcTex(lat, lon, chunkSeasonMonth, prefix, sizeof(prefix)) == 0) {
                         res.cornerPrefixes[idx] = prefix;
                         int32_t qx = 0, qy = 0;
                         fsx_qmid15_from_latlon(lat, lon, qx, qy);
@@ -4208,7 +4317,7 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
                         res.qtPatchVerts[idx] = {wx, wy, wz, r, g, b, 1.0f, u, v, 0,0,0,0};
                         if (wy > 0.5f && g_pTerrLcTex) {
                             char prefix[32] = {};
-                            if (g_pTerrLcTex(lat, lon, 6, prefix, sizeof(prefix)) == 0) {
+                            if (g_pTerrLcTex(lat, lon, chunkSeasonMonth, prefix, sizeof(prefix)) == 0) {
                                 res.qtPrefixes[idx] = prefix;
                                 int32_t qx = 0, qy = 0;
                                 fsx_qmid15_from_latlon(lat, lon, qx, qy);
@@ -4643,6 +4752,129 @@ static void apply_chunk_result(ChunkBuildResult& res) {
         }
     }
 
+    // Refresh FSX photoreal imagery using a gap-free, non-overlapping concentric quadtree LOD partition
+    g_photoDrawList.clear();
+    if (g_dev && g_ctx && g_pTerrPhotoCount && g_pTerrPhotoQuery && g_pTerrPhotoDecodeIdx && g_pTerrPhotoCount() > 0) {
+        const double mPerLon = 111319.49 * cos(g_originLat * 0.017453292519943295);
+        const int seaMonth = get_current_season_month();
+        auto makeRgbaSrv = [&](const uint8_t* rgba256) -> ID3D11ShaderResourceView* {
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = 256; td.Height = 256;
+            td.MipLevels = 0; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            ID3D11Texture2D* tex = nullptr;
+            if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &tex)) || !tex) return nullptr;
+            g_ctx->UpdateSubresource(tex, 0, nullptr, rgba256, 256u * 4u, 0);
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+            sd.Format = td.Format;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = static_cast<UINT>(-1);
+            sd.Texture2D.MostDetailedMip = 0;
+            ID3D11ShaderResourceView* srv = nullptr;
+            g_dev->CreateShaderResourceView(tex, &sd, &srv);
+            if (srv) g_ctx->GenerateMips(srv);
+            tex->Release();
+            return srv;
+        };
+
+        const double centerLat = g_originLat + static_cast<double>(res.centerZ) / 111130.55;
+        const double centerLon = g_originLon + static_cast<double>(res.centerX) / mPerLon;
+        constexpr int32_t kMaxLeaves = 1024;
+        static std::vector<FSX_PhotoLeaf> s_leaves;
+        s_leaves.resize(kMaxLeaves);
+        const int32_t leafCount = g_pTerrPhotoQuery(centerLat, centerLon, 22000.0, seaMonth, s_leaves.data(), kMaxLeaves);
+        if (leafCount > 0) {
+            if (g_photoCache.size() > 1600) {
+                for (auto& kv : g_photoCache) {
+                    if (kv.second.srv)   kv.second.srv->Release();
+                    if (kv.second.lmSrv) kv.second.lmSrv->Release();
+                }
+                g_photoCache.clear();
+            }
+            std::vector<VertexPosColor> photoVerts;
+            photoVerts.reserve(static_cast<size_t>(leafCount) * 4u * 4u * 6u);
+            static uint8_t s_rgbaDay[256 * 256 * 4];
+            static uint8_t s_rgbaNgt[256 * 256 * 4];
+            constexpr int kPatch = 4;
+            for (int32_t i = 0; i < leafCount; ++i) {
+                const FSX_PhotoLeaf& lf = s_leaves[static_cast<size_t>(i)];
+                const uint64_t key = static_cast<uint64_t>(static_cast<uint32_t>(lf.dayIndex));
+                auto it = g_photoCache.find(key);
+                if (it == g_photoCache.end()) {
+                    if (g_pTerrPhotoDecodeIdx(lf.dayIndex, s_rgbaDay) != 0) continue;
+                    PhotoGpuTile pt;
+                    pt.srv = makeRgbaSrv(s_rgbaDay);
+                    if (!pt.srv) continue;
+                    pt.lat0 = lf.lat0; pt.lat1 = lf.lat1;
+                    pt.lon0 = lf.lon0; pt.lon1 = lf.lon1;
+                    if (lf.nightIndex >= 0 && g_pTerrPhotoDecodeIdx(lf.nightIndex, s_rgbaNgt) == 0) {
+                        pt.lmSrv = makeRgbaSrv(s_rgbaNgt);
+                    }
+                    it = g_photoCache.emplace(key, pt).first;
+                }
+                const auto& pt = it->second;
+                const UINT startV = static_cast<UINT>(photoVerts.size());
+                // Slight height clearance above bare terrain mesh while staying below taxiways/runways (+0.35..+0.52m)
+                const float yLift = (lf.level >= 17) ? 0.04f : ((lf.level >= 15) ? 0.08f : 0.14f);
+                for (int gz = 0; gz < kPatch; ++gz) {
+                    float v0 = static_cast<float>(gz) / static_cast<float>(kPatch);
+                    float v1 = static_cast<float>(gz + 1) / static_cast<float>(kPatch);
+                    double latA = pt.lat1 - (pt.lat1 - pt.lat0) * v0;
+                    double latB = pt.lat1 - (pt.lat1 - pt.lat0) * v1;
+                    float zA = static_cast<float>((latA - g_originLat) * 111130.55);
+                    float zB = static_cast<float>((latB - g_originLat) * 111130.55);
+                    for (int gx = 0; gx < kPatch; ++gx) {
+                        float u0 = static_cast<float>(gx) / static_cast<float>(kPatch);
+                        float u1 = static_cast<float>(gx + 1) / static_cast<float>(kPatch);
+                        double lonA = pt.lon0 + (pt.lon1 - pt.lon0) * u0;
+                        double lonB = pt.lon0 + (pt.lon1 - pt.lon0) * u1;
+                        float xA = static_cast<float>((lonA - g_originLon) * mPerLon);
+                        float xB = static_cast<float>((lonB - g_originLon) * mPerLon);
+                        float y00 = terrain_height(xA, zA) + yLift;
+                        float y10 = terrain_height(xB, zA) + yLift;
+                        float y01 = terrain_height(xA, zB) + yLift;
+                        float y11 = terrain_height(xB, zB) + yLift;
+                        VertexPosColor p0 = {xA, y00, zA, 1,1,1,1, u0, v0, 0,0,0,0};
+                        VertexPosColor p1 = {xB, y10, zA, 1,1,1,1, u1, v0, 0,0,0,0};
+                        VertexPosColor p2 = {xB, y11, zB, 1,1,1,1, u1, v1, 0,0,0,0};
+                        VertexPosColor p3 = {xA, y01, zB, 1,1,1,1, u0, v1, 0,0,0,0};
+                        photoVerts.push_back(p0); photoVerts.push_back(p2); photoVerts.push_back(p1);
+                        photoVerts.push_back(p0); photoVerts.push_back(p3); photoVerts.push_back(p2);
+                    }
+                }
+                g_photoDrawList.push_back({pt.srv, pt.lmSrv, startV, static_cast<UINT>(kPatch * kPatch * 6)});
+            }
+            if (!photoVerts.empty()) {
+                const UINT needV = static_cast<UINT>(photoVerts.size());
+                if (!g_photoVb || g_photoVbCap < needV) {
+                    if (g_photoVb) { g_photoVb->Release(); g_photoVb = nullptr; }
+                    UINT cap = needV + needV / 4;
+                    D3D11_BUFFER_DESC pbd = {};
+                    pbd.ByteWidth = cap * static_cast<UINT>(sizeof(VertexPosColor));
+                    pbd.Usage = D3D11_USAGE_DYNAMIC;
+                    pbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                    pbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                    if (SUCCEEDED(g_dev->CreateBuffer(&pbd, nullptr, &g_photoVb))) g_photoVbCap = cap;
+                }
+                D3D11_MAPPED_SUBRESOURCE pm = {};
+                if (g_photoVb && SUCCEEDED(g_ctx->Map(g_photoVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &pm))) {
+                    memcpy(pm.pData, photoVerts.data(), photoVerts.size() * sizeof(VertexPosColor));
+                    g_ctx->Unmap(g_photoVb, 0);
+                }
+                if (!g_photoLoggedOnce) {
+                    g_photoLoggedOnce = true;
+                    fprintf(stderr, "[G3D] Photoreal quadtree draping active: %zu leaves around (%.4f, %.4f)\n",
+                            g_photoDrawList.size(), centerLat, centerLon);
+                    fflush(stderr);
+                }
+            }
+        }
+    }
+
     g_agnTreeBucketsCpu.swap(res.agnTreeBuckets);
     g_agnBldgBucketsCpu.swap(res.agnBldgBuckets);
     g_agnLastApBgCount = res.apBgCount;
@@ -4998,6 +5230,9 @@ void __cdecl G3D_ClearRunways(void) {
         g_riverSegs.clear();
     }
     g_vecDrawList.clear();
+    g_vecLmSrvs.clear();
+    g_vecIsWater.clear();
+    g_vecIsShore.clear();
     g_vecDirty = true;
 }
 
@@ -5143,9 +5378,10 @@ void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMe
     }
     if (pts.size() < 2) return;
 
-    // Smooth sharp bends on rivers with 2 passes of Chaikin corner-cutting (endpoints pinned).
-    if (isRiver && pts.size() >= 3) {
-        for (int pass = 0; pass < 2; ++pass) {
+    // Smooth sharp bends on rivers (2 passes) and roads/railroads (1 pass) with Chaikin corner-cutting.
+    if (pts.size() >= 3) {
+        const int chaikinPasses = isRiver ? 2 : 1;
+        for (int pass = 0; pass < chaikinPasses; ++pass) {
             std::vector<P2> sm;
             sm.reserve(pts.size() * 2);
             sm.push_back(pts.front());
@@ -5159,11 +5395,11 @@ void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMe
         }
     }
 
-    // Subdivide long spans so ribbons hug terrain smoothly without floating or sinking.
+    // Subdivide long spans so ribbons hug quadtree terrain smoothly without floating or sinking.
     std::vector<P2> sub;
     sub.reserve(pts.size() * 2);
     sub.push_back(pts.front());
-    const float maxSeg = isRiver ? 35.0f : 45.0f;
+    const float maxSeg = isRiver ? 30.0f : 25.0f;
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
         P2 a = pts[i], b = pts[i + 1];
         float dx = b.x - a.x, dz = b.z - a.z;
@@ -5188,12 +5424,19 @@ void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMe
             cumDist[i] = cumDist[i - 1] + sqrtf(dx * dx + dz * dz);
         }
     }
-    if (isRiver && n >= 3) {
+    if (n >= 3) {
         std::vector<float> ys = yVals;
         for (size_t i = 1; i + 1 < n; ++i) {
             ys[i] = yVals[i - 1] * 0.25f + yVals[i] * 0.50f + yVals[i + 1] * 0.25f;
         }
-        yVals.swap(ys);
+        // Never sink road centers below the sampled terrain height + slight bias
+        if (isRiver) {
+            yVals.swap(ys);
+        } else {
+            for (size_t i = 1; i + 1 < n; ++i) {
+                if (ys[i] > yVals[i]) yVals[i] = ys[i];
+            }
+        }
     }
 
     std::vector<P2> leftEdge(n), rightEdge(n);
@@ -5608,11 +5851,36 @@ void __cdecl G3D_AddWindsock(float wx, float wy, float wz, float poleHeight, flo
 }
 
 void __cdecl G3D_AddShorelineSegment(float x0, float z0, float x1, float z1, float altMeters, float widthMeters) {
-    // Coastlines and animated surf are already shaded directly in PS_Main from the
-    // CVX water mask. Drawing rigid 18m terrain-hugging vector strips here creates
-    // visible pale ribbons zig-zagging up steep coastal cliffs (e.g. LGZA Zakynthos).
-    (void)x0; (void)z0; (void)x1; (void)z1; (void)altMeters; (void)widthMeters;
-    return;
+    // Only drape real FSX shoresu.bmp DXT5 shoreline strips on gentle, flat coastal beaches.
+    // Steep rocky cliffs (e.g. LGZA Zakynthos) stay clean via PS_Main SDF cliff blending.
+    (void)altMeters;
+    const float dx = x1 - x0, dz = z1 - z0;
+    const float len = sqrtf(dx * dx + dz * dz);
+    if (len < 1.0f || len > 2500.0f) return;
+    const float y0 = terrain_height(x0, z0);
+    const float y1 = terrain_height(x1, z1);
+    const float ym = terrain_height(0.5f * (x0 + x1), 0.5f * (z0 + z1));
+    if (y0 > 2.2f || y1 > 2.2f || ym > 2.2f) return;
+    // Reject steep coastal slopes perpendicular to the shoreline segment
+    const float nx = -dz / len, nz = dx / len;
+    const float probe = 12.0f;
+    const float mx = 0.5f * (x0 + x1), mz = 0.5f * (z0 + z1);
+    const float slope = fabsf(terrain_height(mx + nx * probe, mz + nz * probe) -
+                              terrain_height(mx - nx * probe, mz - nz * probe)) / (2.0f * probe);
+    if (slope > 0.08f) return;
+
+    const float halfW = ((widthMeters > 4.0f) ? widthMeters : 14.0f) * 0.5f;
+    const float yDraw = ((y0 + y1) * 0.5f > 0.0f ? (y0 + y1) * 0.5f : 0.0f) + 0.09f;
+    auto& dst = g_vecStrips["__shore__"];
+    if (dst.size() + 6 > kMaxVecVerts) return;
+    const float vLen = len / (halfW * 2.0f);
+    VertexPosColor p0 = {x0 - nx * halfW, yDraw, z0 - nz * halfW, 0.92f, 0.90f, 0.86f, 0.78f, 0.0f, 0.0f, 0,0,0,0};
+    VertexPosColor p1 = {x0 + nx * halfW, yDraw, z0 + nz * halfW, 0.92f, 0.90f, 0.86f, 0.78f, 1.0f, 0.0f, 0,0,0,0};
+    VertexPosColor p2 = {x1 + nx * halfW, yDraw, z1 + nz * halfW, 0.92f, 0.90f, 0.86f, 0.78f, 1.0f, vLen, 0,0,0,0};
+    VertexPosColor p3 = {x1 - nx * halfW, yDraw, z1 - nz * halfW, 0.92f, 0.90f, 0.86f, 0.78f, 0.0f, vLen, 0,0,0,0};
+    dst.push_back(p0); dst.push_back(p2); dst.push_back(p1);
+    dst.push_back(p0); dst.push_back(p3); dst.push_back(p2);
+    g_vecDirty = true;
 }
 
 void __cdecl G3D_SetAircraftPose(float x, float y, float z, float pitchDeg, float bankDeg, float headingDeg) {
@@ -8511,7 +8779,7 @@ int __cdecl G3D_RenderFrame(void) {
     update_terrain_grid_around_camera();
 
     float groundH = terrain_height(g_mdlX, g_mdlZ);
-    float gearClear = (g_vcKind == VC_KIND_C172) ? 0.04f
+    float gearClear = (g_vcKind == VC_KIND_C172) ? 0.48f
                     : (g_vcKind == VC_KIND_B737) ? 0.92f
                     : (g_vcKind == VC_KIND_KINGAIR) ? 0.08f : 0.68f;
     float minDrawY = groundH + gearClear - g_mdlMinY;
@@ -9121,6 +9389,9 @@ int __cdecl G3D_RenderFrame(void) {
     ID3D11Buffer* activeTerrVb = useQt ? g_qtVb : g_terrainVb;
     ID3D11Buffer* activeTerrIb = useQt ? g_qtIb : g_terrainIb;
     const auto& activeTerrBatches = useQt ? g_qtBatches : g_terrainBatches;
+    const float savedWindZ = fc.windParams.z;
+    fc.windParams.z = -1.0f; // Enable detail1.bmp micro-detail + macro anti-tiling for terrain
+    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
     g_ctx->IASetVertexBuffers(0, 1, &activeTerrVb, &stride, &offset);
     g_ctx->IASetIndexBuffer(activeTerrIb, DXGI_FORMAT_R32_UINT, 0);
     if (!activeTerrBatches.empty()) {
@@ -9154,6 +9425,32 @@ int __cdecl G3D_RenderFrame(void) {
         }
     }
 
+    // Bucket 0p: FSX Photoreal Resample Imagery (PTC+MSHM YCoCg day + _LM night draping)
+    // Drawn with DepthWriteMask=ZERO (g_dsCloud) so photoreal never clips aircraft wheels/fuselage or Z-fights overlays.
+    if (!g_photoDrawList.empty() && g_photoVb) {
+        if (g_rsApBg)   g_ctx->RSSetState(g_rsApBg);
+        if (g_dsCloud)  g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+        if (g_bsAlpha)  g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+        g_ctx->IASetVertexBuffers(0, 1, &g_photoVb, &stride, &offset);
+        const float pPrevW = fc.windParams.w;
+        fc.terrainRect.w = 0.0f;
+        fc.windParams.z = -2.0f; // photoreal: clamp edge sampler + subtle detail1.bmp, no macro tint/cliff override
+        for (const auto& pd : g_photoDrawList) {
+            fc.windParams.w = pd.lmSrv ? 1.0f : 0.0f;
+            fc.texFlags = XMFLOAT4(1.0f, 0.0f, 0.0f, 0.0f);
+            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+            if (pd.srv)   g_ctx->PSSetShaderResources(0, 1, &pd.srv);
+            if (pd.lmSrv) g_ctx->PSSetShaderResources(11, 1, &pd.lmSrv);
+            g_ctx->Draw(pd.vertexCount, pd.startVertex);
+            ++g_bucketDraws[BUCKET_TERRAIN];
+        }
+        if (g_bsAlpha) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+        fc.windParams.z = -1.0f;
+        fc.windParams.w = pPrevW;
+        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+    }
+
     // Bucket 0b: FSX Airport Background Polygons (lclookup Airport-remapped texture)
     if (!g_apBgVerts.empty() && g_apBgVb) {
         if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
@@ -9174,12 +9471,18 @@ int __cdecl G3D_RenderFrame(void) {
         }
         if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
     }
+    fc.windParams.z = savedWindZ;
+    g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
 
-    // Bucket 0c: FSX CVX Vector Roads, Highways, Railroads & Animated Streams
+    // Bucket 0c: FSX CVX Vector Roads, Highways, Railroads, Flat Beaches & Animated Streams
     if (!g_vecStrips.empty() && g_vecVb) {
         if (g_vecDirty) {
             g_vecDrawList.clear();
+            g_vecLmSrvs.clear();
             g_vecIsWater.clear();
+            g_vecIsShore.clear();
+            const int seaMonth = get_current_season_month();
+            const bool isWinter = (seaMonth == 12 || seaMonth == 1 || seaMonth == 2);
             std::vector<VertexPosColor> flatVec;
             for (const auto& kv : g_vecStrips) {
                 if (kv.second.empty()) continue;
@@ -9189,11 +9492,57 @@ int __cdecl G3D_RenderFrame(void) {
                 if (take > avail) take = avail;
                 if (take == 0) break;
                 flatVec.insert(flatVec.end(), kv.second.begin(), kv.second.begin() + take);
-                bool isRiver = (kv.first == "__river_water__");
-                ID3D11ShaderResourceView* srv = isRiver ? nullptr : load_scenery_tex_cached(kv.first.c_str(), nullptr);
-                if (!isRiver && !srv) srv = g_roadTexSrv;
+                const bool isRiver = (kv.first == "__river_water__");
+                const bool isShore = (kv.first == "__shore__");
+                ID3D11ShaderResourceView* srv = nullptr;
+                ID3D11ShaderResourceView* lmSrv = nullptr;
+                if (isShore) {
+                    srv = load_scenery_tex_cached("Scenery\\World\\Texture\\shoresu.bmp", nullptr);
+                } else if (!isRiver) {
+                    std::string texPath = kv.first;
+                    if (isWinter) {
+                        std::string hwPath = texPath;
+                        size_t pos = hwPath.rfind("_su.bmp");
+                        if (pos == std::string::npos) pos = hwPath.rfind("_SU.bmp");
+                        if (pos != std::string::npos) {
+                            hwPath.replace(pos, 7, "_hw.bmp");
+                            srv = load_scenery_tex_cached(hwPath.c_str(), nullptr);
+                        } else {
+                            pos = hwPath.rfind("su.bmp");
+                            if (pos != std::string::npos) {
+                                hwPath.replace(pos, 6, "hw.bmp");
+                                srv = load_scenery_tex_cached(hwPath.c_str(), nullptr);
+                            }
+                        }
+                    }
+                    if (!srv) srv = load_scenery_tex_cached(texPath.c_str(), nullptr);
+                    if (!srv) srv = g_roadTexSrv;
+                    // Resolve matching FSX _lm.bmp night streetlamp overlay if present
+                    std::string baseLow = texPath;
+                    for (char& ch : baseLow) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+                    const char* lmCandidates[3] = { nullptr, nullptr, nullptr };
+                    std::string c1 = texPath, c2 = texPath, c3 = texPath;
+                    size_t dot = c1.rfind('.');
+                    if (dot != std::string::npos) {
+                        c1 = c1.substr(0, dot) + "_lm.bmp";
+                        lmCandidates[0] = c1.c_str();
+                        if (dot >= 3 && (baseLow.compare(dot - 3, 3, "_su") == 0 || baseLow.compare(dot - 3, 3, "_hw") == 0)) {
+                            c2 = texPath.substr(0, dot - 3) + "_lm.bmp";
+                            lmCandidates[1] = c2.c_str();
+                        }
+                        if (dot >= 2 && (baseLow.compare(dot - 2, 2, "su") == 0 || baseLow.compare(dot - 2, 2, "hw") == 0)) {
+                            c3 = texPath.substr(0, dot - 2) + "lm.bmp";
+                            lmCandidates[2] = c3.c_str();
+                        }
+                    }
+                    for (int ci = 0; ci < 3 && !lmSrv; ++ci) {
+                        if (lmCandidates[ci]) lmSrv = load_scenery_tex_cached(lmCandidates[ci], nullptr);
+                    }
+                }
                 g_vecDrawList.push_back({srv, startV, take});
+                g_vecLmSrvs.push_back(lmSrv);
                 g_vecIsWater.push_back(isRiver);
+                g_vecIsShore.push_back(isShore);
             }
             if (!flatVec.empty()) {
                 D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -9206,34 +9555,44 @@ int __cdecl G3D_RenderFrame(void) {
         }
         if (!g_vecDrawList.empty()) {
             g_ctx->IASetVertexBuffers(0, 1, &g_vecVb, &stride, &offset);
-            // Pass 0: rivers/streams first (lower height & depth-write OFF).
-            // Pass 1: roads/railroads on top with stronger depth bias so crossings never flicker.
+            const float prevWindZ = fc.windParams.z;
+            const float prevWindW = fc.windParams.w;
+            // Pass 0: rivers/streams & flat coastal beaches (alpha-blended, depth-write OFF).
+            // Pass 1: curved roads/railroads on top with DXT5 alpha shoulders, detail1.bmp grain & _lm night lights.
             for (int pass = 0; pass < 2; ++pass) {
-                const bool wantRiver = (pass == 0);
-                if (wantRiver) {
+                const bool wantWaterOrShore = (pass == 0);
+                if (wantWaterOrShore) {
                     if (g_rsApBg) g_ctx->RSSetState(g_rsApBg);
                     if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
                     if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
                 } else {
                     if (g_rsRunway) g_ctx->RSSetState(g_rsRunway);
+                    if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+                    if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
                 }
                 for (size_t bi = 0; bi < g_vecDrawList.size(); ++bi) {
                     const bool isRiver = (bi < g_vecIsWater.size() && g_vecIsWater[bi]);
-                    if (isRiver != wantRiver) continue;
+                    const bool isShore = (bi < g_vecIsShore.size() && g_vecIsShore[bi]);
+                    if ((isRiver || isShore) != wantWaterOrShore) continue;
                     const auto& b = g_vecDrawList[bi];
-                    fc.texFlags = wantRiver
+                    ID3D11ShaderResourceView* lmSrv = (bi < g_vecLmSrvs.size()) ? g_vecLmSrvs[bi] : nullptr;
+                    fc.windParams.z = (!isRiver && !isShore) ? -1.0f : 0.0f;
+                    fc.windParams.w = (!isRiver && !isShore && lmSrv) ? 1.0f : 0.0f;
+                    fc.texFlags = isRiver
                         ? XMFLOAT4(0.0f, 0.0f, 0.0f, 7.0f)
                         : XMFLOAT4(b.srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
                     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                     if (b.srv) g_ctx->PSSetShaderResources(0, 1, &b.srv);
+                    if (lmSrv) g_ctx->PSSetShaderResources(11, 1, &lmSrv);
                     g_ctx->Draw(b.vertexCount, b.startVertex);
                     ++g_bucketDraws[BUCKET_TERRAIN];
                 }
-                if (wantRiver) {
-                    g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-                    if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
-                }
+                g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+                if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
             }
+            fc.windParams.z = prevWindZ;
+            fc.windParams.w = prevWindW;
+            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
         }
     }
 

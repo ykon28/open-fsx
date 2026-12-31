@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "../src/terrain/fsx_photoreal_bgl.h"
 
 namespace {
 
@@ -252,6 +253,8 @@ std::vector<TerrainCfgEntry>       g_terrainCfgList;
 std::unordered_map<std::string, size_t> g_terrainCfgByGuid; // 16-byte binary key -> index
 std::vector<TRQ1Tile>    g_trq1Tiles;
 std::mutex               g_trq1Mutex;
+openfsx::terrain::PhotorealDatabase g_photoDb;
+std::mutex               g_photoMutex;
 struct BglExclusionRect {
     double minLat, maxLat, minLon, maxLon;
     uint32_t flags;
@@ -1247,6 +1250,10 @@ void __cdecl Terrain_Deinit(void) {
     g_bglExclusions.clear();
     g_baseLcLoaded = false;
     g_trq1Tiles.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_photoMutex);
+        g_photoDb.clear();
+    }
 }
 
 // Ordinal 10: Elevation with real CVX airport flatten polygons + CVX water + TRQ1 DEM
@@ -2827,6 +2834,33 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
         _snprintf_s(pSea,   sizeof(pSea),   _TRUNCATE, "%s\\Scenery\\BASE\\scenery\\seasons.bgl", fsxRoot);
         _snprintf_s(pLc,    sizeof(pLc),    _TRUNCATE, "%s\\Scenery\\BASE\\scenery\\lclookup.bgl", fsxRoot);
         Terrain_LoadLandClassBGLs(pWorld, pReg, pSea, pLc);
+        // Header-only scan of FSX Scenery\Cities\*\scenery\*.bgl photoreal imagery packs
+        char citiesGlob[MAX_PATH] = {};
+        _snprintf_s(citiesGlob, sizeof(citiesGlob), _TRUNCATE, "%s\\Scenery\\Cities\\*", fsxRoot);
+        WIN32_FIND_DATAA fd = {};
+        HANDLE hFind = FindFirstFileA(citiesGlob, &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (fd.cFileName[0] == '.') continue;
+                char bglGlob[MAX_PATH] = {};
+                _snprintf_s(bglGlob, sizeof(bglGlob), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\scenery\\*.bgl", fsxRoot, fd.cFileName);
+                WIN32_FIND_DATAA bfd = {};
+                HANDLE hBgl = FindFirstFileA(bglGlob, &bfd);
+                if (hBgl != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (bfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                        char fullBgl[MAX_PATH] = {};
+                        _snprintf_s(fullBgl, sizeof(fullBgl), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\scenery\\%s",
+                                    fsxRoot, fd.cFileName, bfd.cFileName);
+                        std::lock_guard<std::mutex> lock(g_photoMutex);
+                        g_photoDb.loadBgl(fullBgl);
+                    } while (FindNextFileA(hBgl, &bfd));
+                    FindClose(hBgl);
+                }
+            } while (FindNextFileA(hFind, &fd));
+            FindClose(hFind);
+        }
         g_baseLcLoaded = true;
     }
 
@@ -3269,6 +3303,101 @@ int __cdecl Terrain_ComputeNavReceiver(double acLatDeg, double acLonDeg, double 
         }
     }
     return 0;
+}
+
+// Ordinal 66: Index an FSX Resample photoreal imagery BGL (0x6E + 0x8C..0x98).
+int __cdecl Terrain_LoadPhotorealBGL(const char* bglPath) {
+    if (!bglPath || !*bglPath) return -1;
+    std::lock_guard<std::mutex> lock(g_photoMutex);
+    return g_photoDb.loadBgl(bglPath);
+}
+
+// Ordinal 67: Total unique indexed photoreal tiles across all loaded imagery BGLs.
+int32_t __cdecl Terrain_GetPhotorealTileCount(void) {
+    std::lock_guard<std::mutex> lock(g_photoMutex);
+    return static_cast<int32_t>(g_photoDb.tileCount());
+}
+
+// Ordinal 68: Find highest-resolution photoreal imagery tile covering (latDeg, lonDeg).
+// outBounds4 receives {lat0, lat1, lon0, lon1} in degrees. Returns 0 if found, -1 otherwise.
+int __cdecl Terrain_FindPhotorealTileAt(double latDeg, double lonDeg, int month1to12, int32_t wantNight,
+                                       int32_t* outLevel, double* outBounds4, uint32_t* outFileOff, uint32_t* outDataSize) {
+    std::lock_guard<std::mutex> lock(g_photoMutex);
+    const auto* t = g_photoDb.findBestTileAt(latDeg, lonDeg, month1to12, wantNight != 0);
+    if (!t) return -1;
+    if (outLevel) *outLevel = t->level;
+    if (outBounds4) {
+        outBounds4[0] = t->lat0;
+        outBounds4[1] = t->lat1;
+        outBounds4[2] = t->lon0;
+        outBounds4[3] = t->lon1;
+    }
+    if (outFileOff) *outFileOff = t->fileOffset;
+    if (outDataSize) *outDataSize = t->dataSize;
+    return 0;
+}
+
+// Ordinal 69: Decode the best photoreal imagery tile covering (latDeg, lonDeg) into 256x256 RGBA8 pixels.
+// outRgba256x256 must point to at least 256*256*4 = 262144 bytes. Returns 0 on success, -1 otherwise.
+int __cdecl Terrain_DecodePhotorealTileRGBA(double latDeg, double lonDeg, int month1to12, int32_t wantNight,
+                                             uint8_t* outRgba256x256, int32_t* outLevel, double* outBounds4) {
+    if (!outRgba256x256) return -1;
+    openfsx::terrain::PhotorealTileEntry copy;
+    {
+        std::lock_guard<std::mutex> lock(g_photoMutex);
+        const auto* t = g_photoDb.findBestTileAt(latDeg, lonDeg, month1to12, wantNight != 0);
+        if (!t) return -1;
+        copy = *t;
+        if (!g_photoDb.decodeTileRGBA(copy, outRgba256x256)) return -1;
+    }
+    if (outLevel) *outLevel = copy.level;
+    if (outBounds4) {
+        outBounds4[0] = copy.lat0;
+        outBounds4[1] = copy.lat1;
+        outBounds4[2] = copy.lon0;
+        outBounds4[3] = copy.lon1;
+    }
+    return 0;
+}
+
+struct FSX_PhotoLeaf {
+    int32_t dayIndex;
+    int32_t nightIndex;
+    int32_t level;
+    int32_t pad;
+    double  lat0, lat1, lon0, lon1;
+};
+
+// Ordinal 70: Query a gap-free, non-overlapping concentric quadtree LOD partition of photoreal tiles
+// covering [centerLat, centerLon] +/- radiusM. Returns the number of leaves written.
+int32_t __cdecl Terrain_QueryPhotorealLeaves(double centerLat, double centerLon, double radiusM, int month1to12,
+                                             FSX_PhotoLeaf* outLeaves, int32_t maxLeaves) {
+    if (!outLeaves || maxLeaves <= 0) return 0;
+    std::vector<openfsx::terrain::PhotorealDatabase::LeafRef> refs;
+    {
+        std::lock_guard<std::mutex> lock(g_photoMutex);
+        g_photoDb.collectQuadtreeLeaves(centerLat, centerLon, radiusM, month1to12, refs, maxLeaves);
+    }
+    const int32_t count = static_cast<int32_t>(refs.size());
+    for (int32_t i = 0; i < count; ++i) {
+        outLeaves[i].dayIndex   = refs[i].dayIndex;
+        outLeaves[i].nightIndex = refs[i].nightIndex;
+        outLeaves[i].level      = refs[i].level;
+        outLeaves[i].pad        = 0;
+        outLeaves[i].lat0       = refs[i].lat0;
+        outLeaves[i].lat1       = refs[i].lat1;
+        outLeaves[i].lon0       = refs[i].lon0;
+        outLeaves[i].lon1       = refs[i].lon1;
+    }
+    return count;
+}
+
+// Ordinal 71: Decode a specific indexed photoreal tile (from ordinal 70) into 256x256 RGBA8 pixels.
+// Returns 0 on success, -1 on failure.
+int __cdecl Terrain_DecodePhotorealByIndex(int32_t tileIndex, uint8_t* outRgba256x256) {
+    if (!outRgba256x256 || tileIndex < 0) return -1;
+    std::lock_guard<std::mutex> lock(g_photoMutex);
+    return g_photoDb.decodeTileByIndex(tileIndex, outRgba256x256) ? 0 : -1;
 }
 
 } // extern "C"
