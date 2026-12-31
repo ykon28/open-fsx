@@ -761,4 +761,42 @@ int __cdecl Sound_SpeakAtc(const char* text, double /*freqMhz*/) {
     return 1;
 }
 
+DWORD WINAPI ap_disconnect_tone_thread(LPVOID) {
+    // Synthesized Boeing 737-style cavalry-charge dual-tone wail (1.1 s, 22.05 kHz mono PCM)
+    constexpr int kSr = 22050;
+    constexpr int kSamples = kSr * 11 / 10;
+    std::vector<uint8_t> wav(44 + kSamples * 2);
+    auto wr32 = [&](size_t o, uint32_t v) { memcpy(&wav[o], &v, 4); };
+    auto wr16 = [&](size_t o, uint16_t v) { memcpy(&wav[o], &v, 2); };
+    memcpy(&wav[0], "RIFF", 4); wr32(4, static_cast<uint32_t>(36 + kSamples * 2));
+    memcpy(&wav[8], "WAVE", 4); memcpy(&wav[12], "fmt ", 4);
+    wr32(16, 16); wr16(20, 1); wr16(22, 1); wr32(24, kSr);
+    wr32(28, kSr * 2); wr16(32, 2); wr16(34, 16);
+    memcpy(&wav[36], "data", 4); wr32(40, static_cast<uint32_t>(kSamples * 2));
+
+    double phase = 0.0;
+    for (int i = 0; i < kSamples; ++i) {
+        const double t = static_cast<double>(i) / kSr;
+        // Alternating 900 Hz / 1200 Hz pulse mimicking the Boeing cavalry charge
+        const double freq = (fmod(t, 0.28) < 0.14) ? 1220.0 : 880.0;
+        phase += 2.0 * 3.14159265358979323846 * freq / kSr;
+        double env = 1.0;
+        if (t < 0.02) env = t / 0.02;
+        else if (t > 1.02) env = (1.10 - t) / 0.08;
+        if (env < 0.0) env = 0.0;
+        const double sample = sin(phase) * 0.35 * env;
+        const int16_t s16 = static_cast<int16_t>(sample * 32767.0);
+        memcpy(&wav[44 + i * 2], &s16, 2);
+    }
+    PlaySoundA(reinterpret_cast<LPCSTR>(wav.data()), nullptr, SND_MEMORY | SND_SYNC | SND_NODEFAULT);
+    return 0;
+}
+
+int __cdecl Sound_PlayApDisconnect(void) {
+    if (!g_soundInitialized || g_muted || g_noAudioDevice) return 0;
+    HANDLE th = CreateThread(nullptr, 0, ap_disconnect_tone_thread, nullptr, 0, nullptr);
+    if (th) CloseHandle(th);
+    return 1;
+}
+
 } // extern "C"

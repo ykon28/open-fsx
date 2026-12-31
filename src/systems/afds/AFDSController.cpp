@@ -260,9 +260,40 @@ void AFDSController::acknowledgeDisengageWarning() {
 void AFDSController::commandLvlChg() {
     if (!m_mcp.fdSwitch && !m_cmdEngaged) return;
     m_cwsPitch = false;
-    m_fma.pitch_mode_active = PitchMode::LVL_CHG;
-    m_mcp.displays.vsBlank = true;
+    if (m_fma.pitch_mode_active == PitchMode::LVL_CHG) {
+        m_fma.pitch_mode_active = PitchMode::NONE;
+    } else {
+        m_fma.pitch_mode_active = PitchMode::LVL_CHG;
+        m_heldAltitudeFt = static_cast<double>(m_mcp.altitudeFt);
+        m_mcp.displays.vsBlank = true;
+    }
     updateLightsAndDisplays();
+}
+
+void AFDSController::pressSpdIntv() {
+    m_spdIntvActive = !m_spdIntvActive;
+    updateLightsAndDisplays();
+}
+
+void AFDSController::pressAltIntv() {
+    m_altIntvActive = !m_altIntvActive;
+    if (m_altIntvActive) {
+        m_heldAltitudeFt = static_cast<double>(m_mcp.altitudeFt);
+    }
+    updateLightsAndDisplays();
+}
+
+double AFDSController::cycleBankLimit() {
+    if (m_defaultBankLimitDeg < 14.0)      m_defaultBankLimitDeg = 15.0;
+    else if (m_defaultBankLimitDeg < 19.0) m_defaultBankLimitDeg = 20.0;
+    else if (m_defaultBankLimitDeg < 24.0) m_defaultBankLimitDeg = 25.0;
+    else if (m_defaultBankLimitDeg < 29.0) m_defaultBankLimitDeg = 30.0;
+    else                                   m_defaultBankLimitDeg = 10.0;
+    return m_defaultBankLimitDeg;
+}
+
+void AFDSController::setN1LimitPct(double pct) {
+    m_n1LimitPct = clampd(pct, 60.0, 102.0);
 }
 
 void AFDSController::commandLnav() {
@@ -492,6 +523,15 @@ AFDSOutputs AFDSController::update(const AFDSSimInputs& in, double currentThrott
         const double descCap  = hasUserVs ? static_cast<double>(std::abs(m_mcp.vsTargetFpm)) : 2000.0;
         const double tgtVs    = clampd(altErr * 3.0, -descCap, climbCap);
         elevatorCmd = m_pid.computePitchFromVs(tgtVs, in.vsFpm, in.pitchDeg, in.indicatedAltFt, dt, targetPitchDeg);
+    } else if (m_fma.pitch_mode_active == PitchMode::LVL_CHG) {
+        // True pitch-for-speed LVL CHG: climb pitches for target IAS at N1 limit; descent pitches at idle
+        const double tgtKts = m_mcp.machMode ? machToIas(m_mcp.machTarget, in.indicatedAltFt)
+                                             : m_mcp.iasTargetKt;
+        const bool climbing = (static_cast<double>(m_mcp.altitudeFt) >= in.indicatedAltFt);
+        const double spdErr = in.airspeedKts - tgtKts; // positive = too fast -> pitch up
+        const double baseVs = climbing ? m_profile.defaultClimbVsFpm : -m_profile.defaultDescVsFpm;
+        const double tgtVs  = clampd(baseVs + spdErr * 45.0, -3000.0, 3000.0);
+        elevatorCmd = m_pid.computePitchFromVs(tgtVs, in.vsFpm, in.pitchDeg, in.indicatedAltFt, dt, targetPitchDeg);
     } else if (m_fma.pitch_mode_active == PitchMode::VNAV && m_routeGuidance.hasActiveLeg) {
         const double tgtVs = clampd(static_cast<double>(m_routeGuidance.targetVsFpm),
                                     m_profile.minVsFpm, m_profile.maxVsFpm);
@@ -522,9 +562,19 @@ AFDSOutputs AFDSController::update(const AFDSSimInputs& in, double currentThrott
     if (m_fma.at_mode_active == ATMode::RETARD) {
         out.applyThrottle = true;
         out.throttleCmd = clampd(currentThrottle - 0.25 * dt, 0.0, 1.0);
+    } else if (m_mcp.atArmSwitch && m_fma.pitch_mode_active == PitchMode::LVL_CHG) {
+        out.applyThrottle = true;
+        const bool climbing = (static_cast<double>(m_mcp.altitudeFt) >= in.indicatedAltFt);
+        if (climbing) {
+            const double maxThr = clampd(m_n1LimitPct * 0.01, 0.0, 0.98);
+            out.throttleCmd = clampd(currentThrottle + 0.12 * dt, 0.0, maxThr);
+        } else {
+            out.throttleCmd = clampd(currentThrottle - 0.18 * dt, 0.08, 1.0); // idle descent
+        }
     } else if (m_mcp.atArmSwitch && m_fma.at_mode_active == ATMode::N1) {
         out.applyThrottle = true;
-        const double maxThr = clampd(in.n1ClimbLimitPct * 0.01, 0.0, 0.90);
+        const double lim = (m_n1LimitPct > 0.0) ? m_n1LimitPct : in.n1ClimbLimitPct;
+        const double maxThr = clampd(lim * 0.01, 0.0, 0.98);
         out.throttleCmd = clampd(currentThrottle + 0.10 * dt, 0.0, maxThr);
     } else if (m_mcp.atArmSwitch && m_fma.at_mode_active == ATMode::MCP_SPD) {
         out.applyThrottle = true;
@@ -566,8 +616,7 @@ void AFDSController::updateLightsAndDisplays() {
     if (m_fma.at_mode_active == ATMode::MCP_SPD)            lights |= MCPLight::SPEED;
     if (m_fma.roll_mode_active == RollMode::HDG_SEL)        lights |= MCPLight::HDG_SEL;
     if (m_fma.roll_mode_active == RollMode::VOR_LOC ||
-        m_fma.roll_mode_armed  == RollMode::VOR_LOC ||
-        m_fma.roll_mode_active == RollMode::LNAV)           lights |= MCPLight::VOR_LOC;
+        m_fma.roll_mode_armed  == RollMode::VOR_LOC)        lights |= MCPLight::VOR_LOC;
     // Deselectable-only philosophy: APP LED extinguishes once both VOR/LOC and G/S are active
     if (m_appArmed)                                         lights |= MCPLight::APP;
     if (m_fma.pitch_mode_active == PitchMode::ALT_HLD)      lights |= MCPLight::ALT_HLD;

@@ -31,6 +31,14 @@ public:
     void setLnavVnavCallbacks(ModeToggleCb onLnav, ModeToggleCb onVnav);
     void setLnavVnavState(bool lnavOn, bool vnavOn);
 
+    // Extended MCP-style callbacks (Option B+C: LVL CHG, SPD INTV, ALT INTV, BANK, N1 LIMIT)
+    using ValueCb = std::function<void(double value)>;
+    void setMcpExtensionCallbacks(ModeToggleCb onLvlChg, ModeToggleCb onSpdIntv,
+                                  std::function<void()> onAltIntv,
+                                  std::function<double()> onCycleBank,
+                                  ValueCb onN1Limit);
+    void setMcpExtensionState(bool lvlChgOn, bool spdIntvOn, double bankDeg, double n1LimitPct);
+
     // Toggle popup visibility (Ctrl+P)
     void toggle(HWND parentHwnd);
     void show(HWND parentHwnd);
@@ -55,6 +63,7 @@ private:
         PROG,
         APPROACH_REF,
         ATC,
+        N1_LIMIT,
         MENU
     };
 
@@ -85,8 +94,17 @@ private:
     bool        m_msgLit      = false;
     bool        m_lnavOn      = false;
     bool        m_vnavOn      = false;
+    bool        m_lvlChgOn    = false;
+    bool        m_spdIntvOn   = false;
+    double      m_bankLimit   = 25.0;
+    double      m_n1LimitPct  = 90.0;
     ModeToggleCb m_onLnav;
     ModeToggleCb m_onVnav;
+    ModeToggleCb m_onLvlChg;
+    ModeToggleCb m_onSpdIntv;
+    std::function<void()>   m_onAltIntv;
+    std::function<double()> m_onCycleBank;
+    ValueCb                 m_onN1Limit;
     float       m_brightness  = 1.0f;
     std::string m_scratchpad;
     bool        m_isMessage   = false;

@@ -1268,6 +1268,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pSndEnv    = hSound ? reinterpret_cast<SndEnvFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(11)))) : nullptr;
     using SndSpeakAtcFn = int(__cdecl*)(const char*, double);
     auto pSndSpeakAtc = hSound ? reinterpret_cast<SndSpeakAtcFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(12)))) : nullptr;
+    using SndApDiscFn = int(__cdecl*)(void);
+    auto pSndApDisc   = hSound ? reinterpret_cast<SndApDiscFn>(reinterpret_cast<void*>(GetProcAddress(hSound, MAKEINTRESOURCEA(13)))) : nullptr;
 
     auto pWxInit     = hWx ? reinterpret_cast<WxInitFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(1)))) : nullptr;
     auto pWxDeinit   = hWx ? reinterpret_cast<WxDeinitFn>(reinterpret_cast<void*>(GetProcAddress(hWx, MAKEINTRESOURCEA(2)))) : nullptr;
@@ -1953,6 +1955,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     openfsx::nav::LnavVnavComputer lnavVnav;
     openfsx::atc::ATCController atcCtrl;
     openfsx::nav::McduWindow mcduWnd;
+    bool lnavActive = false;
+    bool vnavActive = false;
+    bool apN1Hold = false;
+    bool lvlChgActive = false;
+    bool spdIntvActive = false;
+    bool   s_lnavHasLeg = false;
+    double s_lnavDtkDeg = 0.0;
+    double s_lnavXteNm  = 0.0;
+    int    s_vnavTgtAltFt = 0;
+    int    s_vnavTgtVsFpm = 0;
     auto selectApProfileForFolder = [&](const char* folder) {
         using openfsx::afds::AircraftAPType;
         if (!folder) return;
@@ -2172,25 +2184,50 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     });
     mcduWnd.setLnavVnavCallbacks(
         [&](bool on) {
+            // Decoupled from 3D MCP VOR LOC (apNavHold stays untouched)
+            lnavActive = on;
             if (on) {
                 apFdActive = 1;
-                navGpsMode = 1;
-                apNavHold = 1;
                 apHdgHold = 0;
                 apAprHold = 0;
                 afdsCtrl.setFlightDirector(true);
-                afdsCtrl.setNavGpsSwitch(true);
                 afdsCtrl.commandLnav();
-            } else {
-                apNavHold = 0;
             }
         },
         [&](bool on) {
+            // Decoupled from 3D MCP ALT HLD (apAltHold stays untouched)
+            vnavActive = on;
             if (on) {
+                lvlChgActive = false;
                 apFdActive = 1;
                 afdsCtrl.setFlightDirector(true);
                 afdsCtrl.commandVnav();
             }
+        });
+    mcduWnd.setMcpExtensionCallbacks(
+        [&](bool on) {
+            lvlChgActive = on;
+            if (on) {
+                vnavActive = false;
+                apFdActive = 1;
+                apAltHold = 1;
+                afdsCtrl.setFlightDirector(true);
+                afdsCtrl.commandLvlChg();
+            }
+        },
+        [&](bool on) {
+            spdIntvActive = on;
+            afdsCtrl.pressSpdIntv();
+        },
+        [&]() {
+            afdsHeldAltFt = apAltTargetFt;
+            afdsCtrl.pressAltIntv();
+        },
+        [&]() -> double {
+            return afdsCtrl.cycleBankLimit();
+        },
+        [&](double pct) {
+            afdsCtrl.setN1LimitPct(pct);
         });
     std::vector<std::pair<float, float>> userTaxiRoute;
     size_t userTaxiIdx = 0;
@@ -2391,7 +2428,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         atcState.optionCount = 6;
         atcState.aiTrafficCount = static_cast<int>(aiUnits.size());
         if (navDb.buildDirectPlan(activePlan, icao, (strcmp(icao, "LGAV") == 0 ? "LGZA" : "LGAV"),
-                                  static_cast<int>(apAltTargetFt))) {
+                                  25000)) {
             atcCtrl.startSession(navDb, activePlan, 0.0, 5.0);
             syncAtcOverlay();
         }
@@ -3091,6 +3128,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                             } else if (lx >= 88.0f && lx <= 134.0f && ly >= 4.0f && ly <= 62.0f) {
                                 _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
                                             "MCP A/T ARM (%s) [Click: Toggle]", apAtArm ? "ON" : "OFF");
+                            } else if (lx >= 88.0f && lx < 118.0f && ly >= 62.0f && ly <= 88.0f) {
+                                _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
+                                            "MCP N1 (%.0f%% LIM, %s) [Click: Toggle]", afdsCtrl.n1LimitPct(), apN1Hold ? "ON" : "OFF");
                             } else if (lx >= 118.0f && lx <= 156.0f && ly >= 62.0f && ly <= 88.0f) {
                                 _snprintf_s(vcTooltipText, sizeof(vcTooltipText), _TRUNCATE,
                                             "MCP SPEED (%s) [Click: Toggle]", apSpdHold ? "ON" : "OFF");
@@ -3186,13 +3226,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                     apFdActive = !apFdActive;
                                 } else if (lx >= 88.0f && lx <= 134.0f && ly >= 4.0f && ly <= 62.0f && g_lBtnClicked) {
                                     apAtArm = !apAtArm;
-                                    if (!apAtArm) apSpdHold = 0;
+                                    if (!apAtArm) { apSpdHold = 0; apN1Hold = false; }
+                                } else if (lx >= 88.0f && lx < 118.0f && ly >= 62.0f && ly <= 88.0f && g_lBtnClicked) {
+                                    if (apAtArm) {
+                                        apN1Hold = !apN1Hold;
+                                        if (apN1Hold) { apSpdHold = 0; afdsCtrl.pressN1(); }
+                                        else afdsCtrl.pressN1();
+                                    } else {
+                                        apN1Hold = false;
+                                    }
                                 } else if (lx >= 118.0f && lx <= 156.0f && ly >= 62.0f && ly <= 88.0f && g_lBtnClicked) {
                                     // Match FSX autothrottle_arming_required=1: SPEED only engages when A/T ARM is ON
                                     if (apAtArm) {
                                         apSpdHold = !apSpdHold;
-                                        if (apSpdHold && bridge.haveState && bridge.state.airspeedKts > 60.0) {
-                                            apSpdTargetKts = floorf(static_cast<float>(bridge.state.airspeedKts) + 0.5f);
+                                        if (apSpdHold) {
+                                            apN1Hold = false;
+                                            if (bridge.haveState && bridge.state.airspeedKts > 60.0) {
+                                                apSpdTargetKts = floorf(static_cast<float>(bridge.state.airspeedKts) + 0.5f);
+                                            }
                                         }
                                     } else {
                                         apSpdHold = 0;
@@ -3210,11 +3261,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                     int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 266.0f ? 1 : -1) : 0);
                                     if (dir != 0) headingBugDeg = fmodf(headingBugDeg + dir * 5.0f + 360.0f, 360.0f);
                                 } else if (lx >= 248.0f && lx <= 282.0f && ly >= 62.0f && ly <= 84.0f && g_lBtnClicked) {
-                                    if (apFdActive || apMaster) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; } }
+                                    if (apFdActive || apMaster) { apHdgHold = !apHdgHold; if (apHdgHold) { apNavHold = 0; apAprHold = 0; lnavActive = false; mcduWnd.setLnavVnavState(lnavActive, vnavActive); } }
                                 } else if (lx >= 294.0f && lx <= 326.0f && ly >= 40.0f && ly <= 62.0f && g_lBtnClicked) {
-                                    if (apFdActive || apMaster) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; } }
+                                    if (apFdActive || apMaster) { apNavHold = !apNavHold; if (apNavHold) { apHdgHold = 0; apAprHold = 0; lnavActive = false; mcduWnd.setLnavVnavState(lnavActive, vnavActive); } }
                                 } else if (lx >= 294.0f && lx <= 326.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
-                                    if (apFdActive || apMaster) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; } }
+                                    if (apFdActive || apMaster) { apAprHold = !apAprHold; if (apAprHold) { apHdgHold = 0; apNavHold = 0; lnavActive = false; vnavActive = false; mcduWnd.setLnavVnavState(lnavActive, vnavActive); } }
                                 } else if (lx >= 342.0f && lx <= 378.0f && ly >= 30.0f && ly <= 64.0f) {
                                     int dir = (wheelSteps != 0) ? wheelSteps : (g_lBtnClicked ? (lx >= 360.0f ? 1 : -1) : 0);
                                     if (dir != 0) {
@@ -3236,6 +3287,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                 } else if (lx >= 342.0f && lx <= 376.0f && ly >= 64.0f && ly <= 86.0f && g_lBtnClicked) {
                                     if (apFdActive || apMaster) {
                                         apAltHold = !apAltHold;
+                                        if (apAltHold) { vnavActive = false; mcduWnd.setLnavVnavState(lnavActive, vnavActive); }
                                         if (apAltHold && bridge.haveState) {
                                             const double curAlt = bridge.state.altMeters * 3.28084;
                                             const double diff = static_cast<double>(apAltTargetFt) - curAlt;
@@ -4012,8 +4064,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             }
             if (apMaster && !afdsCtrl.isCmdEngaged()) {
                 afdsCtrl.pressCmd(ain);
-            } else if (!apMaster && afdsCtrl.isCmdEngaged()) {
+            } else if (apMaster && afdsCtrl.isCmdEngaged() == false) {
+            }
+            if (!apMaster && afdsCtrl.isCmdEngaged()) {
                 afdsCtrl.disconnectAP();
+                if (pSndApDisc) pSndApDisc();
             }
             // Live nav_core LNAV/VNAV guidance injection into AFDSController
             if (mcduWnd.isVisible()) {
@@ -4033,12 +4088,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 nIn.mcpAltFt   = static_cast<int>(apAltTargetFt);
                 nIn.appHoldOn  = (apAprHold != 0);
                 auto lnavSt = lnavVnav.update(activePlan, nIn);
+                if (lnavSt.handOffToApp) {
+                    lnavActive = false;
+                    vnavActive = false;
+                    mcduWnd.setLnavVnavState(false, false);
+                }
+                s_lnavHasLeg  = lnavSt.hasActiveLeg;
+                s_lnavDtkDeg  = lnavSt.desiredTrackDeg;
+                s_lnavXteNm   = lnavSt.xteNm;
+                s_vnavTgtAltFt = lnavSt.targetAltFt;
+                s_vnavTgtVsFpm = lnavSt.targetVsFpm;
                 if (pG3dSetFmc) {
                     pG3dSetFmc(activePlan.originIcao.c_str(), activePlan.destIcao.c_str(),
                                lnavSt.activeIdent.c_str(), activePlan.cruiseAltFt,
-                               apNavHold != 0 ? 1 : 0,
-                               (afdsCtrl.fma().pitch_mode_active == openfsx::afds::PitchMode::VNAV) ? 1 : 0,
+                               lnavActive ? 1 : 0,
+                               vnavActive ? 1 : 0,
                                lnavSt.distToWpNm);
+                }
+                if (vnavActive && lnavSt.hasActiveLeg) {
+                    const float maxSpdNow = (nIn.altFt < 10000.0) ? 250.0f : 320.0f;
+                    if (!spdIntvActive) {
+                        float tgtSpd = (lnavSt.targetSpeedKts > 0) ? static_cast<float>(lnavSt.targetSpeedKts) : maxSpdNow;
+                        if (tgtSpd > maxSpdNow) tgtSpd = maxSpdNow;
+                        apSpdTargetKts = tgtSpd;
+                    }
+                    // Do NOT force apAltHold=1 (ALT HLD stays decoupled & unlit)
                 }
                 openfsx::afds::AFDSController::RouteGuidance rg;
                 rg.hasActiveLeg    = lnavSt.hasActiveLeg;
@@ -4095,8 +4169,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
         static int    s_prevApMaster = 0, s_prevPitchMode = 0;
         static double s_apLogTimer = 0.0;
         const int pitchMode = (apAprHold && gState.nav1HasGs) ? 1
+                            : (vnavActive && s_lnavHasLeg ? 4
                             : (apAltHold ? 2
-                            : (fabs(static_cast<double>(apVsTargetFpm)) > 10.0 ? 3 : 0));
+                            : (fabs(static_cast<double>(apVsTargetFpm)) > 10.0 ? 3 : 0)));
 
         // Reset PID integrators & previous errors on CMD OFF->ON transition or pitch mode change
         const bool cmdRising = (apMaster != 0 && s_prevApMaster == 0);
@@ -4114,9 +4189,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             const double maxPitchVel = (altFtNow < 20000.0) ? 2.0 : ((altFtNow > 28000.0) ? 1.5 : (2.0 - 0.5 * (altFtNow - 20000.0) / 8000.0));
             const double maxBankVel = 3.0;
 
-            // --- Lateral guidance (HDG SEL / VOR LOC / APP) ---
+            // --- Lateral guidance (LNAV / HDG SEL / VOR LOC / APP) ---
             double desiredHdg = st.headingDeg;
-            if (apHdgHold) {
+            if (lnavActive && s_lnavHasLeg) {
+                desiredHdg = s_lnavDtkDeg;
+            } else if (apHdgHold) {
                 desiredHdg = headingBugDeg;
             } else if (apNavHold) {
                 if (navGpsMode && gpsMap.activeWptIdent[0]) {
@@ -4130,8 +4207,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                 desiredHdg = obs1Deg + static_cast<double>(gState.nav1Cdi) * 35.0;
             }
             double hdgErr = wrap180d(desiredHdg - st.headingDeg);
+            const double bankLim = afdsCtrl.bankLimitDeg();
             double tgtBank = hdgErr * 1.2;
-            if (tgtBank < -25.0) tgtBank = -25.0; else if (tgtBank > 25.0) tgtBank = 25.0;
+            if (tgtBank < -bankLim) tgtBank = -bankLim; else if (tgtBank > bankLim) tgtBank = bankLim;
             double dBank = tgtBank - s_apCmdBank;
             double maxDBank = maxBankVel * apDt;
             if (dBank > maxDBank) dBank = maxDBank; else if (dBank < -maxDBank) dBank = -maxDBank;
@@ -4147,6 +4225,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             // --- Cascaded vertical guidance: alt_error -> target_vs [-1500,+1500] -> target_pitch [-8,+12] -> elevator_cmd [-0.5,+0.5] ---
             double tgtVsFpm = 0.0;
             double tgtPitchDeg = st.pitchDeg;
+            bool   inAltDeadband = false;
             if (pitchMode == 1) { // APP GS
                 tgtPitchDeg = -3.0 + static_cast<double>(gState.nav1Gs) * 4.0;
             } else if (pitchMode == 2) { // ALT HLD / ALT ACQ toward MCP altitude if >200 ft away
@@ -4154,23 +4233,58 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                                     ? static_cast<double>(apAltTargetFt)
                                     : static_cast<double>(afdsHeldAltFt);
                 double altErrFt = targetAltNow - altFtNow;
-                if (fabs(altErrFt) <= 100.0) {
+                if (fabs(altErrFt) <= 150.0) {
                     apVsTargetFpm = 0.0f;
                 } else if (altErrFt > 200.0 && apVsTargetFpm <= 0.0f) {
-                    apVsTargetFpm = 2100.0f;
+                    apVsTargetFpm = 2150.0f;
                 } else if (altErrFt < -200.0 && apVsTargetFpm >= 0.0f) {
-                    apVsTargetFpm = -2000.0f;
+                    apVsTargetFpm = -1800.0f;
                 }
                 bool   hasUserVs = (fabs(static_cast<double>(apVsTargetFpm)) >= 100.0);
-                double climbCap = hasUserVs ? fabs(static_cast<double>(apVsTargetFpm)) : 2100.0;
-                double descCap  = hasUserVs ? fabs(static_cast<double>(apVsTargetFpm)) : 2000.0;
-                tgtVsFpm = altErrFt * 3.0;
+                double climbCap = hasUserVs ? fabs(static_cast<double>(apVsTargetFpm)) : 2150.0;
+                double descCap  = hasUserVs ? fabs(static_cast<double>(apVsTargetFpm)) : 1800.0;
+                if (fabs(altErrFt) <= 12.0) {
+                    tgtVsFpm = 0.0;
+                    inAltDeadband = true;
+                } else if (fabs(altErrFt) <= 150.0) {
+                    tgtVsFpm = altErrFt * 1.4; // Gentle proportional settle to prevent pulsing
+                } else {
+                    tgtVsFpm = altErrFt * 2.5;
+                }
                 if (tgtVsFpm < -descCap) tgtVsFpm = -descCap; else if (tgtVsFpm > climbCap) tgtVsFpm = climbCap;
-                tgtPitchDeg = (tgtVsFpm - st.verticalSpeedFpm) * 0.008;
-            } else if (pitchMode == 3) { // VS hold
-                tgtVsFpm = static_cast<double>(apVsTargetFpm);
+                tgtPitchDeg = (tgtVsFpm - st.verticalSpeedFpm) * 0.0065;
+            } else if (pitchMode == 4) { // Dedicated VNAV (decoupled from ALT HLD)
+                const double tgtAlt = (s_vnavTgtAltFt > 0) ? static_cast<double>(s_vnavTgtAltFt)
+                                                           : static_cast<double>(activePlan.cruiseAltFt);
+                const double altErrFt = tgtAlt - altFtNow;
+                if (fabs(altErrFt) <= 12.0) {
+                    tgtVsFpm = 0.0;
+                    inAltDeadband = true;
+                } else if (fabs(altErrFt) <= 150.0) {
+                    tgtVsFpm = altErrFt * 1.4;
+                } else if (altErrFt > 0.0) {
+                    tgtVsFpm = (s_vnavTgtVsFpm > 0) ? static_cast<double>(s_vnavTgtVsFpm) : 2150.0;
+                    if (altErrFt < 400.0) tgtVsFpm = fmin(tgtVsFpm, altErrFt * 2.8);
+                } else {
+                    tgtVsFpm = (s_vnavTgtVsFpm < 0) ? static_cast<double>(s_vnavTgtVsFpm) : -1800.0;
+                    if (fabs(altErrFt) < 400.0) tgtVsFpm = fmax(tgtVsFpm, altErrFt * 2.8);
+                }
+                if (tgtVsFpm < -2600.0) tgtVsFpm = -2600.0; else if (tgtVsFpm > 2500.0) tgtVsFpm = 2500.0;
+                tgtPitchDeg = (tgtVsFpm - st.verticalSpeedFpm) * 0.0065;
+            } else if (pitchMode == 3) { // VS hold with automatic MCP altitude capture
+                const double altErr = static_cast<double>(apAltTargetFt) - altFtNow;
+                const double leadFt = fmax(120.0, fabs(static_cast<double>(apVsTargetFpm)) * 0.1);
+                const bool   closing = (altErr * static_cast<double>(apVsTargetFpm)) > 0.0;
+                if (closing && fabs(altErr) <= leadFt) {
+                    apAltHold = 1;
+                    afdsHeldAltFt = apAltTargetFt;
+                    apVsTargetFpm = 0.0f;
+                    tgtVsFpm = altErr * 1.4;
+                } else {
+                    tgtVsFpm = static_cast<double>(apVsTargetFpm);
+                }
                 if (tgtVsFpm < -2500.0) tgtVsFpm = -2500.0; else if (tgtVsFpm > 2500.0) tgtVsFpm = 2500.0;
-                tgtPitchDeg = (tgtVsFpm - st.verticalSpeedFpm) * 0.008;
+                tgtPitchDeg = (tgtVsFpm - st.verticalSpeedFpm) * 0.0065;
             }
             if (tgtPitchDeg < -8.0) tgtPitchDeg = -8.0; else if (tgtPitchDeg > 12.0) tgtPitchDeg = 12.0;
             double dPitch = tgtPitchDeg - s_apCmdPitch;
@@ -4180,10 +4294,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
             double pitchErr = s_apCmdPitch - st.pitchDeg;
             double pitchDeriv = (pitchErr - s_apElevPrevErr) / apDt;
             s_apElevPrevErr = pitchErr;
-            s_apElevI += pitchErr * apDt * 0.025;
+            if (inAltDeadband) {
+                s_apElevI *= 0.96; // Gently bleed integrator windup when locked flat
+            } else {
+                s_apElevI += pitchErr * apDt * 0.020;
+            }
             if (s_apElevI < -0.25) s_apElevI = -0.25; else if (s_apElevI > 0.25) s_apElevI = 0.25;
             // POSITIVE sign: bridge.elevator > 0 = pull back (nose up); sim1_shim negates it for JSBSim
-            double elevatorCmd = +(pitchErr * 0.08 + s_apElevI + pitchDeriv * 0.012);
+            double elevatorCmd = +(pitchErr * 0.07 + s_apElevI + pitchDeriv * 0.020);
             if (elevatorCmd < -0.5) elevatorCmd = -0.5; else if (elevatorCmd > 0.5) elevatorCmd = 0.5;
 
             apOutElev = elevatorCmd;

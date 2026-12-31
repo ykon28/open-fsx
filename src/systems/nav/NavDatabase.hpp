@@ -122,7 +122,7 @@ struct FlightPlan {
     std::string sidName;
     std::string starName;
     std::string approachName;
-    int         cruiseAltFt = 32000;
+    int         cruiseAltFt = 25000;
     std::vector<NavRouteLeg> activeRoute;
 
     void clear() {
@@ -133,7 +133,7 @@ struct FlightPlan {
         sidName.clear();
         starName.clear();
         approachName.clear();
-        cruiseAltFt = 32000;
+        cruiseAltFt = 25000;
         activeRoute.clear();
     }
 };

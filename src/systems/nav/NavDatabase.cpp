@@ -271,27 +271,29 @@ LnavVnavState LnavVnavComputer::update(FlightPlan& plan, const AircraftNavInputs
         }
     }
 
-    int cmdSpd = (wp.speedKts > 0) ? wp.speedKts : ((ac.altFt < 10000.0) ? 250 : 300);
+    int cmdSpd = (wp.speedKts > 0) ? wp.speedKts : ((ac.altFt < 10000.0) ? 250 : 320);
     if (ac.altFt < 10000.0) cmdSpd = std::min(cmdSpd, 250);
-    st.targetSpeedKts = std::max(140, std::min(330, cmdSpd));
+    else                    cmdSpd = std::min(cmdSpd, 320);
+    st.targetSpeedKts = std::max(140, cmdSpd);
 
     const int desiredAlt = hasConstr ? targetAlt : ac.mcpAltFt;
     st.targetAltFt = desiredAlt;
 
     if (desiredAlt > ac.altFt + 100.0) {
-        st.targetVsFpm = (ac.altFt < 18000.0) ? 2200 : 1400;
+        st.targetVsFpm = (ac.altFt < 18000.0) ? 2150 : 1600;
         st.inDescent   = false;
     } else if (hasConstr && desiredAlt < ac.altFt - 100.0) {
         const double altDiff   = ac.altFt - static_cast<double>(desiredAlt);
-        const double todDistNm = altDiff / 318.4; // ~3.0° descent path
+        // -1800 fpm descent at ~290 kt GS -> ~372 ft/NM
+        const double todDistNm = altDiff / 372.4;
         st.todDistNm           = todDistNm;
         if (distToConstr <= todDistNm + 1.0 && distToConstr > 0.2) {
             st.inDescent = true;
             const double gs = std::max(ac.gsKts, 120.0);
             double reqVs = -(gs / 60.0) * (altDiff / distToConstr);
-            int vs = static_cast<int>(std::max(-3500.0, std::min(-300.0, reqVs)));
-            if (ac.iasKts > 325.0)                vs = std::max(vs, -300);
-            else if (ac.iasKts > 310.0)           vs = std::max(vs, -1000);
+            int vs = static_cast<int>(std::max(-2600.0, std::min(-1800.0, reqVs)));
+            if (ac.iasKts > 325.0)                vs = std::max(vs, -500);
+            else if (ac.iasKts > 315.0)           vs = std::max(vs, -1200);
             else if (ac.iasKts > cmdSpd + 15.0)   vs = std::max(vs, -1500);
             st.targetVsFpm = (vs / 100) * 100;
         } else {

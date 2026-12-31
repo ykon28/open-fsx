@@ -227,6 +227,43 @@ static void test_at_interlock() {
     std::printf("  [PASS] test_at_interlock\n");
 }
 
+static void test_lvl_chg_n1_bank_and_intv() {
+    AFDSController afds;
+    AFDSSimInputs in = makeAirborneInputs();
+    afds.setFlightDirector(true);
+    afds.setAtArm(true);
+
+    // N1 thrust limit
+    afds.setN1LimitPct(98.0);
+    assert(std::fabs(afds.n1LimitPct() - 98.0) < 0.01);
+    afds.pressN1();
+    assert(afds.fma().at_mode_active == ATMode::N1);
+    AFDSOutputs n1Out = afds.update(in, 0.5);
+    assert(n1Out.applyThrottle && n1Out.throttleCmd > 0.5);
+
+    // Bank limit cycling (25 -> 30 -> 10 -> 15 -> 20 -> 25)
+    assert(std::fabs(afds.cycleBankLimit() - 30.0) < 0.01);
+    assert(std::fabs(afds.cycleBankLimit() - 10.0) < 0.01);
+    assert(std::fabs(afds.cycleBankLimit() - 15.0) < 0.01);
+    assert(std::fabs(afds.cycleBankLimit() - 20.0) < 0.01);
+    assert(std::fabs(afds.cycleBankLimit() - 25.0) < 0.01);
+
+    // LVL CHG pitch-for-speed & auto-capture
+    afds.commandLvlChg();
+    assert(afds.fma().pitch_mode_active == PitchMode::LVL_CHG);
+    assert(afds.pressCmd(in));
+    AFDSOutputs lcOut = afds.update(in, 0.5);
+    assert(lcOut.applyServos);
+
+    // SPD INTV / ALT INTV toggles
+    afds.pressSpdIntv();
+    assert(afds.isSpdIntvActive());
+    afds.pressAltIntv();
+    assert(afds.isAltIntvActive());
+
+    std::printf("  [PASS] test_lvl_chg_n1_bank_and_intv\n");
+}
+
 int main() {
     std::printf("Running 64-bit B737-800 AFDS/MCP unit tests...\n");
     test_cmd_engagement_gates();
@@ -235,6 +272,7 @@ int main() {
     test_vs_alt_acq_alt_hld_capture();
     test_app_led_and_autoland_sequence();
     test_at_interlock();
-    std::printf("All 6 AFDS tests passed!\n");
+    test_lvl_chg_n1_bank_and_intv();
+    std::printf("All 7 AFDS tests passed!\n");
     return 0;
 }

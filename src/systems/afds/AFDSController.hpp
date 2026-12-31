@@ -35,6 +35,14 @@ public:
     void commandLnav();
     void commandVnav();
     void commandToga();
+    void pressSpdIntv();
+    void pressAltIntv();
+    double cycleBankLimit(); // Cycles 10 -> 15 -> 20 -> 25 -> 30 deg
+    void setN1LimitPct(double pct);
+    double n1LimitPct() const { return m_n1LimitPct; }
+    bool isSpdIntvActive() const { return m_spdIntvActive; }
+    bool isAltIntvActive() const { return m_altIntvActive; }
+    double bankLimitDeg() const { return m_defaultBankLimitDeg; }
 
     // --- Physical FSX MCP Rotary Knobs & Thumbwheel (5) ---
     void adjustCourse(int deltaDeg);
@@ -93,6 +101,9 @@ private:
     double m_cwsHoldPitchDeg   = 0.0;
     double m_cwsHoldBankDeg    = 0.0;
     double m_defaultBankLimitDeg = 25.0;
+    double m_n1LimitPct          = 90.0;
+    bool   m_spdIntvActive       = false;
+    bool   m_altIntvActive       = false;
 
     // Single-CMD Autoland state (adapted for FSX single CMD/FD/COURSE)
     bool   m_autolandArmed       = false;
