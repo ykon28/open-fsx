@@ -18,6 +18,7 @@
 #include "fsx_acexml_gauge.h"
 #include "fsx_autogen_spb.h"
 #include "../src/rendering/fsx_lighting.h"
+#include "../src/rendering/fsx_terrain_quadtree.h"
 
 using namespace DirectX;
 
@@ -46,6 +47,7 @@ struct FrameConstants {
     XMFLOAT4   waterTimeX;  // layer 1, 2, 3, detail fTimeX
     XMFLOAT4   waterTimeY;  // layer 1, 2, 3, detail fTimeY
     XMFLOAT4X4 worldMat;
+    XMFLOAT4   terrainRectInner; // x = innerBaseX, y = innerBaseZ, z = innerInvSpan, w = hasInnerWaterMask
 };
 
 const char* kCleanRoomHlsl1 = R"(
@@ -78,6 +80,7 @@ StructuredBuffer<DynamicLight> g_dynLights : register(t13);
 Texture2DArray<float>          g_shadowCsm : register(t14);
 Texture2D                      g_specTex   : register(t15);
 Texture2D                      g_bumpTex   : register(t16);
+Texture2D                      g_waterMaskInner : register(t17);
 SamplerState g_samp          : register(s0);
 SamplerState g_clampSamp     : register(s1);
 SamplerState g_waterBumpSamp : register(s2);
@@ -104,6 +107,7 @@ cbuffer FrameConstants : register(b0) {
     float4 waterTimeX;
     float4 waterTimeY;
     matrix worldMat;
+    float4 terrainRectInner;
 };
 struct VS_IN {
     float3 pos    : POSITION;
@@ -510,14 +514,23 @@ const char* kCleanRoomHlsl2 = R"(
         return float4(finalCol, cloudAlpha * distFade);
     }
 
-    if (terrainRect.w < -0.5f && wPos.y < 1.0f) discard;
+    if (terrainRect.w < -0.5f && wPos.y < 3.5f) discard;
     float blueDom = (texFlags.y < -0.5f) ? -1.0f : min(input.col.b - input.col.g * 1.12f, input.col.b - input.col.r * 1.45f);
     bool hasSdfMask = (terrainRect.w > 0.5f && texFlags.y >= -0.5f);
     float shoreDistM = -300.0f;
     float vecMaskVal = 0.0f;
+    float innerWmWeight = 0.0f;
+    float2 innerMaskUV = float2(0.0f, 0.0f);
     if (hasSdfMask) {
         float2 maskUV = (input.worldPos.xz - terrainRect.xy) * terrainRect.z;
         float2 wmRG = g_waterMask.Sample(g_clampSamp, maskUV).rg;
+        if (terrainRectInner.w > 0.5f) {
+            innerMaskUV = (input.worldPos.xz - terrainRectInner.xy) * terrainRectInner.z;
+            float2 wmInnerRG = g_waterMaskInner.Sample(g_clampSamp, innerMaskUV).rg;
+            float edgeD = min(min(innerMaskUV.x, 1.0f - innerMaskUV.x), min(innerMaskUV.y, 1.0f - innerMaskUV.y));
+            innerWmWeight = smoothstep(0.02f, 0.10f, edgeD);
+            wmRG = lerp(wmRG, wmInnerRG, innerWmWeight);
+        }
         vecMaskVal = wmRG.r;
         // Signed distance in [-1, +1] mapped to [-300 m, +300 m] (0 = exact shoreline)
         blueDom = (wmRG.g - 0.5f) * 2.0f;
@@ -723,12 +736,20 @@ const char* kCleanRoomHlsl2 = R"(
 
         // Refract waves near the coast so swells & ripples naturally turn and roll toward the shoreline
         if (hasSdfMask && shoreDistM < 300.0f && waveDistAtten > 0.01f) {
-            float2 muv = (input.worldPos.xz - terrainRect.xy) * terrainRect.z;
             const float eps = 1.0f / 2048.0f;
-            float gL = g_waterMask.SampleLevel(g_clampSamp, muv - float2(eps, 0.0f), 1.0f).g;
-            float gR = g_waterMask.SampleLevel(g_clampSamp, muv + float2(eps, 0.0f), 1.0f).g;
-            float gD = g_waterMask.SampleLevel(g_clampSamp, muv - float2(0.0f, eps), 1.0f).g;
-            float gU = g_waterMask.SampleLevel(g_clampSamp, muv + float2(0.0f, eps), 1.0f).g;
+            float gL, gR, gD, gU;
+            if (innerWmWeight > 0.5f) {
+                gL = g_waterMaskInner.SampleLevel(g_clampSamp, innerMaskUV - float2(eps, 0.0f), 1.0f).g;
+                gR = g_waterMaskInner.SampleLevel(g_clampSamp, innerMaskUV + float2(eps, 0.0f), 1.0f).g;
+                gD = g_waterMaskInner.SampleLevel(g_clampSamp, innerMaskUV - float2(0.0f, eps), 1.0f).g;
+                gU = g_waterMaskInner.SampleLevel(g_clampSamp, innerMaskUV + float2(0.0f, eps), 1.0f).g;
+            } else {
+                float2 muv = (input.worldPos.xz - terrainRect.xy) * terrainRect.z;
+                gL = g_waterMask.SampleLevel(g_clampSamp, muv - float2(eps, 0.0f), 1.0f).g;
+                gR = g_waterMask.SampleLevel(g_clampSamp, muv + float2(eps, 0.0f), 1.0f).g;
+                gD = g_waterMask.SampleLevel(g_clampSamp, muv - float2(0.0f, eps), 1.0f).g;
+                gU = g_waterMask.SampleLevel(g_clampSamp, muv + float2(0.0f, eps), 1.0f).g;
+            }
             // g decreases from ocean (1) -> shore (0.5) -> land (0), so -grad points toward the coast
             float2 shoreGrad = float2(gL - gR, gD - gU);
             float gLen = length(shoreGrad);
@@ -852,6 +873,14 @@ ID3D11PixelShader*       g_ps           = nullptr;
 ID3D11InputLayout*       g_layout       = nullptr;
 ID3D11Buffer*            g_terrainVb    = nullptr;
 ID3D11Buffer*            g_terrainIb    = nullptr;
+// Quadtree LOD terrain buffers (levels 0..4, 550 m -> 34.375 m, crack-free 2:1 balanced)
+ID3D11Buffer*            g_qtVb         = nullptr;
+ID3D11Buffer*            g_qtIb         = nullptr;
+UINT                     g_qtVbCap      = 0;
+UINT                     g_qtIbCap      = 0;
+UINT                     g_qtIdxCount   = 0;
+size_t                   g_qtLeafCount  = 0;
+bool                     g_qtLoggedOnce = false;
 ID3D11Buffer*            g_runwayVb     = nullptr;
 ID3D11Buffer*            g_apBgVb       = nullptr;
 ID3D11Buffer*            g_mdlVb        = nullptr;
@@ -921,6 +950,8 @@ ID3D11ShaderResourceView* g_waterCapSrv  = nullptr;
 ID3D11ShaderResourceView* g_detTexSrv    = nullptr;
 ID3D11Texture2D*          g_waterMaskTex = nullptr;
 ID3D11ShaderResourceView* g_waterMaskSrv = nullptr;
+ID3D11Texture2D*          g_waterMaskInnerTex = nullptr;
+ID3D11ShaderResourceView* g_waterMaskInnerSrv = nullptr;
 ID3D11Texture2D*          g_waterReflTex   = nullptr;
 ID3D11ShaderResourceView* g_waterReflSrv   = nullptr;
 ID3D11RenderTargetView*   g_waterReflRtv   = nullptr;
@@ -934,6 +965,14 @@ float                     g_terrainBaseX = 0.0f;
 float                     g_terrainBaseZ = 0.0f;
 float                     g_terrainInvSpan = 0.0f;
 bool                      g_hasWaterMask = false;
+float                     g_wmInnerBaseX = 0.0f;
+float                     g_wmInnerBaseZ = 0.0f;
+float                     g_wmInnerInvSpan = 0.0f;
+bool                      g_hasWaterMaskInner = false;
+constexpr int             kWaterMaskN = 2048;
+constexpr float           kInnerWmSpanM = 16384.0f; // 16.384 x 16.384 km -> 8.0 m/texel (8.6x finer than outer 68.75 m/texel)
+constexpr float           kWaterMaskSdfRangeM = 300.0f;
+bool                      g_wmLoggedOnce = false;
 ID3D11DepthStencilState*  g_dsCloud     = nullptr;
 ID3D11RasterizerState*    g_rsCloud     = nullptr;
 ID3D11Buffer*             g_skyVb       = nullptr;
@@ -1487,6 +1526,7 @@ struct TerrainBatch {
     bool blended;
 };
 std::vector<TerrainBatch> g_terrainBatches;
+std::vector<TerrainBatch> g_qtBatches;
 std::unordered_map<std::string, ID3D11ShaderResourceView*> g_lcSrvCache;
 std::unordered_map<std::string, std::vector<std::string>>  g_lcVarsCache;
 
@@ -1573,10 +1613,18 @@ struct ChunkBuildResult {
     std::vector<std::string>     cornerPrefixes;
     std::vector<uint32_t>        cornerSeeds;
     std::vector<uint8_t>         waterMaskBuf;
+    std::vector<uint8_t>         waterMaskInnerBuf;
+    float                        wmInnerBaseX = 0.0f, wmInnerBaseZ = 0.0f, wmInnerSpan = kInnerWmSpanM;
     std::vector<AgnTexBucketCpu> agnTreeBuckets;
     std::vector<AgnTexBucketCpu> agnBldgBuckets;
+    // Quadtree LOD leaf output (built async on worker thread)
+    std::vector<openfsx::rendering::QuadtreeLeaf> qtLeaves;
+    std::vector<VertexPosColor>                   qtPatchVerts; // qtLeaves.size() * 81 (9x9 stitched per leaf)
+    std::vector<std::string>                      qtPrefixes;   // qtLeaves.size() * 81
+    std::vector<uint32_t>                         qtSeeds;      // qtLeaves.size() * 81
     size_t                       apBgCount = 0;
     bool                         hasWaterMask = false;
+    bool                         hasWaterMaskInner = false;
 };
 std::thread       g_chunkWorker;
 std::atomic<bool> g_chunkBuilding{false};
@@ -2388,8 +2436,8 @@ void PS_ShadowAlpha(VS_OUT input) {
 
     {
         D3D11_TEXTURE2D_DESC wmd = {};
-        wmd.Width = 2048;
-        wmd.Height = 2048;
+        wmd.Width = kWaterMaskN;
+        wmd.Height = kWaterMaskN;
         wmd.MipLevels = 0; // Full mipmap chain for clean distant coastlines
         wmd.ArraySize = 1;
         wmd.Format = DXGI_FORMAT_R8G8_UNORM; // R = AA water mask, G = signed distance to shore (-300m..+300m)
@@ -2397,13 +2445,17 @@ void PS_ShadowAlpha(VS_OUT input) {
         wmd.Usage = D3D11_USAGE_DEFAULT;
         wmd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         wmd.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        D3D11_SHADER_RESOURCE_VIEW_DESC wsd = {};
+        wsd.Format = wmd.Format;
+        wsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        wsd.Texture2D.MipLevels = static_cast<UINT>(-1);
+        wsd.Texture2D.MostDetailedMip = 0;
         if (SUCCEEDED(g_dev->CreateTexture2D(&wmd, nullptr, &g_waterMaskTex)) && g_waterMaskTex) {
-            D3D11_SHADER_RESOURCE_VIEW_DESC wsd = {};
-            wsd.Format = wmd.Format;
-            wsd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            wsd.Texture2D.MipLevels = static_cast<UINT>(-1);
-            wsd.Texture2D.MostDetailedMip = 0;
             g_dev->CreateShaderResourceView(g_waterMaskTex, &wsd, &g_waterMaskSrv);
+        }
+        // High-res inner camera bubble water mask (16.384 x 16.384 km -> 8.0 m/texel)
+        if (SUCCEEDED(g_dev->CreateTexture2D(&wmd, nullptr, &g_waterMaskInnerTex)) && g_waterMaskInnerTex) {
+            g_dev->CreateShaderResourceView(g_waterMaskInnerTex, &wsd, &g_waterMaskInnerSrv);
         }
     }
 
@@ -2777,6 +2829,8 @@ void __cdecl G3D_Deinit(void) {
     if (g_vecVb) { g_vecVb->Release(); g_vecVb = nullptr; }
     if (g_detTexSrv) { g_detTexSrv->Release(); g_detTexSrv = nullptr; }
     g_hasWaterMask = false;
+    g_hasWaterMaskInner = false;
+    g_wmLoggedOnce = false;
     if (g_vfxVb) { g_vfxVb->Release(); g_vfxVb = nullptr; }
     for (auto& kv : g_fxTexCache) if (kv.second) kv.second->Release();
     g_fxTexCache.clear();
@@ -2790,6 +2844,7 @@ void __cdecl G3D_Deinit(void) {
     g_lcSrvCache.clear();
     g_lcVarsCache.clear();
     g_terrainBatches.clear();
+    g_qtBatches.clear();
     for (auto* srv : g_mdlSrvs) if (srv) srv->Release();
     g_mdlSrvs.clear();
     g_mdlBatches.clear();
@@ -2832,6 +2887,8 @@ void __cdecl G3D_Deinit(void) {
     if (g_waterReflTex)   { g_waterReflTex->Release();   g_waterReflTex = nullptr; }
     g_lastCldVertCount = 0;
     g_lastCldSrv = nullptr;
+    if (g_waterMaskInnerSrv) { g_waterMaskInnerSrv->Release(); g_waterMaskInnerSrv = nullptr; }
+    if (g_waterMaskInnerTex) { g_waterMaskInnerTex->Release(); g_waterMaskInnerTex = nullptr; }
     if (g_waterMaskSrv)  { g_waterMaskSrv->Release();  g_waterMaskSrv = nullptr; }
     if (g_waterMaskTex)  { g_waterMaskTex->Release();  g_waterMaskTex = nullptr; }
     if (g_waterBumpSamp) { g_waterBumpSamp->Release(); g_waterBumpSamp = nullptr; }
@@ -2948,6 +3005,9 @@ void __cdecl G3D_Deinit(void) {
     g_agnCache.clear();
     g_apBgVerts.clear();
     g_apBgBatches.clear();
+    if (g_qtIb)      { g_qtIb->Release();      g_qtIb = nullptr; }
+    if (g_qtVb)      { g_qtVb->Release();      g_qtVb = nullptr; }
+    g_qtVbCap = 0; g_qtIbCap = 0; g_qtIdxCount = 0; g_qtLeafCount = 0;
     if (g_terrainIb) { g_terrainIb->Release(); g_terrainIb = nullptr; }
     g_mdlIdxCount = 0;
     g_runwayVerts.clear();
@@ -4118,160 +4178,247 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
         fillGridRows(0, kGridN);
     }
 
-    res.hasWaterMask = false;
-    if (g_pTerrRastWm || g_pTerrIsWater) {
-        constexpr int wmN = 2048; // 18.75 m/texel (4x sharper than previous 1024x1024)
-        constexpr int kMaxDistTex = 16; // 16 * 18.75 m = 300 m signed distance range
-        const size_t nPix = static_cast<size_t>(wmN) * static_cast<size_t>(wmN);
-        std::vector<uint8_t> rawMask(nPix, 0);
-        const double minLat = g_originLat + static_cast<double>(baseZ) / 111130.55;
-        const double maxLat = g_originLat + static_cast<double>(baseZ + totalSpan) / 111130.55;
-        const double minLon = g_originLon + static_cast<double>(baseX) / metersPerDegLon;
-        const double maxLon = g_originLon + static_cast<double>(baseX + totalSpan) / metersPerDegLon;
-        if (g_pTerrRastWm) {
-            g_pTerrRastWm(minLat, minLon, maxLat, maxLon, wmN, wmN, rawMask.data());
-        } else {
-            const float texStep = totalSpan / static_cast<float>(wmN);
-            auto fillWmRows = [&](int y0, int y1) {
-                for (int py = y0; py < y1; ++py) {
-                    float wz = baseZ + (static_cast<float>(py) + 0.5f) * texStep;
-                    double lat = g_originLat + static_cast<double>(wz) / 111130.55;
-                    for (int px = 0; px < wmN; ++px) {
-                        float wx = baseX + (static_cast<float>(px) + 0.5f) * texStep;
-                        double lon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
-                        rawMask[static_cast<size_t>(py * wmN + px)] = g_pTerrIsWater(lat, lon) ? 255 : 0;
-                    }
-                }
-            };
-            if (nWorkers > 1) {
-                std::vector<std::thread> wmWorkers;
-                wmWorkers.reserve(static_cast<size_t>(nWorkers));
-                for (int w = 0; w < nWorkers; ++w) {
-                    wmWorkers.emplace_back(fillWmRows, (w * wmN) / nWorkers, ((w + 1) * wmN) / nWorkers);
-                }
-                for (auto& t : wmWorkers) t.join();
-            } else {
-                fillWmRows(0, wmN);
-            }
-        }
+    // Build crack-free 2:1 balanced Quadtree LOD terrain mesh (550 m horizon -> 34.375 m near aircraft)
+    openfsx::rendering::build_terrain_quadtree(baseX, baseZ, centerX, centerZ, res.qtLeaves);
+    {
+        constexpr int PV = openfsx::rendering::QuadtreeConfig::kPatchVerts; // 9
+        constexpr int P2 = PV * PV; // 81
+        const size_t nLeaves = res.qtLeaves.size();
+        res.qtPatchVerts.resize(nLeaves * P2);
+        res.qtPrefixes.assign(nLeaves * P2, std::string());
+        res.qtSeeds.assign(nLeaves * P2, 0u);
 
-        // Compute fast 2-pass Chamfer 3-4 signed distance transform (clamped to +/-300 m).
-        // Gives razor-sharp anti-aliased coastlines, real beach widths, and bathymetry.
-        constexpr uint8_t kInf = static_cast<uint8_t>(kMaxDistTex * 3 + 1);
-        std::vector<uint8_t> dWater(nPix), dLand(nPix);
-        for (size_t i = 0; i < nPix; ++i) {
-            if (rawMask[i] >= 128) { dWater[i] = kInf; dLand[i] = 0; }
-            else                   { dWater[i] = 0;    dLand[i] = kInf; }
-        }
-        auto chamferPass = [&](std::vector<uint8_t>& d) {
-            // Forward pass (top-left -> bottom-right)
-            for (int y = 0; y < wmN; ++y) {
-                size_t row = static_cast<size_t>(y) * wmN;
-                for (int x = 0; x < wmN; ++x) {
-                    uint8_t v = d[row + x];
-                    if (v == 0) continue;
-                    if (x > 0) {
-                        uint8_t c = static_cast<uint8_t>(d[row + x - 1] + 3);
-                        if (c < v) v = c;
-                    }
-                    if (y > 0) {
-                        size_t prow = row - wmN;
-                        uint8_t c = static_cast<uint8_t>(d[prow + x] + 3);
-                        if (c < v) v = c;
-                        if (x > 0) {
-                            uint8_t cd = static_cast<uint8_t>(d[prow + x - 1] + 4);
-                            if (cd < v) v = cd;
-                        }
-                        if (x + 1 < wmN) {
-                            uint8_t cd = static_cast<uint8_t>(d[prow + x + 1] + 4);
-                            if (cd < v) v = cd;
+        auto buildLeafRange = [&](size_t l0, size_t l1) {
+            for (size_t li = l0; li < l1; ++li) {
+                const auto& leaf = res.qtLeaves[li];
+                const size_t base = li * P2;
+                for (int gz = 0; gz < PV; ++gz) {
+                    const float wz = leaf.minZ + static_cast<float>(gz) * leaf.cellSizeM;
+                    const double lat = g_originLat + static_cast<double>(wz) / 111130.55;
+                    for (int gx = 0; gx < PV; ++gx) {
+                        const float wx = leaf.minX + static_cast<float>(gx) * leaf.cellSizeM;
+                        const float wy = terrain_height(wx, wz);
+                        float r = 0.0f, g = 0.0f, b = 0.0f;
+                        terrain_color(wy, r, g, b);
+                        if (useTerrainTex && wy > 0.5f) { r = 1.0f; g = 1.0f; b = 1.0f; }
+                        const double lon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
+                        const float u = static_cast<float>((lon - origLon0) / kQ15DLon);
+                        const float v = static_cast<float>((origLat1 - lat) / kQ15DLat);
+                        const size_t idx = base + static_cast<size_t>(gz * PV + gx);
+                        res.qtPatchVerts[idx] = {wx, wy, wz, r, g, b, 1.0f, u, v, 0,0,0,0};
+                        if (wy > 0.5f && g_pTerrLcTex) {
+                            char prefix[32] = {};
+                            if (g_pTerrLcTex(lat, lon, 6, prefix, sizeof(prefix)) == 0) {
+                                res.qtPrefixes[idx] = prefix;
+                                int32_t qx = 0, qy = 0;
+                                fsx_qmid15_from_latlon(lat, lon, qx, qy);
+                                res.qtSeeds[idx] = fsx_qmid15_seed(qx, qy);
+                            }
                         }
                     }
-                    d[row + x] = v;
                 }
-            }
-            // Backward pass (bottom-right -> top-left)
-            for (int y = wmN - 1; y >= 0; --y) {
-                size_t row = static_cast<size_t>(y) * wmN;
-                for (int x = wmN - 1; x >= 0; --x) {
-                    uint8_t v = d[row + x];
-                    if (v == 0) continue;
-                    if (x + 1 < wmN) {
-                        uint8_t c = static_cast<uint8_t>(d[row + x + 1] + 3);
-                        if (c < v) v = c;
-                    }
-                    if (y + 1 < wmN) {
-                        size_t nrow = row + wmN;
-                        uint8_t c = static_cast<uint8_t>(d[nrow + x] + 3);
-                        if (c < v) v = c;
-                        if (x + 1 < wmN) {
-                            uint8_t cd = static_cast<uint8_t>(d[nrow + x + 1] + 4);
-                            if (cd < v) v = cd;
-                        }
-                        if (x > 0) {
-                            uint8_t cd = static_cast<uint8_t>(d[nrow + x - 1] + 4);
-                            if (cd < v) v = cd;
-                        }
-                    }
-                    d[row + x] = v;
+                // Snap odd boundary vertices to midpoint of even neighbors when facing coarser leaf (zero cracks)
+                if (leaf.stitchMask != openfsx::rendering::STITCH_NONE) {
+                    openfsx::rendering::stitch_quadtree_patch_edges(
+                        &res.qtPatchVerts[base], leaf.stitchMask,
+                        [](const VertexPosColor& a, const VertexPosColor& b) -> VertexPosColor {
+                            return {
+                                0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z),
+                                0.5f * (a.r + b.r), 0.5f * (a.g + b.g), 0.5f * (a.b + b.b),
+                                1.0f,
+                                0.5f * (a.u + b.u), 0.5f * (a.v + b.v),
+                                0, 0, 0, 0
+                            };
+                        });
                 }
             }
         };
-        chamferPass(dWater);
-        chamferPass(dLand);
+        if (nWorkers > 1 && nLeaves >= 16) {
+            std::vector<std::thread> lw;
+            lw.reserve(static_cast<size_t>(nWorkers));
+            for (int w = 0; w < nWorkers; ++w) {
+                size_t l0 = (static_cast<size_t>(w) * nLeaves) / static_cast<size_t>(nWorkers);
+                size_t l1 = (static_cast<size_t>(w + 1) * nLeaves) / static_cast<size_t>(nWorkers);
+                lw.emplace_back(buildLeafRange, l0, l1);
+            }
+            for (auto& t : lw) t.join();
+        } else {
+            buildLeafRange(0, nLeaves);
+        }
+    }
 
-        // Smooth the signed distance field (2-pass separable 5-tap blur) to round harsh 90-degree
-        // CVX polygon corners into natural bays & capes without shifting straight coastlines.
-        std::vector<uint8_t> sdf(nPix), sdfTmp(nPix);
-        const float invMax = 1.0f / static_cast<float>(kMaxDistTex * 3);
-        for (size_t i = 0; i < nPix; ++i) {
-            float signedNorm = 0.0f;
-            if (rawMask[i] >= 128) {
-                signedNorm = (std::min)(1.0f, (static_cast<float>(dWater[i]) - 1.5f) * invMax);
-                if (signedNorm < 0.01f) signedNorm = 0.01f;
+    res.hasWaterMask = false;
+    res.hasWaterMaskInner = false;
+    if (g_pTerrRastWm || g_pTerrIsWater) {
+        auto buildWaterMaskSdf = [&](float wmBaseX, float wmBaseZ, float wmSpanM, std::vector<uint8_t>& outBuf) {
+            constexpr int wmN = kWaterMaskN;
+            const size_t nPix = static_cast<size_t>(wmN) * static_cast<size_t>(wmN);
+            const float texStep = wmSpanM / static_cast<float>(wmN);
+            // Match exact physical world-meter SDF range (+/-300 m) regardless of texel density
+            int maxDistTex = static_cast<int>(ceilf(kWaterMaskSdfRangeM / texStep)) + 2;
+            if (maxDistTex < 8) maxDistTex = 8;
+            if (maxDistTex > 48) maxDistTex = 48; // keeps kInf <= 145 < 255 in uint8_t Chamfer pass
+
+            std::vector<uint8_t> rawMask(nPix, 0);
+            const double minLat = g_originLat + static_cast<double>(wmBaseZ) / 111130.55;
+            const double maxLat = g_originLat + static_cast<double>(wmBaseZ + wmSpanM) / 111130.55;
+            const double minLon = g_originLon + static_cast<double>(wmBaseX) / metersPerDegLon;
+            const double maxLon = g_originLon + static_cast<double>(wmBaseX + wmSpanM) / metersPerDegLon;
+            if (g_pTerrRastWm) {
+                g_pTerrRastWm(minLat, minLon, maxLat, maxLon, wmN, wmN, rawMask.data());
             } else {
-                signedNorm = -(std::min)(1.0f, (static_cast<float>(dLand[i]) - 1.5f) * invMax);
-                if (signedNorm > -0.01f) signedNorm = -0.01f;
-            }
-            int sdfByte = static_cast<int>(127.5f + signedNorm * 127.5f);
-            if (sdfByte < 0) sdfByte = 0; else if (sdfByte > 255) sdfByte = 255;
-            sdf[i] = static_cast<uint8_t>(sdfByte);
-        }
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int y = 0; y < wmN; ++y) {
-                const uint8_t* srcRow = &sdf[static_cast<size_t>(y) * wmN];
-                uint8_t* dstRow = &sdfTmp[static_cast<size_t>(y) * wmN];
-                for (int x = 0; x < wmN; ++x) {
-                    int x0 = (x > 1) ? (x - 2) : 0;
-                    int x1 = (x > 0) ? (x - 1) : 0;
-                    int x3 = (x + 1 < wmN) ? (x + 1) : (wmN - 1);
-                    int x4 = (x + 2 < wmN) ? (x + 2) : (wmN - 1);
-                    dstRow[x] = static_cast<uint8_t>((srcRow[x0] + srcRow[x1] + srcRow[x] + srcRow[x3] + srcRow[x4]) / 5);
+                auto fillWmRows = [&](int y0, int y1) {
+                    for (int py = y0; py < y1; ++py) {
+                        float wz = wmBaseZ + (static_cast<float>(py) + 0.5f) * texStep;
+                        double lat = g_originLat + static_cast<double>(wz) / 111130.55;
+                        for (int px = 0; px < wmN; ++px) {
+                            float wx = wmBaseX + (static_cast<float>(px) + 0.5f) * texStep;
+                            double lon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
+                            rawMask[static_cast<size_t>(py * wmN + px)] = g_pTerrIsWater(lat, lon) ? 255 : 0;
+                        }
+                    }
+                };
+                if (nWorkers > 1) {
+                    std::vector<std::thread> wmWorkers;
+                    wmWorkers.reserve(static_cast<size_t>(nWorkers));
+                    for (int w = 0; w < nWorkers; ++w) {
+                        wmWorkers.emplace_back(fillWmRows, (w * wmN) / nWorkers, ((w + 1) * wmN) / nWorkers);
+                    }
+                    for (auto& t : wmWorkers) t.join();
+                } else {
+                    fillWmRows(0, wmN);
                 }
             }
-            for (int y = 0; y < wmN; ++y) {
-                int y0 = (y > 1) ? (y - 2) : 0;
-                int y1 = (y > 0) ? (y - 1) : 0;
-                int y3 = (y + 1 < wmN) ? (y + 1) : (wmN - 1);
-                int y4 = (y + 2 < wmN) ? (y + 2) : (wmN - 1);
-                uint8_t* dstRow = &sdf[static_cast<size_t>(y) * wmN];
-                for (int x = 0; x < wmN; ++x) {
-                    dstRow[x] = static_cast<uint8_t>((
-                        sdfTmp[static_cast<size_t>(y0) * wmN + x] +
-                        sdfTmp[static_cast<size_t>(y1) * wmN + x] +
-                        sdfTmp[static_cast<size_t>(y)  * wmN + x] +
-                        sdfTmp[static_cast<size_t>(y3) * wmN + x] +
-                        sdfTmp[static_cast<size_t>(y4) * wmN + x]) / 5);
+
+            // Compute fast 2-pass Chamfer 3-4 signed distance transform (clamped to +/-300 m).
+            // Gives razor-sharp anti-aliased coastlines, real beach widths, and bathymetry.
+            const uint8_t kInf = static_cast<uint8_t>(maxDistTex * 3 + 1);
+            std::vector<uint8_t> dWater(nPix), dLand(nPix);
+            for (size_t i = 0; i < nPix; ++i) {
+                if (rawMask[i] >= 128) { dWater[i] = kInf; dLand[i] = 0; }
+                else                   { dWater[i] = 0;    dLand[i] = kInf; }
+            }
+            auto chamferPass = [&](std::vector<uint8_t>& d) {
+                for (int y = 0; y < wmN; ++y) {
+                    size_t row = static_cast<size_t>(y) * wmN;
+                    for (int x = 0; x < wmN; ++x) {
+                        uint8_t v = d[row + x];
+                        if (v == 0) continue;
+                        if (x > 0) {
+                            uint8_t c = static_cast<uint8_t>(d[row + x - 1] + 3);
+                            if (c < v) v = c;
+                        }
+                        if (y > 0) {
+                            size_t prow = row - wmN;
+                            uint8_t c = static_cast<uint8_t>(d[prow + x] + 3);
+                            if (c < v) v = c;
+                            if (x > 0) {
+                                uint8_t cd = static_cast<uint8_t>(d[prow + x - 1] + 4);
+                                if (cd < v) v = cd;
+                            }
+                            if (x + 1 < wmN) {
+                                uint8_t cd = static_cast<uint8_t>(d[prow + x + 1] + 4);
+                                if (cd < v) v = cd;
+                            }
+                        }
+                        d[row + x] = v;
+                    }
+                }
+                for (int y = wmN - 1; y >= 0; --y) {
+                    size_t row = static_cast<size_t>(y) * wmN;
+                    for (int x = wmN - 1; x >= 0; --x) {
+                        uint8_t v = d[row + x];
+                        if (v == 0) continue;
+                        if (x + 1 < wmN) {
+                            uint8_t c = static_cast<uint8_t>(d[row + x + 1] + 3);
+                            if (c < v) v = c;
+                        }
+                        if (y + 1 < wmN) {
+                            size_t nrow = row + wmN;
+                            uint8_t c = static_cast<uint8_t>(d[nrow + x] + 3);
+                            if (c < v) v = c;
+                            if (x + 1 < wmN) {
+                                uint8_t cd = static_cast<uint8_t>(d[nrow + x + 1] + 4);
+                                if (cd < v) v = cd;
+                            }
+                            if (x > 0) {
+                                uint8_t cd = static_cast<uint8_t>(d[nrow + x - 1] + 4);
+                                if (cd < v) v = cd;
+                            }
+                        }
+                        d[row + x] = v;
+                    }
+                }
+            };
+            chamferPass(dWater);
+            chamferPass(dLand);
+
+            // Smooth the signed distance field (2-pass separable 5-tap blur) to round harsh 90-degree
+            // CVX polygon corners into natural bays & capes without shifting straight coastlines.
+            std::vector<uint8_t> sdf(nPix), sdfTmp(nPix);
+            const float metersPerChamferUnit = texStep / 3.0f;
+            const float invRangeM = 1.0f / kWaterMaskSdfRangeM;
+            for (size_t i = 0; i < nPix; ++i) {
+                float signedNorm = 0.0f;
+                if (rawMask[i] >= 128) {
+                    float distM = (static_cast<float>(dWater[i]) - 1.5f) * metersPerChamferUnit;
+                    signedNorm = (std::min)(1.0f, distM * invRangeM);
+                    if (signedNorm < 0.01f) signedNorm = 0.01f;
+                } else {
+                    float distM = (static_cast<float>(dLand[i]) - 1.5f) * metersPerChamferUnit;
+                    signedNorm = -(std::min)(1.0f, distM * invRangeM);
+                    if (signedNorm > -0.01f) signedNorm = -0.01f;
+                }
+                int sdfByte = static_cast<int>(127.5f + signedNorm * 127.5f);
+                if (sdfByte < 0) sdfByte = 0; else if (sdfByte > 255) sdfByte = 255;
+                sdf[i] = static_cast<uint8_t>(sdfByte);
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int y = 0; y < wmN; ++y) {
+                    const uint8_t* srcRow = &sdf[static_cast<size_t>(y) * wmN];
+                    uint8_t* dstRow = &sdfTmp[static_cast<size_t>(y) * wmN];
+                    for (int x = 0; x < wmN; ++x) {
+                        int x0 = (x > 1) ? (x - 2) : 0;
+                        int x1 = (x > 0) ? (x - 1) : 0;
+                        int x3 = (x + 1 < wmN) ? (x + 1) : (wmN - 1);
+                        int x4 = (x + 2 < wmN) ? (x + 2) : (wmN - 1);
+                        dstRow[x] = static_cast<uint8_t>((srcRow[x0] + srcRow[x1] + srcRow[x] + srcRow[x3] + srcRow[x4]) / 5);
+                    }
+                }
+                for (int y = 0; y < wmN; ++y) {
+                    int y0 = (y > 1) ? (y - 2) : 0;
+                    int y1 = (y > 0) ? (y - 1) : 0;
+                    int y3 = (y + 1 < wmN) ? (y + 1) : (wmN - 1);
+                    int y4 = (y + 2 < wmN) ? (y + 2) : (wmN - 1);
+                    uint8_t* dstRow = &sdf[static_cast<size_t>(y) * wmN];
+                    for (int x = 0; x < wmN; ++x) {
+                        dstRow[x] = static_cast<uint8_t>((
+                            sdfTmp[static_cast<size_t>(y0) * wmN + x] +
+                            sdfTmp[static_cast<size_t>(y1) * wmN + x] +
+                            sdfTmp[static_cast<size_t>(y)  * wmN + x] +
+                            sdfTmp[static_cast<size_t>(y3) * wmN + x] +
+                            sdfTmp[static_cast<size_t>(y4) * wmN + x]) / 5);
+                    }
                 }
             }
-        }
-        // Pack into R8G8_UNORM: R = mask, G = smoothed normalized SDF (0 = -300m land, 128 = shore, 255 = +300m water)
-        res.waterMaskBuf.resize(nPix * 2);
-        for (size_t i = 0; i < nPix; ++i) {
-            res.waterMaskBuf[i * 2 + 0] = rawMask[i];
-            res.waterMaskBuf[i * 2 + 1] = sdf[i];
-        }
+            // Pack into R8G8_UNORM: R = mask, G = smoothed normalized SDF (0 = -300m land, 128 = shore, 255 = +300m water)
+            outBuf.resize(nPix * 2);
+            for (size_t i = 0; i < nPix; ++i) {
+                outBuf[i * 2 + 0] = rawMask[i];
+                outBuf[i * 2 + 1] = sdf[i];
+            }
+        };
+
+        // Outer mask: 2048x2048 over full 140.8 x 140.8 km terrain chunk (68.75 m/texel)
+        buildWaterMaskSdf(baseX, baseZ, totalSpan, res.waterMaskBuf);
         res.hasWaterMask = true;
+
+        // Inner high-res mask: 2048x2048 over 16.384 x 16.384 km camera bubble (8.0 m/texel, 8.6x finer)
+        res.wmInnerSpan  = kInnerWmSpanM;
+        res.wmInnerBaseX = centerX - 0.5f * kInnerWmSpanM;
+        res.wmInnerBaseZ = centerZ - 0.5f * kInnerWmSpanM;
+        buildWaterMaskSdf(res.wmInnerBaseX, res.wmInnerBaseZ, res.wmInnerSpan, res.waterMaskInnerBuf);
+        res.hasWaterMaskInner = true;
     }
 
     build_autogen_into(centerX, centerZ, apBgSnap, res.agnTreeBuckets, res.agnBldgBuckets,
@@ -4343,16 +4490,35 @@ static void apply_chunk_result(ChunkBuildResult& res) {
     g_terrainBaseZ = res.baseZ;
     g_terrainInvSpan = 1.0f / res.totalSpan;
     g_hasWaterMask = false;
-    if (res.hasWaterMask && g_waterMaskTex && g_waterMaskSrv && res.waterMaskBuf.size() == 2048u * 2048u * 2u) {
-        g_ctx->UpdateSubresource(g_waterMaskTex, 0, nullptr, res.waterMaskBuf.data(), 2048u * 2u, 0);
+    const size_t wmBytes = static_cast<size_t>(kWaterMaskN) * static_cast<size_t>(kWaterMaskN) * 2u;
+    if (res.hasWaterMask && g_waterMaskTex && g_waterMaskSrv && res.waterMaskBuf.size() == wmBytes) {
+        g_ctx->UpdateSubresource(g_waterMaskTex, 0, nullptr, res.waterMaskBuf.data(), kWaterMaskN * 2u, 0);
         g_ctx->GenerateMips(g_waterMaskSrv);
         g_hasWaterMask = true;
+    }
+    g_wmInnerBaseX = res.wmInnerBaseX;
+    g_wmInnerBaseZ = res.wmInnerBaseZ;
+    g_wmInnerInvSpan = 1.0f / res.wmInnerSpan;
+    g_hasWaterMaskInner = false;
+    if (res.hasWaterMaskInner && g_waterMaskInnerTex && g_waterMaskInnerSrv && res.waterMaskInnerBuf.size() == wmBytes) {
+        g_ctx->UpdateSubresource(g_waterMaskInnerTex, 0, nullptr, res.waterMaskInnerBuf.data(), kWaterMaskN * 2u, 0);
+        g_ctx->GenerateMips(g_waterMaskInnerSrv);
+        g_hasWaterMaskInner = true;
+    }
+    if (g_hasWaterMask && !g_wmLoggedOnce) {
+        g_wmLoggedOnce = true;
+        fprintf(stderr, "[G3D] Dual-tier water mask SDF active: outer %.1f km (%.2f m/texel), inner %.2f km (%.2f m/texel), SDF range +/-%.0f m\n",
+                res.totalSpan * 0.001f, res.totalSpan / static_cast<float>(kWaterMaskN),
+                res.wmInnerSpan * 0.001f, res.wmInnerSpan / static_cast<float>(kWaterMaskN),
+                kWaterMaskSdfRangeM);
+        fflush(stderr);
     }
 
     static std::vector<uint32_t> s_sortedIndices;
     s_sortedIndices.clear();
     s_sortedIndices.reserve(g_terrainIdxCount);
     g_terrainBatches.clear();
+    g_qtBatches.clear();
     for (const auto& kv : buckets) {
         if (kv.second.empty()) continue;
         TerrainBatch b = {};
@@ -4367,6 +4533,114 @@ static void apply_chunk_result(ChunkBuildResult& res) {
     if (!s_sortedIndices.empty() && SUCCEEDED(g_ctx->Map(g_terrainIb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ibMapped))) {
         memcpy(ibMapped.pData, s_sortedIndices.data(), s_sortedIndices.size() * sizeof(uint32_t));
         g_ctx->Unmap(g_terrainIb, 0);
+    }
+
+    // Upload crack-free Quadtree LOD terrain buffers (550 m -> 34.375 m)
+    if (!res.qtLeaves.empty() && g_dev) {
+        constexpr int PQ = openfsx::rendering::QuadtreeConfig::kPatchQuads; // 8
+        constexpr int PV = openfsx::rendering::QuadtreeConfig::kPatchVerts; // 9
+        constexpr int P2 = PV * PV; // 81
+        const size_t nLeaves = res.qtLeaves.size();
+        const size_t nQuads  = nLeaves * PQ * PQ;
+        const UINT   needV   = static_cast<UINT>(nQuads * 4);
+        const UINT   needI   = static_cast<UINT>(nQuads * 6);
+
+        if (!g_qtVb || g_qtVbCap < needV) {
+            if (g_qtVb) { g_qtVb->Release(); g_qtVb = nullptr; }
+            UINT cap = needV + needV / 4;
+            D3D11_BUFFER_DESC vbd = {};
+            vbd.ByteWidth = cap * static_cast<UINT>(sizeof(VertexPosColor));
+            vbd.Usage = D3D11_USAGE_DYNAMIC;
+            vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (SUCCEEDED(g_dev->CreateBuffer(&vbd, nullptr, &g_qtVb))) g_qtVbCap = cap;
+        }
+        if (!g_qtIb || g_qtIbCap < needI) {
+            if (g_qtIb) { g_qtIb->Release(); g_qtIb = nullptr; }
+            UINT cap = needI + needI / 4;
+            D3D11_BUFFER_DESC ibd = {};
+            ibd.ByteWidth = cap * static_cast<UINT>(sizeof(uint32_t));
+            ibd.Usage = D3D11_USAGE_DYNAMIC;
+            ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            ibd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (SUCCEEDED(g_dev->CreateBuffer(&ibd, nullptr, &g_qtIb))) g_qtIbCap = cap;
+        }
+
+        if (g_qtVb && g_qtIb) {
+            static std::vector<ID3D11ShaderResourceView*> s_qtSrvs;
+            s_qtSrvs.resize(nLeaves * P2);
+            for (size_t i = 0; i < nLeaves * P2; ++i) {
+                s_qtSrvs[i] = res.qtPrefixes[i].empty()
+                    ? g_terrainSrv
+                    : get_or_load_lc_srv(res.qtPrefixes[i].c_str(), res.qtSeeds[i]);
+            }
+
+            static std::vector<VertexPosColor> s_qtQuadVerts;
+            s_qtQuadVerts.resize(needV);
+            std::unordered_map<QuadKey, std::vector<uint32_t>, QuadKeyHash> qtBuckets;
+            qtBuckets.reserve(256);
+
+            UINT curV = 0;
+            for (size_t li = 0; li < nLeaves; ++li) {
+                const size_t base = li * P2;
+                for (int gz = 0; gz < PQ; ++gz) {
+                    for (int gx = 0; gx < PQ; ++gx) {
+                        const size_t c00 = base + static_cast<size_t>(gz * PV + gx);
+                        const size_t c10 = c00 + 1;
+                        const size_t c01 = c00 + PV;
+                        const size_t c11 = c01 + 1;
+                        VertexPosColor v0 = res.qtPatchVerts[c00]; v0.w0 = 1.0f;
+                        VertexPosColor v1 = res.qtPatchVerts[c10]; v1.w1 = 1.0f;
+                        VertexPosColor v2 = res.qtPatchVerts[c01]; v2.w2 = 1.0f;
+                        VertexPosColor v3 = res.qtPatchVerts[c11]; v3.w3 = 1.0f;
+                        s_qtQuadVerts[curV + 0] = v0;
+                        s_qtQuadVerts[curV + 1] = v1;
+                        s_qtQuadVerts[curV + 2] = v2;
+                        s_qtQuadVerts[curV + 3] = v3;
+                        QuadKey key = {{s_qtSrvs[c00], s_qtSrvs[c10], s_qtSrvs[c01], s_qtSrvs[c11]}};
+                        auto& idx = qtBuckets[key];
+                        idx.push_back(curV + 0); idx.push_back(curV + 2); idx.push_back(curV + 1);
+                        idx.push_back(curV + 1); idx.push_back(curV + 2); idx.push_back(curV + 3);
+                        curV += 4;
+                    }
+                }
+            }
+
+            D3D11_MAPPED_SUBRESOURCE vm = {};
+            if (SUCCEEDED(g_ctx->Map(g_qtVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &vm))) {
+                memcpy(vm.pData, s_qtQuadVerts.data(), s_qtQuadVerts.size() * sizeof(VertexPosColor));
+                g_ctx->Unmap(g_qtVb, 0);
+            }
+
+            static std::vector<uint32_t> s_qtIdx;
+            s_qtIdx.clear();
+            s_qtIdx.reserve(needI);
+            g_qtBatches.clear();
+            g_qtBatches.reserve(qtBuckets.size());
+            for (const auto& kv : qtBuckets) {
+                if (kv.second.empty()) continue;
+                TerrainBatch b = {};
+                b.startIndex = static_cast<UINT>(s_qtIdx.size());
+                b.indexCount = static_cast<UINT>(kv.second.size());
+                for (int k = 0; k < 4; ++k) b.srv[k] = kv.first.s[k];
+                b.blended = !(b.srv[0] == b.srv[1] && b.srv[0] == b.srv[2] && b.srv[0] == b.srv[3]);
+                g_qtBatches.push_back(b);
+                s_qtIdx.insert(s_qtIdx.end(), kv.second.begin(), kv.second.end());
+            }
+            D3D11_MAPPED_SUBRESOURCE im = {};
+            if (!s_qtIdx.empty() && SUCCEEDED(g_ctx->Map(g_qtIb, 0, D3D11_MAP_WRITE_DISCARD, 0, &im))) {
+                memcpy(im.pData, s_qtIdx.data(), s_qtIdx.size() * sizeof(uint32_t));
+                g_ctx->Unmap(g_qtIb, 0);
+            }
+            g_qtIdxCount = static_cast<UINT>(s_qtIdx.size());
+            g_qtLeafCount = nLeaves;
+            if (!g_qtLoggedOnce) {
+                g_qtLoggedOnce = true;
+                fprintf(stderr, "[G3D] Quadtree LOD active: %zu leaves (levels 0..%d, 550m -> 34.4m), %zu quads, %zu batches\n",
+                        nLeaves, openfsx::rendering::QuadtreeConfig::kMaxLevel, nQuads, g_qtBatches.size());
+                fflush(stderr);
+            }
+        }
     }
 
     g_agnTreeBucketsCpu.swap(res.agnTreeBuckets);
@@ -8426,6 +8700,7 @@ int __cdecl G3D_RenderFrame(void) {
         XMStoreFloat4(&fc.waterTimeY,   XMVectorLerp(XMLoadFloat4(&yA), XMLoadFloat4(&yB), f));
     }
     XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
+    fc.terrainRectInner = XMFLOAT4(g_wmInnerBaseX, g_wmInnerBaseZ, g_wmInnerInvSpan, g_hasWaterMaskInner ? 1.0f : 0.0f);
     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
 
     UINT stride = sizeof(VertexPosColor);
@@ -8442,6 +8717,7 @@ int __cdecl G3D_RenderFrame(void) {
     if (g_shadowCmpSamp) g_ctx->PSSetSamplers(3, 1, &g_shadowCmpSamp);
     ID3D11ShaderResourceView* waterSrvs[7] = {g_waterTexSrv, g_waterTex2Srv, g_waterTex3Srv, g_waterDetSrv, g_waterCapSrv, g_waterMaskSrv, g_detTexSrv};
     g_ctx->PSSetShaderResources(4, 7, waterSrvs);
+    g_ctx->PSSetShaderResources(17, 1, &g_waterMaskInnerSrv);
 
     // Dynamic Lighting & 2-Cascade Texel-Snapped CSM Shadow Pass (skipped completely when disabled)
     if (g_lightingCb) {
@@ -8723,20 +8999,26 @@ int __cdecl G3D_RenderFrame(void) {
             if (cirSrvR) { ID3D11ShaderResourceView* nullS = nullptr; g_ctx->PSSetShaderResources(1, 1, &nullS); }
         }
 
-        // 2. Above-water terrain landmasses only (terrainRect.w = -1 discards y < 1.0m seabed)
-        if (g_terrainVb && g_terrainIb) {
+        // 2. Above-water terrain landmasses only (terrainRect.w = -1 discards y < 3.5m seabed/skirts)
+        // Use the active quadtree LOD mesh (down to 34.4 m) instead of the coarse 550 m uniform grid
+        // so coastal reflections never bleed out as blocky 550 m dark aprons over open water.
+        const bool reflUseQt = (g_qtVb && g_qtIb && !g_qtBatches.empty());
+        ID3D11Buffer* reflTerrVb = reflUseQt ? g_qtVb : g_terrainVb;
+        ID3D11Buffer* reflTerrIb = reflUseQt ? g_qtIb : g_terrainIb;
+        const auto& reflTerrBatches = reflUseQt ? g_qtBatches : g_terrainBatches;
+        if (reflTerrVb && reflTerrIb) {
             XMStoreFloat4x4(&fc.transform, XMMatrixTranspose(reflVP));
             XMStoreFloat4x4(&fc.worldMat, XMMatrixTranspose(XMMatrixIdentity()));
             fc.terrainRect.w = -1.0f;
             g_ctx->RSSetState(g_rsSolid);
             g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
-            g_ctx->IASetVertexBuffers(0, 1, &g_terrainVb, &stride, &offset);
-            g_ctx->IASetIndexBuffer(g_terrainIb, DXGI_FORMAT_R32_UINT, 0);
-            if (!g_terrainBatches.empty()) {
+            g_ctx->IASetVertexBuffers(0, 1, &reflTerrVb, &stride, &offset);
+            g_ctx->IASetIndexBuffer(reflTerrIb, DXGI_FORMAT_R32_UINT, 0);
+            if (!reflTerrBatches.empty()) {
                 bool lastBlended = false;
                 fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
                 g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
-                for (const auto& b : g_terrainBatches) {
+                for (const auto& b : reflTerrBatches) {
                     if (b.blended != lastBlended) {
                         fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, b.blended ? 1.0f : 0.0f, 0.0f, 0.0f);
                         g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
@@ -8834,12 +9116,16 @@ int __cdecl G3D_RenderFrame(void) {
     g_ctx->RSSetState(g_rsSolid);
     g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
 
-    // Bucket 0: 3D Perspective Terrain Mesh (1-to-1 FSX landclass World BMP textures with smooth 4-corner blending)
-    g_ctx->IASetVertexBuffers(0, 1, &g_terrainVb, &stride, &offset);
-    g_ctx->IASetIndexBuffer(g_terrainIb, DXGI_FORMAT_R32_UINT, 0);
-    if (!g_terrainBatches.empty()) {
+    // Bucket 0: 3D Perspective Terrain Mesh (Quadtree LOD 550m -> 34.375m when built, else uniform fallback)
+    const bool useQt = (g_qtVb && g_qtIb && !g_qtBatches.empty());
+    ID3D11Buffer* activeTerrVb = useQt ? g_qtVb : g_terrainVb;
+    ID3D11Buffer* activeTerrIb = useQt ? g_qtIb : g_terrainIb;
+    const auto& activeTerrBatches = useQt ? g_qtBatches : g_terrainBatches;
+    g_ctx->IASetVertexBuffers(0, 1, &activeTerrVb, &stride, &offset);
+    g_ctx->IASetIndexBuffer(activeTerrIb, DXGI_FORMAT_R32_UINT, 0);
+    if (!activeTerrBatches.empty()) {
         bool lastBlended = false;
-        for (const auto& b : g_terrainBatches) {
+        for (const auto& b : activeTerrBatches) {
             if (b.blended != lastBlended) {
                 fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, b.blended ? 1.0f : 0.0f, 0.0f, 0.0f);
                 g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
