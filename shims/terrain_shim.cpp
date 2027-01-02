@@ -25,6 +25,7 @@ struct FSX_BGLRunway {
     float   widthMeters;
     float   headingDeg;
     uint8_t rwyNumber;
+    uint8_t surface;
 };
 
 struct FSX_BGLAirport {
@@ -37,10 +38,11 @@ struct FSX_BGLAirport {
 };
 
 struct FSX_BGLTaxiPath {
-    double startLatDeg, startLonDeg;
-    double endLatDeg, endLonDeg;
-    float  altMeters;
-    float  widthMeters;
+    double  startLatDeg, startLonDeg;
+    double  endLatDeg, endLonDeg;
+    float   altMeters;
+    float   widthMeters;
+    uint8_t surface;
 };
 
 struct FSX_BGLApron {
@@ -48,6 +50,7 @@ struct FSX_BGLApron {
     int32_t vertexCount;
     double  latDeg[128];
     double  lonDeg[128];
+    uint8_t surface;
 };
 
 struct FSX_BGLParking {
@@ -1432,6 +1435,7 @@ int __cdecl Terrain_LoadBGLAirports(const char* bglPath) {
 
                         if (sid == 0x0004 && ssize >= 0x2c && ap.runwayCount < 4) {
                             FSX_BGLRunway& rw = ap.runways[ap.runwayCount++];
+                            rw.surface      = static_cast<uint8_t>(read_le<uint16_t>(&data[sub + 6]));
                             rw.rwyNumber    = data[sub + 8];
                             rw.lonDeg       = bgl_lon_to_deg(read_le<int32_t>(&data[sub + 0x14]));
                             rw.latDeg       = bgl_lat_to_deg(read_le<int32_t>(&data[sub + 0x18]));
@@ -1468,12 +1472,14 @@ int __cdecl Terrain_LoadBGLAirports(const char* bglPath) {
                                     tp.endLonDeg   = taxiPts[i1].lon;
                                     tp.altMeters   = ap.altMeters;
                                     tp.widthMeters = w;
+                                    tp.surface     = data[pOff + 7];
                                     g_taxiPaths.push_back(tp);
                                 }
                             }
                         } else if (sid == 0x0037 && ssize >= 9) {
                             uint16_t vcnt = read_le<uint16_t>(&data[sub + 7]);
                             FSX_BGLApron apron = {};
+                            apron.surface = data[sub + 6];
                             apron.altMeters = ap.altMeters;
                             apron.vertexCount = (vcnt <= 128) ? vcnt : 128;
                             for (int32_t v = 0; v < apron.vertexCount && (9 + (v + 1) * 8) <= static_cast<int32_t>(ssize); ++v) {
@@ -2258,6 +2264,30 @@ int __cdecl Terrain_IsAutogenExcludedAt(double latDeg, double lonDeg) {
             return 1;
         }
     }
+    // Always keep runways + safety shoulders/overruns clear of autogen trees and buildings
+    // even when a city scenery BGL relies on photoreal masking instead of a CVX ExcludeAutoGen polygon (e.g. EDDI).
+    constexpr double kMPerLat = 111130.55;
+    constexpr double kDegToRad = 0.017453292519943295;
+    const double cosLat = cos(latDeg * kDegToRad);
+    const double mPerLon = 111319.49 * ((cosLat > 0.05) ? cosLat : 0.05);
+    for (const auto& ap : g_airports) {
+        if (fabs(latDeg - ap.latDeg) > 0.06 || fabs(lonDeg - ap.lonDeg) > 0.09) continue;
+        for (int r = 0; r < ap.runwayCount; ++r) {
+            const auto& rw = ap.runways[r];
+            const double dx = (lonDeg - rw.lonDeg) * mPerLon;
+            const double dz = (latDeg - rw.latDeg) * kMPerLat;
+            const double rad = static_cast<double>(rw.headingDeg) * kDegToRad;
+            const double fx = sin(rad), fz = cos(rad);
+            const double rx = cos(rad), rz = -sin(rad);
+            const double along  = dx * fx + dz * fz;
+            const double across = dx * rx + dz * rz;
+            const double halfL = static_cast<double>(rw.lengthMeters) * 0.5 + 120.0;
+            const double halfW = static_cast<double>(rw.widthMeters)  * 0.5 + 85.0;
+            if (fabs(along) <= halfL && fabs(across) <= halfW) {
+                return 1;
+            }
+        }
+    }
     return 0;
 }
 
@@ -2723,7 +2753,7 @@ int __cdecl Terrain_LoadLandClassBGLs(const char* worldLcPath, const char* regio
 }
 
 static int resolve_lc_texture_prefix_locked(double latDeg, double lonDeg, int month1to12,
-                                            bool airportRemap, char* outPrefix, int maxLen) {
+                                            int remapSlot, char* outPrefix, int maxLen) {
     if (!outPrefix || maxLen < 8) return -1;
     if (!g_lcLookup.loaded || g_worldLcTiles.empty() || g_regionTiles.empty()) return -1;
 
@@ -2738,9 +2768,9 @@ static int resolve_lc_texture_prefix_locked(double latDeg, double lonDeg, int mo
     if (reg >= g_lcLookup.numRegions) reg = 0;
     if (lc >= g_lcLookup.numLandClasses) return -1;
 
-    if (airportRemap && g_lcLookup.raw.size() >= 0x24) {
+    if (remapSlot >= 0 && remapSlot < 5 && g_lcLookup.raw.size() >= 0x24) {
         uint32_t remapOff = read_le<uint32_t>(&g_lcLookup.raw[0x20]);
-        size_t entryOff = static_cast<size_t>(remapOff) + static_cast<size_t>(lc) * 5u + 3u;
+        size_t entryOff = static_cast<size_t>(remapOff) + static_cast<size_t>(lc) * 5u + static_cast<size_t>(remapSlot);
         if (entryOff < g_lcLookup.raw.size()) {
             uint8_t mappedLc = g_lcLookup.raw[entryOff];
             if (mappedLc < g_lcLookup.numLandClasses) lc = mappedLc;
@@ -2791,14 +2821,24 @@ int __cdecl Terrain_GetRegionAndClassAt(double latDeg, double lonDeg, int month1
 int __cdecl Terrain_GetLandClassTexturePrefixAt(double latDeg, double lonDeg, int month1to12,
                                                 char* outPrefix, int maxLen) {
     std::lock_guard<std::mutex> lock(g_lcMutex);
-    return resolve_lc_texture_prefix_locked(latDeg, lonDeg, month1to12, false, outPrefix, maxLen);
+    return resolve_lc_texture_prefix_locked(latDeg, lonDeg, month1to12, -1, outPrefix, maxLen);
 }
 
-// Ordinal 43: Resolve exact FSX Airport-Background remapped texture prefix (e.g. "050b2su")
+// Ordinal 43: Resolve exact FSX Airport-Background remapped texture prefix (lclookup slot 2 = lc=95/97/98/99)
+// e.g. "142b2su" (dry Mediterranean tan in Greece/reg 14), "139b2su" (temperate Europe/US), "003b2su" (desert KEDW).
 int __cdecl Terrain_GetAirportTexturePrefixAt(double latDeg, double lonDeg, int month1to12,
                                               char* outPrefix, int maxLen) {
     std::lock_guard<std::mutex> lock(g_lcMutex);
-    return resolve_lc_texture_prefix_locked(latDeg, lonDeg, month1to12, true, outPrefix, maxLen);
+    return resolve_lc_texture_prefix_locked(latDeg, lonDeg, month1to12, 2, outPrefix, maxLen);
+}
+
+// Ordinal 72: Resolve exact FSX lclookup.bgl slope/rock remapped texture prefix
+// (slopeSlot: 1 = mild slope, 2 = steep cliff/rock, 3 = airport bg, 4 = steep override).
+int __cdecl Terrain_GetSlopeTexturePrefixAt(double latDeg, double lonDeg, int month1to12,
+                                            int slopeSlot, char* outPrefix, int maxLen) {
+    std::lock_guard<std::mutex> lock(g_lcMutex);
+    const int slot = (slopeSlot >= 0 && slopeSlot < 5) ? slopeSlot : 2;
+    return resolve_lc_texture_prefix_locked(latDeg, lonDeg, month1to12, slot, outPrefix, maxLen);
 }
 
 static void fsx_qmid_codes(double latDeg, double lonDeg, int& fc, int& fr, int& cc, int& rr) {
@@ -2834,7 +2874,37 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
         _snprintf_s(pSea,   sizeof(pSea),   _TRUNCATE, "%s\\Scenery\\BASE\\scenery\\seasons.bgl", fsxRoot);
         _snprintf_s(pLc,    sizeof(pLc),    _TRUNCATE, "%s\\Scenery\\BASE\\scenery\\lclookup.bgl", fsxRoot);
         Terrain_LoadLandClassBGLs(pWorld, pReg, pSea, pLc);
-        // Header-only scan of FSX Scenery\Cities\*\scenery\*.bgl photoreal imagery packs
+        // Header-only scan of photoreal imagery BGL packs (Scenery\Cities, Addon Scenery, active scenery.cfg entries)
+        std::unordered_set<std::string> scannedPhotoDirs;
+        auto normLowerPath = [](const std::string& p) -> std::string {
+            std::string out = p;
+            for (char& c : out) {
+                if (c == '/') c = '\\';
+                else c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            }
+            while (!out.empty() && out.back() == '\\') out.pop_back();
+            return out;
+        };
+        auto scanPhotorealBglDir = [&](const char* sceneryDir) {
+            if (!sceneryDir || !*sceneryDir) return;
+            std::string key = normLowerPath(sceneryDir);
+            if (key.empty() || !scannedPhotoDirs.insert(key).second) return;
+            char bglGlob[MAX_PATH] = {};
+            _snprintf_s(bglGlob, sizeof(bglGlob), _TRUNCATE, "%s\\*.bgl", sceneryDir);
+            WIN32_FIND_DATAA bfd = {};
+            HANDLE hBgl = FindFirstFileA(bglGlob, &bfd);
+            if (hBgl == INVALID_HANDLE_VALUE) return;
+            do {
+                if (bfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                char fullBgl[MAX_PATH] = {};
+                _snprintf_s(fullBgl, sizeof(fullBgl), _TRUNCATE, "%s\\%s", sceneryDir, bfd.cFileName);
+                std::lock_guard<std::mutex> lock(g_photoMutex);
+                g_photoDb.loadBgl(fullBgl);
+            } while (FindNextFileA(hBgl, &bfd));
+            FindClose(hBgl);
+        };
+
+        // 1. Default FSX Scenery\Cities\*\scenery
         char citiesGlob[MAX_PATH] = {};
         _snprintf_s(citiesGlob, sizeof(citiesGlob), _TRUNCATE, "%s\\Scenery\\Cities\\*", fsxRoot);
         WIN32_FIND_DATAA fd = {};
@@ -2843,23 +2913,108 @@ int __cdecl Terrain_LoadRegionAt(const char* fsxRoot, double latDeg, double lonD
             do {
                 if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
                 if (fd.cFileName[0] == '.') continue;
-                char bglGlob[MAX_PATH] = {};
-                _snprintf_s(bglGlob, sizeof(bglGlob), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\scenery\\*.bgl", fsxRoot, fd.cFileName);
-                WIN32_FIND_DATAA bfd = {};
-                HANDLE hBgl = FindFirstFileA(bglGlob, &bfd);
-                if (hBgl != INVALID_HANDLE_VALUE) {
-                    do {
-                        if (bfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                        char fullBgl[MAX_PATH] = {};
-                        _snprintf_s(fullBgl, sizeof(fullBgl), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\scenery\\%s",
-                                    fsxRoot, fd.cFileName, bfd.cFileName);
-                        std::lock_guard<std::mutex> lock(g_photoMutex);
-                        g_photoDb.loadBgl(fullBgl);
-                    } while (FindNextFileA(hBgl, &bfd));
-                    FindClose(hBgl);
-                }
+                char sDir[MAX_PATH] = {};
+                _snprintf_s(sDir, sizeof(sDir), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\scenery", fsxRoot, fd.cFileName);
+                scanPhotorealBglDir(sDir);
             } while (FindNextFileA(hFind, &fd));
             FindClose(hFind);
+        }
+
+        // 2. Addon Scenery\scenery and Addon Scenery\*\scenery
+        {
+            char addonScen[MAX_PATH] = {};
+            _snprintf_s(addonScen, sizeof(addonScen), _TRUNCATE, "%s\\Addon Scenery\\scenery", fsxRoot);
+            scanPhotorealBglDir(addonScen);
+            char addonGlob[MAX_PATH] = {};
+            _snprintf_s(addonGlob, sizeof(addonGlob), _TRUNCATE, "%s\\Addon Scenery\\*", fsxRoot);
+            WIN32_FIND_DATAA afd = {};
+            HANDLE hAddon = FindFirstFileA(addonGlob, &afd);
+            if (hAddon != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(afd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                    if (afd.cFileName[0] == '.') continue;
+                    if (_stricmp(afd.cFileName, "scenery") == 0 || _stricmp(afd.cFileName, "texture") == 0) continue;
+                    char sDir[MAX_PATH] = {};
+                    _snprintf_s(sDir, sizeof(sDir), _TRUNCATE, "%s\\Addon Scenery\\%s\\scenery", fsxRoot, afd.cFileName);
+                    scanPhotorealBglDir(sDir);
+                } while (FindNextFileA(hAddon, &afd));
+                FindClose(hAddon);
+            }
+        }
+
+        // 3. Active custom areas in scenery.cfg (FSX root, ProgramData\Microsoft\FSX, FSX-SE)
+        auto parseSceneryCfg = [&](const char* cfgPath) {
+            FILE* fp = nullptr;
+            if (!cfgPath || fopen_s(&fp, cfgPath, "r") != 0 || !fp) return;
+            char line[1024] = {};
+            std::string localPath;
+            bool isActive = true;
+            auto flushArea = [&]() {
+                if (isActive && !localPath.empty()) {
+                    std::string low = normLowerPath(localPath);
+                    // Skip default base world/numbered scenery directories (no resample photoreal imagery)
+                    bool skipBase = (low.find("scenery\\base") != std::string::npos ||
+                                     low.find("scenery\\world") != std::string::npos ||
+                                     low.find("scenery\\global") != std::string::npos ||
+                                     low.find("scenery\\props") != std::string::npos ||
+                                     low.find("scenery\\cities\\") != std::string::npos);
+                    if (!skipBase) {
+                        size_t scPos = low.rfind("scenery\\");
+                        if (scPos != std::string::npos && scPos + 12 == low.size()) {
+                            bool allDigits = true;
+                            for (size_t di = 0; di < 4; ++di) {
+                                char dc = low[scPos + 8 + di];
+                                if (dc < '0' || dc > '9') { allDigits = false; break; }
+                            }
+                            if (allDigits) skipBase = true;
+                        }
+                    }
+                    if (!skipBase) {
+                        char resolved[MAX_PATH] = {};
+                        const bool isAbs = (localPath.size() >= 2 && localPath[1] == ':') ||
+                                           (localPath.size() >= 2 && localPath[0] == '\\' && localPath[1] == '\\');
+                        if (isAbs) {
+                            _snprintf_s(resolved, sizeof(resolved), _TRUNCATE, "%s\\scenery", localPath.c_str());
+                        } else {
+                            _snprintf_s(resolved, sizeof(resolved), _TRUNCATE, "%s\\%s\\scenery", fsxRoot, localPath.c_str());
+                        }
+                        scanPhotorealBglDir(resolved);
+                    }
+                }
+                localPath.clear();
+                isActive = true;
+            };
+            while (fgets(line, sizeof(line), fp)) {
+                char* s = line;
+                while (*s == ' ' || *s == '\t') ++s;
+                size_t len = strlen(s);
+                while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' || s[len - 1] == ' ' || s[len - 1] == '\t')) {
+                    s[--len] = '\0';
+                }
+                if (len == 0 || s[0] == ';') continue;
+                if (s[0] == '[') {
+                    flushArea();
+                } else if (_strnicmp(s, "Local=", 6) == 0) {
+                    localPath = s + 6;
+                    while (!localPath.empty() && (localPath.back() == '\\' || localPath.back() == '/')) localPath.pop_back();
+                } else if (_strnicmp(s, "Active=", 7) == 0) {
+                    isActive = (_stricmp(s + 7, "TRUE") == 0 || strcmp(s + 7, "1") == 0);
+                }
+            }
+            flushArea();
+            fclose(fp);
+        };
+        {
+            char cfgPath[MAX_PATH] = {};
+            _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\scenery.cfg", fsxRoot);
+            parseSceneryCfg(cfgPath);
+            char progData[MAX_PATH] = {};
+            if (GetEnvironmentVariableA("ProgramData", progData, MAX_PATH) > 0) {
+                _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\Microsoft\\FSX\\scenery.cfg", progData);
+                parseSceneryCfg(cfgPath);
+                _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\Microsoft\\FSX-SE\\scenery.cfg", progData);
+                parseSceneryCfg(cfgPath);
+            }
         }
         g_baseLcLoaded = true;
     }

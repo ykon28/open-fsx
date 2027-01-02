@@ -41,3 +41,4 @@ EXPORTS
     G3D_SetDynamicLighting              @38  NONAME
     G3D_SetTreeShadows                  @39  NONAME
     G3D_SetFmcDisplay                   @40  NONAME
+    G3D_SetNextAirportSurface           @41  NONAME

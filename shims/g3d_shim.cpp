@@ -81,6 +81,7 @@ Texture2DArray<float>          g_shadowCsm : register(t14);
 Texture2D                      g_specTex   : register(t15);
 Texture2D                      g_bumpTex   : register(t16);
 Texture2D                      g_waterMaskInner : register(t17);
+Texture2D                      g_cliffTex       : register(t18);
 SamplerState g_samp          : register(s0);
 SamplerState g_clampSamp     : register(s1);
 SamplerState g_waterBumpSamp : register(s2);
@@ -219,11 +220,7 @@ float2 computeWaterBumpUV(float2 xz, float rotDeg, float uvScale, float sx, floa
     return float2(tb.x * sc.y - tb.y * sc.x, tb.x * sc.x + tb.y * sc.y);
 }
 )" R"(
-float sampleCsmShadow(float3 wPos, float viewDist) {
-    if (lightMeta.x < 0.5f) return 1.0f;
-    float split2 = max(cascadeParams2.x, cascadeParams.y);
-    if (viewDist > split2) return 1.0f;
-    uint idx = (viewDist < cascadeParams.x) ? 0u : ((viewDist < cascadeParams.y) ? 1u : 2u);
+float sampleCsmSlice(float3 wPos, uint idx) {
     float4 sc = mul(float4(wPos, 1.0f), lightViewProj[idx]);
     float3 pr = sc.xyz / max(sc.w, 1e-6f);
     float2 uv = float2(pr.x * 0.5f + 0.5f, -pr.y * 0.5f + 0.5f);
@@ -236,12 +233,31 @@ float sampleCsmShadow(float3 wPos, float viewDist) {
         float2(-0.75f,  0.50f), float2( 0.00f,  0.85f), float2( 0.75f,  0.50f)
     };
     float lit = 0.0f;
-    float pcfSpread = (idx == 0u) ? 0.90f : 1.05f;
+    float pcfSpread = (idx == 0u) ? 0.75f : 1.00f;
     [unroll]
     for (int i = 0; i < 9; ++i) {
         lit += g_shadowCsm.SampleCmpLevelZero(g_shadowCmpSamp, float3(uv + kTap[i] * texel * pcfSpread, (float)idx), pr.z - bias);
     }
-    lit /= 9.0f;
+    return lit / 9.0f;
+}
+float sampleCsmShadow(float3 wPos, float viewDist) {
+    if (lightMeta.x < 0.5f) return 1.0f;
+    float split0 = cascadeParams.x;
+    float split1 = cascadeParams.y;
+    float split2 = max(cascadeParams2.x, split1);
+    if (viewDist > split2) return 1.0f;
+    float lit = 1.0f;
+    if (viewDist < split0) {
+        lit = sampleCsmSlice(wPos, 0u);
+        float blend0 = smoothstep(split0 * 0.82f, split0, viewDist);
+        if (blend0 > 0.0f) lit = lerp(lit, sampleCsmSlice(wPos, 1u), blend0);
+    } else if (viewDist < split1) {
+        lit = sampleCsmSlice(wPos, 1u);
+        float blend1 = smoothstep(split1 * 0.82f, split1, viewDist);
+        if (blend1 > 0.0f) lit = lerp(lit, sampleCsmSlice(wPos, 2u), blend1);
+    } else {
+        lit = sampleCsmSlice(wPos, 2u);
+    }
     // Smooth fade over outer 18% of farthest cascade so shadows never pop off abruptly
     float farFade = 1.0f - smoothstep(split2 * 0.82f, split2, viewDist);
     return lerp(1.0f, lit, cascadeParams.w * farFade);
@@ -611,36 +627,38 @@ const char* kCleanRoomHlsl3 = R"(
             // Real FSX detail1.bmp (t10) micro-detail overlay for crisp low-altitude ground/grass/rock relief
             float detFade = 1.0f - smoothstep(450.0f, 2400.0f, viewDist);
             if (detFade > 0.005f) {
-                float detStrength = isPhotorealDraw ? 0.35f : 0.58f;
+                float detStrength = isPhotorealDraw ? 0.22f : 0.58f;
                 float detMul = lerp(1.0f, saturate(detG * 1.65f + 0.175f), detFade * detStrength);
                 texCol.rgb *= detMul;
             }
+            // Match baked-sun aerial imagery contrast/exposure to original FSX (prevents blown-out lakebeds/aprons)
+            if (isPhotorealDraw) {
+                texCol.rgb = pow(max(texCol.rgb, 0.0f), 1.08f);
+            }
 
-            // Slope-based stratified limestone/rock cliff blending for generic landclass mountains
+            // Real FSX lclookup.bgl slope/rock cliff blending (t18) for generic landclass mountains
             if (!isPhotorealDraw) {
                 float3 geoN = cross(dpdxT, dpdyT);
                 float geoLen = length(geoN);
                 float slope = (geoLen > 1e-6f) ? (1.0f - abs(geoN.y) / geoLen) : 0.0f;
                 float cliffBlend = smoothstep(0.09f, 0.30f, slope) * smoothstep(2.0f, 12.0f, wPos.y);
                 if (cliffBlend > 0.01f) {
-                    float strata = 0.5f + 0.5f * sin(wPos.y * 0.24f + noise2D(wPos.xz * 0.008f) * 3.2f);
-                    float rockN = noise2D(wPos.xz * 0.028f + float2(wPos.y * 0.02f, 0.0f));
-                    float3 rockDark  = float3(0.36f, 0.34f, 0.30f);
-                    float3 rockLight = float3(0.62f, 0.58f, 0.50f);
-                    float3 cliffCol  = lerp(rockDark, rockLight, strata * 0.55f + rockN * 0.45f);
+                    float3 cNear = g_cliffTex.Sample(g_samp, wPos.xz * 0.0028f).rgb;
+                    float3 cFar  = g_cliffTex.Sample(g_samp, wPos.xz * 0.00095f + float2(0.37f, 0.61f)).rgb;
+                    float3 cliffCol = lerp(cNear, cFar, 0.35f);
                     cliffCol *= lerp(1.0f, saturate(detG * 1.8f + 0.1f), detFade * 0.72f);
                     float cliffFade = 1.0f - smoothstep(14000.0f, 38000.0f, viewDist);
-                    texCol.rgb = lerp(texCol.rgb, cliffCol, cliffBlend * lerp(0.45f, 0.85f, cliffFade));
+                    texCol.rgb = lerp(texCol.rgb, cliffCol, cliffBlend * lerp(0.50f, 0.90f, cliffFade));
                 }
             }
         }
     }
-    float sunFactor = lerp(0.14f, 1.08f, dayFactor);
+    float sunFactor = isPhotorealDraw ? lerp(0.14f, 0.90f, dayFactor) : lerp(0.14f, 1.08f, dayFactor);
     bool isBacklitGauge = (texFlags.z < -0.5f);
     float shadowFactor = (!isBacklitGauge && waterMask < 0.999f && texFlags.w < 0.5f && terrainRect.w >= -0.5f)
         ? sampleCsmShadow(wPos, viewDist)
         : 1.0f;
-    float ambientTerm = lerp(0.14f, 0.52f, dayFactor);
+    float ambientTerm = isPhotorealDraw ? lerp(0.14f, 0.46f, dayFactor) : lerp(0.14f, 0.52f, dayFactor);
     float litShade = isBacklitGauge ? 1.0f : (ambientTerm + (sunFactor - ambientTerm) * lerp(1.0f, shadowFactor, dayFactor));
     float4 litCol = float4(input.col.rgb * texCol.rgb * litShade, input.col.a * texCol.a);
     if (!isBacklitGauge && texFlags.w < 0.5f && waterMask < 0.999f) {
@@ -750,7 +768,7 @@ const char* kCleanRoomHlsl3 = R"(
         float b3w = waterBlend.z * windFactor * waterWind.z * 0.52f;
         float bDw = waterBlend.w * windFactor * waterWind.w * 0.45f;
 
-        float DetailBumpBlend = pow(saturate(1.0f - viewDist / 250.0f), 2.0f);
+        float DetailBumpBlend = pow(saturate(1.0f - viewDist / 750.0f), 1.6f);
         float crashFactor = 0.0f;
         float3 Bump = float3(0.0f, 0.0f, 0.55f);
 
@@ -817,7 +835,9 @@ const char* kCleanRoomHlsl3 = R"(
         float3 vHN = normalize(sun - waterViewDir);
         float specBase = saturate(dot(vSurfaceNorm, vHN));
         float specPow  = lerp(32.0f, max(waterOpt.x, 8.0f), waveDistAtten);
-        float specularFactor = waterOpt.z * 0.65f * pow(max(waterOpt.y * specBase, 0.0f), specPow) * dayFactor * (0.18f + 0.82f * waveDistAtten);
+        float specSharp = pow(max(waterOpt.y * specBase, 0.0f), specPow);
+        float specBroad = pow(specBase, 14.0f) * 0.22f;
+        float specularFactor = waterOpt.z * (0.65f * specSharp + specBroad) * dayFactor * (0.18f + 0.82f * waveDistAtten);
 
         // Authentic FSX Water20/40 subtle Fresnel (preserves rich turquoise/azure sea color
         // while letting clouds & distant land reflect softly across the ripples).
@@ -828,42 +848,67 @@ const char* kCleanRoomHlsl3 = R"(
         // Exact FSX Water40.fx planar mirror reflection (clouds + sky + tall above-water terrain).
         // Gentle, distance-attenuated wave perturbation keeps reflections crisp & shimmer-free.
         float2 envUV = (input.clipPos.xy / max(input.clipPos.w, 1e-4f)) * float2(0.5f, -0.5f) + 0.5f;
-        float2 reflOff = vSurfaceNorm.xz * (0.055f * waveDistAtten);
+        float2 reflOff = vSurfaceNorm.xz * (0.032f * waveDistAtten);
         float2 rawUV = envUV + reflOff;
         float2 sampleUV = saturate(rawUV);
-        float reflMip = lerp(0.8f, 3.2f, smoothstep(600.0f, 18000.0f, viewDist));
+        float reflMip = lerp(0.5f, 2.2f, smoothstep(800.0f, 18000.0f, viewDist));
         float3 reflDir = reflect(waterViewDir, vSurfaceNorm);
         float3 skyZenith  = lerp(float3(0.02f, 0.04f, 0.08f), float3(0.11f, 0.30f, 0.68f), dayFactor);
         float3 skyHorizon = fogColor.rgb;
         float3 analyticSky = lerp(skyHorizon, skyZenith, pow(saturate(reflDir.y), 0.55f));
         float3 reflTexCol = g_waterRefl.SampleLevel(g_clampSamp, sampleUV, reflMip).rgb;
         float edgeDist = max(max(-rawUV.x, rawUV.x - 1.0f), max(-rawUV.y, rawUV.y - 1.0f));
-        float validEdge = 1.0f - smoothstep(0.0f, 0.08f, edgeDist);
+        float validEdge = 1.0f - smoothstep(0.0f, 0.10f, edgeDist);
         // Prevent dark shoreline cliff/hill silhouettes from casting muddy dark blotches
         // into shallow turquoise water near the beach.
         float coastalReflClean = hasSdfMask ? smoothstep(20.0f, 180.0f, shoreDistM) : 1.0f;
         float farReflFade = 1.0f - smoothstep(14000.0f, 34000.0f, viewDist);
         float3 reflSky = lerp(analyticSky, reflTexCol, 0.58f * validEdge * coastalReflClean * farReflFade) + (pow(crashFactor * 0.5f, 2.0f));
 
-        // Mediterranean turquoise / cerulean-teal bathymetry + broad organic waterclass mottling
-        // matching original FSX default coastal water.
+        // Physical Beer-Lambert bathymetry + shallow seabed caustics + organic reef mottling
+        // using dual-tier SDF shore distance (0 .. 300 m) inspired by FSX Water20/40.fx.
         float reefN1 = noise2D(input.worldPos.xz * 0.00042f);
         float reefN2 = noise2D(input.worldPos.xz * 0.00135f + float2(7.3f, 2.9f));
         float reefPatch = smoothstep(0.28f, 0.78f, reefN1 * 0.65f + reefN2 * 0.35f);
-        float shallowMask = hasSdfMask ? (1.0f - smoothstep(0.0f, 300.0f, shoreDistM))
-                                       : (1.0f - smoothstep(0.0f, 0.32f, bluePerturbed));
-        float midZone = hasSdfMask ? (1.0f - smoothstep(100.0f, 300.0f, shoreDistM)) : shallowMask;
-        float3 deepWater    = float3(0.04f, 0.22f, 0.42f) * lerp(0.16f, 1.0f, dayFactor);
-        float3 midWater     = float3(0.06f, 0.38f, 0.56f) * lerp(0.16f, 1.0f, dayFactor);
-        float3 shallowWater = float3(0.11f, 0.54f, 0.64f) * lerp(0.16f, 1.0f, dayFactor);
-        float3 baseWater    = lerp(deepWater, midWater, saturate(reefPatch * 0.65f + midZone * 0.55f));
-        baseWater = lerp(baseWater, shallowWater, saturate(shallowMask * 0.85f + reefPatch * 0.22f * midZone));
+        float estDepthM = hasSdfMask ? max(shoreDistM, 0.0f) : lerp(0.0f, 300.0f, saturate(bluePerturbed / 0.32f));
+        float shallowMask = 1.0f - smoothstep(0.0f, 280.0f, estDepthM);
+        float midZone = 1.0f - smoothstep(95.0f, 300.0f, estDepthM);
+        // Beer-Lambert optical absorption (red attenuates fastest, blue survives deepest)
+        // Tuned to keep FSX Mediterranean/tropical coastal bays bright turquoise across 0..240 m.
+        float optDepth = estDepthM * (0.0068f + (1.0f - reefPatch) * 0.0036f);
+        float3 beerTrans = exp(-optDepth * float3(2.35f, 0.72f, 0.32f));
+        float dayScale = lerp(0.16f, 1.0f, dayFactor);
+        float3 deepWater    = float3(0.03f, 0.21f, 0.43f) * dayScale;
+        float3 midWater     = float3(0.07f, 0.42f, 0.61f) * dayScale;
+        float3 shallowTint  = float3(0.16f, 0.66f, 0.74f) * dayScale;
+        float3 seaBedSand   = float3(0.56f, 0.52f, 0.38f) * dayScale;
+        // Subtle animated caustics in clear < 16 m shallows (fades smoothly to zero past 350 m)
+        float caustFade = hasSdfMask ? (1.0f - smoothstep(2.0f, 22.0f, estDepthM)) * (1.0f - smoothstep(100.0f, 360.0f, viewDist)) * dayFactor : 0.0f;
+        float caust1 = noise2D(input.worldPos.xz * 0.16f + Bump.xy * 1.4f + float2(t * 0.00018f, -t * 0.00012f));
+        float caust2 = noise2D(input.worldPos.xz * 0.21f - Bump.yx * 1.1f + float2(-t * 0.00014f, t * 0.00017f));
+        float caustVal = pow(saturate(1.0f - abs(caust1 - caust2) * 2.4f), 3.0f) * caustFade;
+        float3 baseWater = lerp(deepWater, midWater, saturate(reefPatch * 0.60f + midZone * 0.55f));
+        baseWater = lerp(baseWater, shallowTint, saturate(shallowMask * 0.72f + reefPatch * 0.18f * midZone));
+        baseWater = lerp(baseWater, seaBedSand + float3(0.24f, 0.30f, 0.26f) * caustVal, saturate(beerTrans.r * (1.0f - smoothstep(0.0f, 18.0f, estDepthM)) * 0.72f));
+        // Subtle subsurface crest scattering when looking toward the sun across sunlit waves
+        float sss = pow(saturate(dot(-waterViewDir, -sun)), 3.0f) * (0.35f + 0.65f * shallowMask) * saturate(1.0f - vSurfaceNorm.y + 0.25f) * dayFactor * waveDistAtten;
+        baseWater += float3(0.04f, 0.22f, 0.24f) * sss * 0.42f;
 
         float3 litBase  = (0.62f * lightFactor_sun * dayFactor + lerp(0.18f, 0.62f, dayFactor)) * baseWater;
         float3 waterCol = lerp(litBase, reflSky, fresnel);
 
-        // Whitecaps only (synthetic repeating shore surf bands removed)
-        waterCol = lerp(waterCol, (0.8f * lightFactor_sun + 0.2f) * whiteCap, crashFactor * 0.60f);
+        // Organic broken coastline foam edge (0..18 m off shore, non-repeating noise break-up, fades by 1400 m)
+        float shoreFoam = 0.0f;
+        if (hasSdfMask && estDepthM < 22.0f && viewDist < 1400.0f) {
+            float foamFade = 1.0f - smoothstep(450.0f, 1400.0f, viewDist);
+            float foamBreak = noise2D(input.worldPos.xz * 0.065f + float2(t * 0.00004f, -t * 0.00003f));
+            float foamEdge = 1.0f - smoothstep(0.0f, 10.5f + (foamBreak - 0.5f) * 9.0f, estDepthM);
+            float swash = 0.55f + 0.45f * sin(estDepthM * 0.55f + t * 0.0018f + foamBreak * 4.2f);
+            float lumaCap = saturate(dot(whiteCap, float3(0.35f, 0.45f, 0.20f)) * 1.4f + 0.35f);
+            shoreFoam = saturate(foamEdge * swash * smoothstep(0.28f, 0.78f, foamBreak) * lumaCap) * foamFade * 0.62f;
+        }
+        float3 foamCol = (0.78f * lightFactor_sun * dayFactor + lerp(0.16f, 0.42f, dayFactor)) * max(whiteCap, float3(0.75f, 0.80f, 0.84f));
+        waterCol = lerp(waterCol, foamCol, saturate(max(crashFactor * 0.60f, shoreFoam)));
         float3 glintCol = lerp(float3(1.0f, 0.68f, 0.34f), float3(1.0f, 0.95f, 0.86f), saturate(sun.y * 2.5f));
         waterCol += glintCol * specularFactor;
         litCol = lerp(litCol, float4(waterCol, 1.0f), waterMask);
@@ -989,10 +1034,15 @@ ID3D11ShaderResourceView* g_waterTex3Srv = nullptr;
 ID3D11ShaderResourceView* g_waterDetSrv  = nullptr;
 ID3D11ShaderResourceView* g_waterCapSrv  = nullptr;
 ID3D11ShaderResourceView* g_detTexSrv    = nullptr;
+ID3D11ShaderResourceView* g_cliffTexSrv  = nullptr; // active lclookup.bgl slope/rock texture (borrowed from cache or fallback)
+ID3D11ShaderResourceView* g_cliffFallbackSrv = nullptr;
+std::string               g_cliffTexPrefix;
 ID3D11Texture2D*          g_waterMaskTex = nullptr;
 ID3D11ShaderResourceView* g_waterMaskSrv = nullptr;
 ID3D11Texture2D*          g_waterMaskInnerTex = nullptr;
 ID3D11ShaderResourceView* g_waterMaskInnerSrv = nullptr;
+constexpr UINT kWaterReflW = 1920;
+constexpr UINT kWaterReflH = 1080;
 ID3D11Texture2D*          g_waterReflTex   = nullptr;
 ID3D11ShaderResourceView* g_waterReflSrv   = nullptr;
 ID3D11RenderTargetView*   g_waterReflRtv   = nullptr;
@@ -1210,6 +1260,27 @@ std::vector<VertexPosColor> g_runwayVerts;
 std::vector<VertexPosColor> g_rwySurfVerts;
 std::vector<VertexPosColor> g_taxiSurfVerts;
 std::vector<VertexPosColor> g_apronSurfVerts;
+struct AirportSurfSpan {
+    UINT    startVert;
+    UINT    vertCount;
+    uint8_t surface;
+};
+std::vector<AirportSurfSpan> g_rwySurfSpans;
+std::vector<AirportSurfSpan> g_taxiSurfSpans;
+std::vector<AirportSurfSpan> g_apronSurfSpans;
+uint8_t g_nextAirportSurface = 0xFFu;
+std::unordered_map<uint8_t, ID3D11ShaderResourceView*> g_surfTexCache;
+
+static void record_surf_span(std::vector<AirportSurfSpan>& spans, UINT startV, UINT endV, uint8_t surf) {
+    if (endV <= startV) return;
+    const UINT cnt = endV - startV;
+    if (!spans.empty() && spans.back().surface == surf &&
+        spans.back().startVert + spans.back().vertCount == startV) {
+        spans.back().vertCount += cnt;
+    } else {
+        spans.push_back({startV, cnt, surf});
+    }
+}
 std::vector<VertexPosColor> g_roadSurfVerts;
 std::vector<VertexPosColor> g_rwyMarkVerts;
 std::vector<VertexPosColor> g_taxiMarkVerts;
@@ -1533,6 +1604,7 @@ struct FSX_PhotoLeaf {
     int32_t pad;
     double  lat0, lat1, lon0, lon1;
 };
+using TerrGetSlopeTexFn = int(__cdecl*)(double, double, int, int, char*, int);
 using TerrPhotoCountFn     = int32_t(__cdecl*)(void);
 using TerrPhotoFindFn      = int(__cdecl*)(double, double, int, int32_t, int32_t*, double*, uint32_t*, uint32_t*);
 using TerrPhotoDecodeFn    = int(__cdecl*)(double, double, int, int32_t, uint8_t*, int32_t*, double*);
@@ -1542,6 +1614,7 @@ HMODULE        g_hTerr        = nullptr;
 TerrElevFn     g_pTerrElev    = nullptr;
 TerrGetLcTexFn g_pTerrLcTex   = nullptr;
 TerrGetLcTexFn g_pTerrApTex   = nullptr;
+TerrGetSlopeTexFn g_pTerrSlopeTex = nullptr;
 TerrIsWaterFn  g_pTerrIsWater = nullptr;
 TerrRastWmFn   g_pTerrRastWm  = nullptr;
 TerrGetMdlFn   g_pTerrGetMdl  = nullptr;
@@ -1598,11 +1671,14 @@ struct TerrainBatch {
     UINT startIndex;
     UINT indexCount;
     ID3D11ShaderResourceView* srv[4];
-    bool blended;
+    ID3D11ShaderResourceView* lmSrv = nullptr;
+    bool blended = false;
 };
 std::vector<TerrainBatch> g_terrainBatches;
 std::vector<TerrainBatch> g_qtBatches;
 std::unordered_map<std::string, ID3D11ShaderResourceView*> g_lcSrvCache;
+std::unordered_map<std::string, ID3D11ShaderResourceView*> g_lcLmSrvCache;
+std::unordered_map<ID3D11ShaderResourceView*, ID3D11ShaderResourceView*> g_lcSrvToLm;
 std::unordered_map<std::string, std::vector<std::string>>  g_lcVarsCache;
 
 struct AgnBuildingRec { float x, y, dirX, dirY, w, d; };
@@ -1680,6 +1756,8 @@ struct RiverSeg {
 };
 std::mutex                   g_riverSegMtx;
 std::vector<RiverSeg>        g_riverSegs;
+std::mutex                   g_roadSegMtx;
+std::vector<RiverSeg>        g_roadSegs;
 constexpr UINT               kMaxVecVerts = 524288;
 
 struct ChunkBuildResult {
@@ -2393,8 +2471,8 @@ void PS_ShadowAlpha(VS_OUT input) {
         srs.FillMode = D3D11_FILL_SOLID;
         srs.CullMode = D3D11_CULL_NONE;
         srs.DepthClipEnable = TRUE;
-        srs.DepthBias = 220;
-        srs.SlopeScaledDepthBias = 2.4f;
+        srs.DepthBias = 120;
+        srs.SlopeScaledDepthBias = 1.35f;
         g_dev->CreateRasterizerState(&srs, &g_rsShadow);
 
         D3D11_SAMPLER_DESC scmp = {};
@@ -2540,8 +2618,8 @@ void PS_ShadowAlpha(VS_OUT input) {
     // Captures sky dome, 1:1 mirror-aligned clouds, and above-water terrain landmasses.
     {
         D3D11_TEXTURE2D_DESC rd = {};
-        rd.Width = 640;
-        rd.Height = 360;
+        rd.Width = kWaterReflW;
+        rd.Height = kWaterReflH;
         rd.MipLevels = 0;
         rd.ArraySize = 1;
         rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2558,8 +2636,8 @@ void PS_ShadowAlpha(VS_OUT input) {
             g_dev->CreateShaderResourceView(g_waterReflTex, &rsd, &g_waterReflSrv);
             g_dev->CreateRenderTargetView(g_waterReflTex, nullptr, &g_waterReflRtv);
             D3D11_TEXTURE2D_DESC dd = {};
-            dd.Width = 640;
-            dd.Height = 360;
+            dd.Width = kWaterReflW;
+            dd.Height = kWaterReflH;
             dd.MipLevels = 1;
             dd.ArraySize = 1;
             dd.Format = DXGI_FORMAT_D32_FLOAT;
@@ -2580,6 +2658,7 @@ void PS_ShadowAlpha(VS_OUT input) {
         g_pTerrRastWm  = reinterpret_cast<TerrRastWmFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(65))));
         g_pTerrLcTex   = reinterpret_cast<TerrGetLcTexFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(42))));
         g_pTerrApTex   = reinterpret_cast<TerrGetLcTexFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(43))));
+        g_pTerrSlopeTex = reinterpret_cast<TerrGetSlopeTexFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(72))));
         g_pTerrGetMdl  = reinterpret_cast<TerrGetMdlFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(49))));
         g_pTerrExclAgn = reinterpret_cast<TerrExclAgnFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(50))));
         g_pTerrRegClass = reinterpret_cast<TerrRegClassFn>(reinterpret_cast<void*>(GetProcAddress(g_hTerr, MAKEINTRESOURCEA(57))));
@@ -2609,16 +2688,20 @@ void PS_ShadowAlpha(VS_OUT input) {
     g_vfxWasOnGround = true;
     g_terrainSrv     = load_fsx_rel_srv("Scenery\\World\\Texture\\027b2su1.bmp");
     g_detTexSrv      = load_fsx_rel_srv("Scenery\\World\\Texture\\detail1.bmp");
+    g_cliffFallbackSrv = load_fsx_rel_srv("Scenery\\World\\Texture\\142b2su1.bmp");
+    if (!g_cliffFallbackSrv) g_cliffFallbackSrv = load_fsx_rel_srv("Scenery\\World\\Texture\\139b2su1.bmp");
+    g_cliffTexSrv    = g_cliffFallbackSrv;
+    g_cliffTexPrefix.clear();
     g_rwyTexSrv      = load_fsx_rel_srv("Texture\\taxi_asphalt.dds");
     g_taxiTexSrv     = load_fsx_rel_srv("Texture\\taxi_asphalt.dds");
     g_apronTexSrv    = load_fsx_rel_srv("Texture\\taxi_concrete.dds");
-    g_roadTexSrv     = load_fsx_rel_srv("Scenery\\World\\Texture\\o_tansand_ls.bmp");
-    if (!g_roadTexSrv) g_roadTexSrv = load_fsx_rel_srv("Scenery\\World\\Texture\\hiway_2_lane_asphalt_su.bmp");
+    g_roadTexSrv     = load_fsx_rel_srv("Scenery\\World\\Texture\\hiway_2_lane_asphalt_su.bmp");
+    if (!g_roadTexSrv) g_roadTexSrv = load_fsx_rel_srv("Texture\\taxi_asphalt.dds");
     g_rwyMarkTexSrv  = load_fsx_rel_srv("Texture\\runway_marks.dds");
     g_taxiMarkTexSrv = load_fsx_rel_srv("Texture\\taxiway_marks.dds");
     g_parkTexSrv     = load_fsx_rel_srv("Texture\\AirportParkingSpace.dds");
     g_bldgTexSrv     = load_fsx_rel_srv("Texture\\BLD_Concrete_Concrete_1.dds");
-    g_roofTexSrv     = load_fsx_rel_srv("Texture\\roof_Oceania_South.dds");
+    g_roofTexSrv     = load_fsx_rel_srv("Texture\\roof_Europe_Central.dds");
     g_treeTexSrv  = load_fsx_rel_srv("Scenery\\Global\\Texture\\veg_Broadleaf_MesquiteOlive.dds");
     if (!g_treeTexSrv) g_treeTexSrv = load_fsx_rel_srv("Scenery\\Global\\Texture\\veg_acacia1.dds");
     g_skyTexSrv      = load_fsx_rel_srv("Texture\\sky_afternoon_0.bmp");
@@ -2893,6 +2976,9 @@ void __cdecl G3D_Deinit(void) {
     g_pTerrRastWm  = nullptr;
     g_pTerrLcTex = nullptr;
     g_pTerrApTex = nullptr;
+    g_pTerrSlopeTex = nullptr;
+    g_cliffTexSrv = nullptr;
+    g_cliffTexPrefix.clear();
     g_pTerrGetMdl = nullptr;
     g_pTerrExclAgn = nullptr;
     g_pTerrRegClass = nullptr;
@@ -2914,6 +3000,10 @@ void __cdecl G3D_Deinit(void) {
         std::lock_guard<std::mutex> lk(g_riverSegMtx);
         g_riverSegs.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(g_roadSegMtx);
+        g_roadSegs.clear();
+    }
     g_vecDrawList.clear();
     g_vecLmSrvs.clear();
     g_vecIsWater.clear();
@@ -2926,6 +3016,7 @@ void __cdecl G3D_Deinit(void) {
     g_agnCache.clear();
     if (g_vecVb) { g_vecVb->Release(); g_vecVb = nullptr; }
     if (g_detTexSrv) { g_detTexSrv->Release(); g_detTexSrv = nullptr; }
+    if (g_cliffFallbackSrv) { g_cliffFallbackSrv->Release(); g_cliffFallbackSrv = nullptr; }
     g_hasWaterMask = false;
     g_hasWaterMaskInner = false;
     g_wmLoggedOnce = false;
@@ -2940,6 +3031,9 @@ void __cdecl G3D_Deinit(void) {
     if (g_hTerr) { FreeLibrary(g_hTerr); g_hTerr = nullptr; }
     for (auto& kv : g_lcSrvCache) if (kv.second) kv.second->Release();
     g_lcSrvCache.clear();
+    for (auto& kv : g_lcLmSrvCache) if (kv.second) kv.second->Release();
+    g_lcLmSrvCache.clear();
+    g_lcSrvToLm.clear();
     g_lcVarsCache.clear();
     g_terrainBatches.clear();
     g_qtBatches.clear();
@@ -3032,6 +3126,8 @@ void __cdecl G3D_Deinit(void) {
     if (g_apronTexSrv) { g_apronTexSrv->Release(); g_apronTexSrv = nullptr; }
     if (g_taxiTexSrv)  { g_taxiTexSrv->Release();  g_taxiTexSrv = nullptr; }
     if (g_rwyTexSrv)   { g_rwyTexSrv->Release();   g_rwyTexSrv = nullptr; }
+    for (auto& kv : g_surfTexCache) if (kv.second) kv.second->Release();
+    g_surfTexCache.clear();
     if (g_terrainSrv)  { g_terrainSrv->Release();  g_terrainSrv = nullptr; }
     g_aceRenderer.release();
     g_b737Tex.release();
@@ -3165,10 +3261,46 @@ static ID3D11ShaderResourceView* get_or_load_lc_srv(const char* prefix, uint32_t
     const std::string& entry = vars[seed % vars.size()];
     if (outVarChar && !entry.empty()) *outVarChar = entry[0];
     const std::string chosen = (entry.size() > 2) ? entry.substr(2) : entry;
+    ID3D11ShaderResourceView* srv = nullptr;
     auto it = g_lcSrvCache.find(chosen);
-    if (it != g_lcSrvCache.end()) return it->second ? it->second : g_terrainSrv;
-    ID3D11ShaderResourceView* srv = load_fsx_texture_srv(chosen.c_str());
-    g_lcSrvCache[chosen] = srv;
+    if (it != g_lcSrvCache.end()) {
+        srv = it->second;
+    } else {
+        srv = load_fsx_texture_srv(chosen.c_str());
+        g_lcSrvCache[chosen] = srv;
+    }
+    // Resolve optional FSX landclass night texture (<prefix5>lm<var>.bmp) once per daytime SRV.
+    if (srv && g_lcSrvToLm.find(srv) == g_lcSrvToLm.end()) {
+        ID3D11ShaderResourceView* lmSrv = nullptr;
+        if (strlen(prefix) >= 7) {
+            char lmPrefix[32] = {};
+            _snprintf_s(lmPrefix, sizeof(lmPrefix), _TRUNCATE, "%s", prefix);
+            lmPrefix[5] = 'l';
+            lmPrefix[6] = 'm';
+            char varCh = (!entry.empty()) ? entry[0] : '1';
+            std::string lmKey = std::string(lmPrefix) + varCh;
+            auto lmit = g_lcLmSrvCache.find(lmKey);
+            if (lmit != g_lcLmSrvCache.end()) {
+                lmSrv = lmit->second;
+            } else {
+                char texDir[MAX_PATH] = {};
+                _snprintf_s(texDir, sizeof(texDir), _TRUNCATE, "%s\\Scenery\\World\\Texture\\", get_fsx_root());
+                char lmPath[512] = {};
+                _snprintf_s(lmPath, sizeof(lmPath), _TRUNCATE, "%s%s%c.bmp", texDir, lmPrefix, varCh);
+                if (GetFileAttributesA(lmPath) == INVALID_FILE_ATTRIBUTES) {
+                    static const char kVarChars[] = "0123456789abcdef";
+                    for (int i = 0; i < 16; ++i) {
+                        _snprintf_s(lmPath, sizeof(lmPath), _TRUNCATE, "%s%s%c.bmp", texDir, lmPrefix, kVarChars[i]);
+                        if (GetFileAttributesA(lmPath) != INVALID_FILE_ATTRIBUTES) break;
+                        lmPath[0] = '\0';
+                    }
+                }
+                if (lmPath[0]) lmSrv = load_fsx_texture_srv(lmPath);
+                g_lcLmSrvCache[lmKey] = lmSrv;
+            }
+        }
+        g_lcSrvToLm[srv] = lmSrv;
+    }
     return srv ? srv : g_terrainSrv;
 }
 
@@ -3186,6 +3318,8 @@ static char choose_lc_variant_char(const char* prefix, uint32_t seed) {
     if (!avail.empty()) return avail[seed % avail.size()];
     return kVarChars[seed & 15u];
 }
+
+static const AgnTileData& load_agn_file_cached(const char* path);
 
 static const AgnTileData& load_agn_tile(const char* lcPrefix, uint32_t seed) {
     static const AgnTileData kEmptyAgn;
@@ -3212,7 +3346,161 @@ static const AgnTileData& load_agn_tile(const char* lcPrefix, uint32_t seed) {
         }
         if (!found) return kEmptyAgn;
     }
+    return load_agn_file_cached(path);
+}
 
+static void fsx_qmid15_key(int32_t qx, int32_t qy, char outKey[16]) {
+    for (int b = 0; b < 15; ++b) {
+        int shift = 14 - b;
+        int d = ((qx >> shift) & 1) | (((qy >> shift) & 1) << 1);
+        outKey[b] = static_cast<char>('0' + d);
+    }
+    outKey[15] = '\0';
+}
+
+static const std::string* find_photoreal_agn_path(int32_t qx, int32_t qy) {
+    static std::mutex s_idxMtx;
+    static bool s_indexed = false;
+    static std::unordered_map<std::string, std::string> s_photoAgnIndex;
+    std::lock_guard<std::mutex> lk(s_idxMtx);
+    if (!s_indexed) {
+        s_indexed = true;
+        auto indexAgnDir = [&](const char* texDir, bool overwrite) {
+            if (!texDir || !*texDir) return;
+            char agnPattern[MAX_PATH] = {};
+            _snprintf_s(agnPattern, sizeof(agnPattern), _TRUNCATE, "%s\\*.agn", texDir);
+            WIN32_FIND_DATAA fd = {};
+            HANDLE fh = FindFirstFileA(agnPattern, &fd);
+            if (fh == INVALID_HANDLE_VALUE) return;
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::string fn = fd.cFileName;
+                if (fn.size() >= 15) {
+                    std::string key = fn.substr(0, 15);
+                    bool allQ = true;
+                    for (char c : key) if (c < '0' || c > '3') { allQ = false; break; }
+                    if (allQ && (overwrite || s_photoAgnIndex.find(key) == s_photoAgnIndex.end())) {
+                        char fullPath[MAX_PATH] = {};
+                        _snprintf_s(fullPath, sizeof(fullPath), _TRUNCATE, "%s\\%s", texDir, fd.cFileName);
+                        s_photoAgnIndex[key] = fullPath;
+                    }
+                }
+            } while (FindNextFileA(fh, &fd));
+            FindClose(fh);
+        };
+
+        // 1. Default FSX Scenery\Cities\*\texture
+        char citiesPattern[MAX_PATH] = {};
+        _snprintf_s(citiesPattern, sizeof(citiesPattern), _TRUNCATE, "%s\\Scenery\\Cities\\*", get_fsx_root());
+        WIN32_FIND_DATAA cd = {};
+        HANDLE ch = FindFirstFileA(citiesPattern, &cd);
+        if (ch != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(cd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (cd.cFileName[0] == '.') continue;
+                char tDir[MAX_PATH] = {};
+                _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Scenery\\Cities\\%s\\texture", get_fsx_root(), cd.cFileName);
+                indexAgnDir(tDir, false);
+            } while (FindNextFileA(ch, &cd));
+            FindClose(ch);
+        }
+
+        // 2. Addon Scenery\texture and Addon Scenery\*\texture (higher priority than default Cities)
+        {
+            char tDir[MAX_PATH] = {};
+            _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Addon Scenery\\texture", get_fsx_root());
+            indexAgnDir(tDir, true);
+            char addonGlob[MAX_PATH] = {};
+            _snprintf_s(addonGlob, sizeof(addonGlob), _TRUNCATE, "%s\\Addon Scenery\\*", get_fsx_root());
+            WIN32_FIND_DATAA ad = {};
+            HANDLE ah = FindFirstFileA(addonGlob, &ad);
+            if (ah != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                    if (ad.cFileName[0] == '.') continue;
+                    if (_stricmp(ad.cFileName, "scenery") == 0 || _stricmp(ad.cFileName, "texture") == 0) continue;
+                    _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\Addon Scenery\\%s\\texture", get_fsx_root(), ad.cFileName);
+                    indexAgnDir(tDir, true);
+                } while (FindNextFileA(ah, &ad));
+                FindClose(ah);
+            }
+        }
+
+        // 3. Active custom scenery.cfg areas (override default Cities if overlapping)
+        auto indexCfgAgn = [&](const char* cfgPath) {
+            FILE* fp = nullptr;
+            if (!cfgPath || fopen_s(&fp, cfgPath, "r") != 0 || !fp) return;
+            char line[1024] = {};
+            std::string localPath;
+            bool isActive = true;
+            auto flushArea = [&]() {
+                if (isActive && !localPath.empty()) {
+                    std::string low = localPath;
+                    for (char& c : low) {
+                        if (c == '/') c = '\\';
+                        else c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                    }
+                    bool skipBase = (low.find("scenery\\world") != std::string::npos ||
+                                     low.find("scenery\\base") != std::string::npos ||
+                                     low.find("scenery\\global") != std::string::npos ||
+                                     low.find("scenery\\props") != std::string::npos ||
+                                     low.find("scenery\\cities\\") != std::string::npos);
+                    if (!skipBase) {
+                        char tDir[MAX_PATH] = {};
+                        const bool isAbs = (localPath.size() >= 2 && localPath[1] == ':') ||
+                                           (localPath.size() >= 2 && localPath[0] == '\\' && localPath[1] == '\\');
+                        if (isAbs) _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\texture", localPath.c_str());
+                        else       _snprintf_s(tDir, sizeof(tDir), _TRUNCATE, "%s\\%s\\texture", get_fsx_root(), localPath.c_str());
+                        indexAgnDir(tDir, true);
+                    }
+                }
+                localPath.clear();
+                isActive = true;
+            };
+            while (fgets(line, sizeof(line), fp)) {
+                char* s = line;
+                while (*s == ' ' || *s == '\t') ++s;
+                size_t len = strlen(s);
+                while (len > 0 && (s[len - 1] == '\r' || s[len - 1] == '\n' || s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = '\0';
+                if (len == 0 || s[0] == ';') continue;
+                if (s[0] == '[') flushArea();
+                else if (_strnicmp(s, "Local=", 6) == 0) {
+                    localPath = s + 6;
+                    while (!localPath.empty() && (localPath.back() == '\\' || localPath.back() == '/')) localPath.pop_back();
+                } else if (_strnicmp(s, "Active=", 7) == 0) {
+                    isActive = (_stricmp(s + 7, "TRUE") == 0 || strcmp(s + 7, "1") == 0);
+                }
+            }
+            flushArea();
+            fclose(fp);
+        };
+        {
+            char cfgPath[MAX_PATH] = {};
+            _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\scenery.cfg", get_fsx_root());
+            indexCfgAgn(cfgPath);
+            char progData[MAX_PATH] = {};
+            if (GetEnvironmentVariableA("ProgramData", progData, MAX_PATH) > 0) {
+                _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\Microsoft\\FSX\\scenery.cfg", progData);
+                indexCfgAgn(cfgPath);
+                _snprintf_s(cfgPath, sizeof(cfgPath), _TRUNCATE, "%s\\Microsoft\\FSX-SE\\scenery.cfg", progData);
+                indexCfgAgn(cfgPath);
+            }
+        }
+        if (!s_photoAgnIndex.empty()) {
+            fprintf(stderr, "[G3D] Indexed %zu photoreal QMID-15 .agn autogen tiles (Cities / Addon Scenery / scenery.cfg)\n",
+                    s_photoAgnIndex.size());
+            fflush(stderr);
+        }
+    }
+    char keyBuf[16] = {};
+    fsx_qmid15_key(qx, qy, keyBuf);
+    auto it = s_photoAgnIndex.find(keyBuf);
+    return (it != s_photoAgnIndex.end()) ? &it->second : nullptr;
+}
+
+static const AgnTileData& load_agn_file_cached(const char* path) {
+    static const AgnTileData kEmptyAgn;
+    if (!path || !*path) return kEmptyAgn;
     std::lock_guard<std::mutex> agnLock(g_agnCacheMtx);
     auto it = g_agnCache.find(path);
     if (it != g_agnCache.end()) return it->second;
@@ -3660,6 +3948,72 @@ static int get_current_season_month() {
     return (m >= 1 && m <= 12) ? m : 6;
 }
 
+static const char* pick_fsx_region_wall_tex(int regId) {
+    // Verified 1:1 against FSX Scenery\BASE\scenery\regions.bgl and Texture\BLD_*_1.dds
+    switch (regId) {
+        case 0:  return "Texture\\BLD_Europe_Central_1.dds";
+        case 1:  return "Texture\\BLD_North_America_North_1.dds";
+        case 2:  return "Texture\\BLD_North_America_Southwest_1.dds";
+        case 3:  return "Texture\\BLD_South_America_East_1.dds";
+        case 4:  return "Texture\\BLD_Africa_Central_1.dds";
+        case 5:  return "Texture\\BLD_Asia_Central_1.dds";
+        case 6:  return "Texture\\BLD_Australia_1.dds";
+        case 7:  return "Texture\\BLD_Tropical_Pacific_1.dds";
+        case 8:  return "Texture\\BLD_Arctic_1.dds";
+        case 9:  return "Texture\\BLD_Middle_East_1.dds";
+        case 10: return "Texture\\BLD_Europe_Northwest_1.dds";
+        case 11: return "Texture\\BLD_Europe_West_1.dds";
+        case 12: return "Texture\\BLD_Eurasia_1.dds";
+        case 13: return "Texture\\BLD_Europe_Mediterranean_West_1.dds";
+        case 14: return "Texture\\BLD_Europe_Mediterranean_East_1.dds";
+        case 15: return "Texture\\BLD_North_America_South_1.dds";
+        case 16: return "Texture\\BLD_South_America_West_1.dds";
+        case 17: return "Texture\\BLD_Tropics_American_1.dds";
+        case 18: return "Texture\\BLD_Tropics_Asian_1.dds";
+        case 19: return "Texture\\BLD_Africa_South_1.dds";
+        case 20: return "Texture\\BLD_Asia_ColdDry_1.dds";
+        case 21: return "Texture\\BLD_Asia_Industrial_1.dds";
+        case 22: return "Texture\\BLD_Asia_Indian_1.dds";
+        case 23: return "Texture\\BLD_Australia_Red_1.dds";
+        case 24: return "Texture\\BLD_Australia_1.dds";
+        case 25: return "Texture\\BLD_Australia_1.dds";
+        default: return nullptr;
+    }
+}
+
+static const char* pick_fsx_region_roof_tex(int regId) {
+    // Verified 1:1 against FSX Scenery\BASE\scenery\regions.bgl and Texture\roof_*.dds
+    switch (regId) {
+        case 0:  return "Texture\\roof_Europe_Central.dds";
+        case 1:  return "Texture\\roof_North_America_North.dds";
+        case 2:  return "Texture\\roof_North_America_Southwest.dds";
+        case 3:  return "Texture\\roof_South_America_East.dds";
+        case 4:  return "Texture\\roof_Africa_Central.dds";
+        case 5:  return "Texture\\roof_Asia_Central.dds";
+        case 6:  return "Texture\\roof_Australia.dds";
+        case 7:  return "Texture\\roof_Tropical_Pacific.dds";
+        case 8:  return "Texture\\roof_North_America_North.dds";
+        case 9:  return "Texture\\roof_Middle_East.dds";
+        case 10: return "Texture\\roof_Europe_West.dds";
+        case 11: return "Texture\\roof_Europe_West.dds";
+        case 12: return "Texture\\roof_Eurasia.dds";
+        case 13: return "Texture\\roof_Europe_Mediterranean_West.dds";
+        case 14: return "Texture\\roof_Europe_Mediterranean_East.dds";
+        case 15: return "Texture\\roof_North_America_South.dds";
+        case 16: return "Texture\\roof_South_America_West.dds";
+        case 17: return "Texture\\roof_Tropics_American.dds";
+        case 18: return "Texture\\roof_Tropics_Asian.dds";
+        case 19: return "Texture\\roof_Africa_South.dds";
+        case 20: return "Texture\\roof_Asia_Cold_Dry.dds";
+        case 21: return "Texture\\roof_Asia_Industrial.dds";
+        case 22: return "Texture\\roof_Asia_Indian.dds";
+        case 23: return "Texture\\roof_Australia_Red.dds";
+        case 24: return "Texture\\roof_Australia_North.dds";
+        case 25: return "Texture\\roof_Oceania_South.dds";
+        default: return "Texture\\roof_Europe_Central.dds";
+    }
+}
+
 static void build_autogen_into(float centerX, float centerZ,
                                const std::vector<VertexPosColor>& apBgSnap,
                                std::vector<AgnTexBucketCpu>& outTreeBuckets,
@@ -3834,8 +4188,9 @@ static void build_autogen_into(float centerX, float centerZ,
                 float mCz = (rMesh.minZ + rMesh.maxZ) * 0.5f * sz;
                 float rOffX = rx * mCx + fx * mCz;
                 float rOffZ = rz * mCx + fz * mCz;
-                std::string texRel = roofTex.empty() ? std::string("Texture\\roof_Europe_Mediterranean_East.dds") : ("Texture\\" + roofTex);
-                if (!rMesh.texRelPath.empty() && (roofTex.empty() || _strnicmp(roofTex.c_str(), "BLD", 3) == 0)) {
+                const char* fallbackRoof = pick_fsx_region_roof_tex(regId);
+                std::string texRel = roofTex.empty() ? std::string(fallbackRoof) : ("Texture\\" + roofTex);
+                if (!rMesh.texRelPath.empty() && _strnicmp(roofTex.c_str(), "BLD", 3) == 0) {
                     texRel = rMesh.texRelPath;
                 }
                 // Extra clearance + micro-jitter prevents coplanar wall/roof corner flickering
@@ -3845,8 +4200,8 @@ static void build_autogen_into(float centerX, float centerZ,
                 return;
             }
         }
-        // Fallback pitched/flat roof cap
-        auto& rDst = bldgMap["Texture\\roof_Europe_Mediterranean_East.dds"];
+        // Fallback pitched/flat roof cap using exact FSX regional roof texture
+        auto& rDst = bldgMap[pick_fsx_region_roof_tex(regId)];
         const float rY = wy + bh + 0.18f;
         VertexPosColor t0 = {bx[0], rY, bz[0], 0.90f, 0.85f, 0.80f, 1.0f, 0.0f, 0.0f, 0,0,0,0};
         VertexPosColor t1 = {bx[1], rY, bz[1], 0.90f, 0.85f, 0.80f, 1.0f, 0.25f, 0.0f, 0,0,0,0};
@@ -3907,23 +4262,7 @@ static void build_autogen_into(float centerX, float centerZ,
             char regUp = (prefix[3] >= 'a' && prefix[3] <= 'z') ? static_cast<char>(prefix[3] - 'a' + 'A') : prefix[3];
             if (regUp < 'A' || regUp > 'Z') regUp = 'B';
             std::string wallTex;
-            auto pickRegTex = [&]() -> const char* {
-                switch (regId) {
-                    case 1: case 2:   return "Texture\\BLD_North_America_North_1.dds";
-                    case 4:           return "Texture\\BLD_Africa_Central_1.dds";
-                    case 5: case 6:   return "Texture\\BLD_Middle_East_1.dds";
-                    case 8:           return "Texture\\BLD_Eurasia_1.dds";
-                    case 10: case 11: return "Texture\\BLD_Europe_West_1.dds";
-                    case 12: case 20: return "Texture\\BLD_Europe_Central_1.dds";
-                    case 13:          return "Texture\\BLD_Europe_Mediterranean_West_1.dds";
-                    case 14:          return "Texture\\BLD_Europe_Mediterranean_East_1.dds";
-                    case 15: case 16: return "Texture\\BLD_North_America_South_1.dds";
-                    case 19:          return "Texture\\BLD_Africa_South_1.dds";
-                    case 21: case 22: return "Texture\\BLD_Europe_NorthCentral_1.dds";
-                    default:          return nullptr;
-                }
-            };
-            if (const char* rt = pickRegTex()) {
+            if (const char* rt = pick_fsx_region_wall_tex(regId)) {
                 char chk[MAX_PATH] = {};
                 _snprintf_s(chk, sizeof(chk), _TRUNCATE, "%s\\%s", get_fsx_root(), rt);
                 if (GetFileAttributesA(chk) != INVALID_FILE_ATTRIBUTES) wallTex = rt;
@@ -3935,7 +4274,11 @@ static void build_autogen_into(float centerX, float centerZ,
             }
 
             uint32_t tileSeed = fsx_qmid15_seed(qx, qy);
-            const AgnTileData& agn = load_agn_tile(prefix, tileSeed);
+            // Prefer real photoreal QMID-15 .agn autogen over generic landclass .agn when available.
+            const std::string* photoAgnPath = find_photoreal_agn_path(qx, qy);
+            const AgnTileData& agn = photoAgnPath
+                ? load_agn_file_cached(photoAgnPath->c_str())
+                : load_agn_tile(prefix, tileSeed);
 
             auto sampleRenderMeshY = [&](float wx, float wz) -> float {
                 if (chunkGrid && chunkGrid->size() == static_cast<size_t>(kGridN * kGridN)) {
@@ -3960,14 +4303,19 @@ static void build_autogen_into(float centerX, float centerZ,
                 }
                 return terrain_height(wx, wz);
             };
-            // Snapshot river segments once for fast lock-free exclusion of trees & houses.
+            // Snapshot river & road/railroad segments once for fast lock-free exclusion of trees & houses.
             std::vector<RiverSeg> riverSnap;
             {
                 std::lock_guard<std::mutex> lk(g_riverSegMtx);
                 riverSnap = g_riverSegs;
             }
-            auto isOnRiver = [&](float wx, float wz) -> bool {
-                for (const auto& s : riverSnap) {
+            std::vector<RiverSeg> roadSnap;
+            {
+                std::lock_guard<std::mutex> lk(g_roadSegMtx);
+                roadSnap = g_roadSegs;
+            }
+            auto isOnSegList = [](const std::vector<RiverSeg>& segs, float wx, float wz) -> bool {
+                for (const auto& s : segs) {
                     if (wx < s.minX || wx > s.maxX || wz < s.minZ || wz > s.maxZ) continue;
                     float dx = s.x1 - s.x0, dz = s.z1 - s.z0;
                     float lenSq = dx * dx + dz * dz;
@@ -3983,8 +4331,9 @@ static void build_autogen_into(float centerX, float centerZ,
                 double ptLat = g_originLat + static_cast<double>(wz) / 111130.55;
                 double ptLon = g_originLon + static_cast<double>(wx) / metersPerDegLon;
                 if (g_pTerrExclAgn && g_pTerrExclAgn(ptLat, ptLon) != 0) return -1.0f;
-                // Keep autogen trees & buildings off CVX rivers/streams.
-                if (isOnRiver(wx, wz)) return -1.0f;
+                // Keep autogen trees & buildings off CVX rivers/streams and roads/highways/railroads.
+                if (isOnSegList(riverSnap, wx, wz)) return -1.0f;
+                if (isOnSegList(roadSnap, wx, wz)) return -1.0f;
                 // Keep autogen trees & buildings out of CVX ocean/lake water polygons.
                 if (g_pTerrIsWater) {
                     const double dLatM = 18.0 / 111130.55;
@@ -4208,6 +4557,16 @@ static void build_autogen_into(float centerX, float centerZ,
     for (auto& kv : bldgMap) {
         if (!kv.second.empty()) outBldgBuckets.push_back({kv.first, std::move(kv.second)});
     }
+    static bool s_agnLoggedOnce = false;
+    if (!s_agnLoggedOnce) {
+        s_agnLoggedOnce = true;
+        fprintf(stderr, "[G3D] Autogen built around (%.0f, %.0f): %zu tiles, %zu bldgVerts (%zu buckets), %zu treeVerts (%zu buckets)\n",
+                centerX, centerZ, tiles.size(), totalBldgVerts, outBldgBuckets.size(), totalTreeVerts, outTreeBuckets.size());
+        for (const auto& bk : outBldgBuckets) {
+            fprintf(stderr, "  [AGN-BLDG] %s : %zu verts\n", bk.texRelPath.c_str(), bk.verts.size());
+        }
+        fflush(stderr);
+    }
 }
 
 static void rebuild_autogen_around_camera() {
@@ -4287,7 +4646,7 @@ static void build_chunk_into(int cellX, int cellZ, float centerX, float centerZ,
         fillGridRows(0, kGridN);
     }
 
-    // Build crack-free 2:1 balanced Quadtree LOD terrain mesh (550 m horizon -> 34.375 m near aircraft)
+    // Build crack-free 2:1 balanced Quadtree LOD terrain mesh (550 m horizon -> 8.59 m near aircraft)
     openfsx::rendering::build_terrain_quadtree(baseX, baseZ, centerX, centerZ, res.qtLeaves);
     {
         constexpr int PV = openfsx::rendering::QuadtreeConfig::kPatchVerts; // 9
@@ -4628,6 +4987,20 @@ static void apply_chunk_result(ChunkBuildResult& res) {
     s_sortedIndices.reserve(g_terrainIdxCount);
     g_terrainBatches.clear();
     g_qtBatches.clear();
+    auto pickBatchLm = [](const ID3D11ShaderResourceView* const srvs[4], bool blended) -> ID3D11ShaderResourceView* {
+        int lmHits = 0;
+        ID3D11ShaderResourceView* firstLm = nullptr;
+        const int n = blended ? 4 : 1;
+        for (int k = 0; k < n; ++k) {
+            auto it = g_lcSrvToLm.find(const_cast<ID3D11ShaderResourceView*>(srvs[k]));
+            if (it != g_lcSrvToLm.end() && it->second) {
+                if (!firstLm) firstLm = it->second;
+                ++lmHits;
+            }
+        }
+        // On blended transition quads, require at least 2 urban corners so isolated edges don't light rural grass.
+        return (!blended || lmHits >= 2) ? firstLm : nullptr;
+    };
     for (const auto& kv : buckets) {
         if (kv.second.empty()) continue;
         TerrainBatch b = {};
@@ -4635,6 +5008,7 @@ static void apply_chunk_result(ChunkBuildResult& res) {
         b.indexCount = static_cast<UINT>(kv.second.size());
         for (int k = 0; k < 4; ++k) b.srv[k] = kv.first.s[k];
         b.blended = !(b.srv[0] == b.srv[1] && b.srv[0] == b.srv[2] && b.srv[0] == b.srv[3]);
+        b.lmSrv = pickBatchLm(b.srv, b.blended);
         g_terrainBatches.push_back(b);
         s_sortedIndices.insert(s_sortedIndices.end(), kv.second.begin(), kv.second.end());
     }
@@ -4733,6 +5107,7 @@ static void apply_chunk_result(ChunkBuildResult& res) {
                 b.indexCount = static_cast<UINT>(kv.second.size());
                 for (int k = 0; k < 4; ++k) b.srv[k] = kv.first.s[k];
                 b.blended = !(b.srv[0] == b.srv[1] && b.srv[0] == b.srv[2] && b.srv[0] == b.srv[3]);
+                b.lmSrv = pickBatchLm(b.srv, b.blended);
                 g_qtBatches.push_back(b);
                 s_qtIdx.insert(s_qtIdx.end(), kv.second.begin(), kv.second.end());
             }
@@ -4745,8 +5120,10 @@ static void apply_chunk_result(ChunkBuildResult& res) {
             g_qtLeafCount = nLeaves;
             if (!g_qtLoggedOnce) {
                 g_qtLoggedOnce = true;
-                fprintf(stderr, "[G3D] Quadtree LOD active: %zu leaves (levels 0..%d, 550m -> 34.4m), %zu quads, %zu batches\n",
-                        nLeaves, openfsx::rendering::QuadtreeConfig::kMaxLevel, nQuads, g_qtBatches.size());
+                const float minCellM = openfsx::rendering::QuadtreeConfig::kRootTileM /
+                    static_cast<float>(openfsx::rendering::QuadtreeConfig::kPatchQuads << openfsx::rendering::QuadtreeConfig::kMaxLevel);
+                fprintf(stderr, "[G3D] Quadtree LOD active: %zu leaves (levels 0..%d, 550m -> %.2fm), %zu quads, %zu batches\n",
+                        nLeaves, openfsx::rendering::QuadtreeConfig::kMaxLevel, minCellM, nQuads, g_qtBatches.size());
                 fflush(stderr);
             }
         }
@@ -4783,6 +5160,28 @@ static void apply_chunk_result(ChunkBuildResult& res) {
 
         const double centerLat = g_originLat + static_cast<double>(res.centerZ) / 111130.55;
         const double centerLon = g_originLon + static_cast<double>(res.centerX) / mPerLon;
+        // Resolve real FSX lclookup.bgl steep slope/rock texture for the active region & season
+        if (g_pTerrSlopeTex) {
+            char sPrefix[32] = {};
+            if (g_pTerrSlopeTex(centerLat, centerLon, seaMonth, 2, sPrefix, sizeof(sPrefix)) == 0 && sPrefix[0]) {
+                if (g_cliffTexPrefix != sPrefix) {
+                    char relBuf[128] = {};
+                    _snprintf_s(relBuf, sizeof(relBuf), _TRUNCATE, "Scenery\\World\\Texture\\%s1.bmp", sPrefix);
+                    ID3D11ShaderResourceView* cSrv = load_scenery_tex_cached(relBuf, nullptr);
+                    if (!cSrv) {
+                        // Fallback to summer variant if seasonal rock file is missing
+                        std::string suPrefix(sPrefix);
+                        if (suPrefix.size() >= 2) { suPrefix[suPrefix.size() - 2] = 's'; suPrefix[suPrefix.size() - 1] = 'u'; }
+                        _snprintf_s(relBuf, sizeof(relBuf), _TRUNCATE, "Scenery\\World\\Texture\\%s1.bmp", suPrefix.c_str());
+                        cSrv = load_scenery_tex_cached(relBuf, nullptr);
+                    }
+                    g_cliffTexSrv = cSrv ? cSrv : g_cliffFallbackSrv;
+                    g_cliffTexPrefix = sPrefix;
+                    fprintf(stderr, "[G3D] Region slope/cliff texture (lclookup.bgl): %s\n", relBuf);
+                    fflush(stderr);
+                }
+            }
+        }
         constexpr int32_t kMaxLeaves = 1024;
         static std::vector<FSX_PhotoLeaf> s_leaves;
         s_leaves.resize(kMaxLeaves);
@@ -4981,7 +5380,54 @@ static void pushLightBeacon(std::vector<VertexPosColor>& dst, float x, float y, 
     dst.push_back(b0); dst.push_back(b2); dst.push_back(b3);
 }
 
+static ID3D11ShaderResourceView* get_fsx_surface_srv(uint8_t surface, ID3D11ShaderResourceView* fallbackSrv) {
+    if (surface == 0xFFu) return fallbackSrv;
+    auto it = g_surfTexCache.find(surface);
+    if (it != g_surfTexCache.end()) return it->second ? it->second : fallbackSrv;
+    const char* rel = nullptr;
+    std::string grassPath;
+    switch (surface) {
+        case 0:  rel = "Texture\\taxi_concrete.dds"; break; // CONCRETE
+        case 1: {                                           // GRASS (seasonal)
+            const int m = get_current_season_month();
+            const char* sea = (m == 12 || m == 1 || m == 2) ? "wi"
+                            : (m >= 3 && m <= 5) ? "sp"
+                            : (m >= 9 && m <= 11) ? "fa" : "su";
+            grassPath = std::string("Texture\\taxi_grass_") + sea + ".dds";
+            rel = grassPath.c_str();
+            break;
+        }
+        case 4:  rel = "Texture\\taxi_asphalt.dds"; break;  // ASPHALT
+        case 7:  rel = "Texture\\taxi_dirt.dds"; break;     // CLAY
+        case 8:  rel = "Texture\\taxi_ice.dds"; break;      // SNOW
+        case 9:  rel = "Texture\\taxi_ice.dds"; break;      // ICE
+        case 12: rel = "Texture\\taxi_dirt.dds"; break;     // DIRT
+        case 13: rel = "Texture\\taxi_coral.dds"; break;    // CORAL
+        case 14: rel = "Texture\\taxi_gravel.dds"; break;   // GRAVEL
+        case 15: rel = "Texture\\taxi_bitu.dds"; break;     // OIL_TREATED
+        case 16: rel = "Texture\\taxi_steel.dds"; break;    // STEEL_MATS
+        case 17: rel = "Texture\\taxi_bitu.dds"; break;     // BITUMINOUS
+        case 18: rel = "Texture\\taxi_shale.dds"; break;    // BRICK
+        case 19: rel = "Texture\\taxi_macadam.dds"; break;  // MACADAM
+        case 20: rel = "Texture\\taxi_planks.dds"; break;   // PLANKS
+        case 21: rel = "Texture\\taxi_sand.dds"; break;     // SAND
+        case 22: rel = "Texture\\taxi_shale.dds"; break;    // SHALE
+        case 23: rel = "Texture\\taxi_tarmac.dds"; break;   // TARMAC
+        default: rel = nullptr; break;
+    }
+    ID3D11ShaderResourceView* srv = rel ? load_fsx_rel_srv(rel) : nullptr;
+    g_surfTexCache[surface] = srv;
+    return srv ? srv : fallbackSrv;
+}
+
+void __cdecl G3D_SetNextAirportSurface(uint8_t surfaceCode) {
+    g_nextAirportSurface = surfaceCode;
+}
+
 void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMeters, float widthMeters) {
+    const uint8_t surfCode = g_nextAirportSurface;
+    g_nextAirportSurface = 0xFFu;
+    const UINT surfStartV = static_cast<UINT>(g_taxiSurfVerts.size());
     constexpr int kCapSegs = 10;
     const size_t needSurf = 6 + static_cast<size_t>(kCapSegs) * 6;
     if (g_taxiSurfVerts.size() + needSurf > kMaxRunwayVerts || g_taxiMarkVerts.size() + 6 > kMaxRunwayVerts) return;
@@ -5120,10 +5566,14 @@ void __cdecl G3D_AddTaxiway(float x0, float z0, float x1, float z1, float altMet
     };
     emitHoldShortAt(x0, z0, -dx / len, -dz / len);
     emitHoldShortAt(x1, z1,  dx / len,  dz / len);
+    record_surf_span(g_taxiSurfSpans, surfStartV, static_cast<UINT>(g_taxiSurfVerts.size()), surfCode);
     g_runwayDirty = true;
 }
 
 void __cdecl G3D_AddApronPolygon(const float* xzPairs, int count, float altMeters) {
+    const uint8_t surfCode = g_nextAirportSurface;
+    g_nextAirportSurface = 0xFFu;
+    const UINT surfStartV = static_cast<UINT>(g_apronSurfVerts.size());
     if (!xzPairs || count < 3) return;
     if (g_apronSurfVerts.size() + static_cast<size_t>(count - 2) * 3 > kMaxRunwayVerts) return;
     float y = altMeters + 0.42f;
@@ -5196,6 +5646,7 @@ void __cdecl G3D_AddApronPolygon(const float* xzPairs, int count, float altMeter
         g_apronSurfVerts.push_back(makeV(poly[rem[1]]));
         g_apronSurfVerts.push_back(makeV(poly[rem[2]]));
     }
+    record_surf_span(g_apronSurfSpans, surfStartV, static_cast<UINT>(g_apronSurfVerts.size()), surfCode);
     g_runwayDirty = true;
 }
 
@@ -5204,6 +5655,10 @@ void __cdecl G3D_ClearRunways(void) {
     g_rwySurfVerts.clear();
     g_taxiSurfVerts.clear();
     g_apronSurfVerts.clear();
+    g_rwySurfSpans.clear();
+    g_taxiSurfSpans.clear();
+    g_apronSurfSpans.clear();
+    g_nextAirportSurface = 0xFFu;
     g_roadSurfVerts.clear();
     g_rwyMarkVerts.clear();
     g_taxiMarkVerts.clear();
@@ -5229,6 +5684,10 @@ void __cdecl G3D_ClearRunways(void) {
         std::lock_guard<std::mutex> lk(g_riverSegMtx);
         g_riverSegs.clear();
     }
+    {
+        std::lock_guard<std::mutex> lk(g_roadSegMtx);
+        g_roadSegs.clear();
+    }
     g_vecDrawList.clear();
     g_vecLmSrvs.clear();
     g_vecIsWater.clear();
@@ -5243,7 +5702,7 @@ void __cdecl G3D_AddAirportBackground(const float* xzPairs, int count, float alt
     ID3D11ShaderResourceView* srv = g_terrainSrv;
     if (g_pTerrApTex) {
         char prefix[32] = {};
-        if (g_pTerrApTex(latDeg, lonDeg, 6, prefix, sizeof(prefix)) == 0) {
+        if (g_pTerrApTex(latDeg, lonDeg, get_current_season_month(), prefix, sizeof(prefix)) == 0) {
             srv = get_or_load_lc_srv(prefix, 1u);
         }
     }
@@ -5488,6 +5947,25 @@ void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMe
             rs.maxZ = ((z0 > z1) ? z0 : z1) + pad;
             g_riverSegs.push_back(rs);
         }
+    } else {
+        // Mask autogen trees & buildings off CVX roads, highways, freeways, and railroads.
+        const bool isHighway = (lowTex.find("hiway") != std::string::npos ||
+                                lowTex.find("freeway") != std::string::npos ||
+                                lowTex.find("motorway") != std::string::npos ||
+                                useWidth >= 14.0f);
+        const float pad = halfW + (isHighway ? 12.0f : 8.0f);
+        std::lock_guard<std::mutex> lk(g_roadSegMtx);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            float x0 = sub[i].x, z0 = sub[i].z;
+            float x1 = sub[i + 1].x, z1 = sub[i + 1].z;
+            RiverSeg rs = {};
+            rs.x0 = x0; rs.z0 = z0; rs.x1 = x1; rs.z1 = z1; rs.pad = pad;
+            rs.minX = ((x0 < x1) ? x0 : x1) - pad;
+            rs.maxX = ((x0 > x1) ? x0 : x1) + pad;
+            rs.minZ = ((z0 < z1) ? z0 : z1) - pad;
+            rs.maxZ = ((z0 > z1) ? z0 : z1) + pad;
+            g_roadSegs.push_back(rs);
+        }
     }
     for (size_t i = 0; i + 1 < n; ++i) {
         if (dst.size() + 6 > kMaxVecVerts) break;
@@ -5505,6 +5983,9 @@ void __cdecl G3D_AddVectorStrip(const float* xzPairs, int ptCount, float widthMe
 
 void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
                            float lengthMeters, float widthMeters, float headingDeg) {
+    const uint8_t surfCode = g_nextAirportSurface;
+    g_nextAirportSurface = 0xFFu;
+    const UINT surfStartV = static_cast<UINT>(g_rwySurfVerts.size());
     if (g_rwySurfVerts.size() + 12 > kMaxRunwayVerts) return;
     const float rad = headingDeg * (3.14159265f / 180.0f);
     // North = +Z, East = +X
@@ -5633,6 +6114,7 @@ void __cdecl G3D_AddRunway(float centerX, float centerZ, float altMeters,
                             0.85f, 1.0f, isWhite ? 0.96f : 0.12f, isWhite ? 0.88f : 0.12f);
         }
     }
+    record_surf_span(g_rwySurfSpans, surfStartV, static_cast<UINT>(g_rwySurfVerts.size()), surfCode);
     g_runwayDirty = true;
 }
 
@@ -8986,6 +9468,8 @@ int __cdecl G3D_RenderFrame(void) {
     ID3D11ShaderResourceView* waterSrvs[7] = {g_waterTexSrv, g_waterTex2Srv, g_waterTex3Srv, g_waterDetSrv, g_waterCapSrv, g_waterMaskSrv, g_detTexSrv};
     g_ctx->PSSetShaderResources(4, 7, waterSrvs);
     g_ctx->PSSetShaderResources(17, 1, &g_waterMaskInnerSrv);
+    ID3D11ShaderResourceView* cliffSrv = g_cliffTexSrv ? g_cliffTexSrv : g_cliffFallbackSrv;
+    g_ctx->PSSetShaderResources(18, 1, &cliffSrv);
 
     // Dynamic Lighting & 2-Cascade Texel-Snapped CSM Shadow Pass (skipped completely when disabled)
     if (g_lightingCb) {
@@ -9034,26 +9518,26 @@ int __cdecl G3D_RenderFrame(void) {
                 g_ctx->Unmap(g_dynLightsBuf, 0);
             }
 
-            // Build 3 texel-snapped 4096x4096 cascades:
-            //   0: 35 m   (covers entire aircraft + chase camera distance: ~1.7 cm/texel, zero seam!)
-            //   1: 650 m  (airport/ramp + nearby buildings & trees)
-            //   2: 4500 m (9.0 km diameter dedicated autogen buildings & trees cascade)
+            // Build 3 true world-space texel-snapped 4096x4096 cascades:
+            //   0: 34 m   (aircraft + chase camera: ~1.66 cm/texel, crisp self-shadowing)
+            //   1: 850 m  (airport/ramp + nearby buildings & trees: ~41.5 cm/texel)
+            //   2: 2600 m (5.2 km diameter autogen buildings & trees: ~1.27 m/texel)
             XMVECTOR focusWS = XMVectorSet(g_mdlX, mdlDrawY, g_mdlZ, 1.0f);
             XMVECTOR sunDirV = XMVector3Normalize(XMVectorSet(
                 static_cast<float>(skyState.sunDirX),
                 (sunY > 0.06f) ? sunY : 0.06f,
                 static_cast<float>(skyState.sunDirZ), 0.0f));
-            const float radii[3] = {55.0f, 650.0f, 4500.0f};
+            const float radii[3] = {34.0f, 850.0f, 2600.0f};
             XMMATRIX lvp[3];
             for (UINT ci = 0; ci < 3; ++ci) {
                 lvp[ci] = openfsx::rendering::BuildTexelSnappedCascade(focusWS, sunDirV, radii[ci], openfsx::rendering::kShadowMapSize);
                 XMStoreFloat4x4(&lcb.lightViewProj[ci], XMMatrixTranspose(lvp[ci]));
             }
-            // Scale bias inversely with each cascade's ortho depth range so wide cascades
-            // never swallow small building/tree shadows (previous 0.0026 over 22.5km was 58.5m!).
-            lcb.cascadeParams  = XMFLOAT4(35.0f, 650.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
-            lcb.meta           = XMFLOAT4((sunY > -0.05f || lCount > 0) ? 1.0f : 0.0f, static_cast<float>(lCount), 0.00055f, 0.00050f);
-            lcb.cascadeParams2 = XMFLOAT4(4500.0f, 0.00025f, 0.0f, 0.0f);
+            // Keep split distances strictly inside cascade radii and tighten bias for D32_FLOAT
+            // so thin rudder/tailplane surfaces don't bleed and distant buildings keep solid shadows.
+            lcb.cascadeParams  = XMFLOAT4(30.0f, 800.0f, 1.0f / static_cast<float>(openfsx::rendering::kShadowMapSize), (dayT > 0.02f) ? (0.62f * dayT) : 0.0f);
+            lcb.meta           = XMFLOAT4((sunY > -0.05f || lCount > 0) ? 1.0f : 0.0f, static_cast<float>(lCount), 0.00028f, 0.00038f);
+            lcb.cascadeParams2 = XMFLOAT4(2500.0f, 0.00032f, 0.0f, 0.0f);
 
             // Render depth-only CSM slices when sun is above horizon
             if (sunY > 0.02f) {
@@ -9226,7 +9710,7 @@ int __cdecl G3D_RenderFrame(void) {
         UINT numVp = 1;
         g_ctx->RSGetViewports(&numVp, &savedVp);
 
-        D3D11_VIEWPORT reflVp = {0.0f, 0.0f, 640.0f, 360.0f, 0.0f, 1.0f};
+        D3D11_VIEWPORT reflVp = {0.0f, 0.0f, static_cast<float>(kWaterReflW), static_cast<float>(kWaterReflH), 0.0f, 1.0f};
         g_ctx->RSSetViewports(1, &reflVp);
         const float clearCol[4] = {fogR, fogG, fogB, 1.0f};
         g_ctx->OMSetRenderTargets(1, &g_waterReflRtv, g_waterReflDsv);
@@ -9390,28 +9874,38 @@ int __cdecl G3D_RenderFrame(void) {
     ID3D11Buffer* activeTerrIb = useQt ? g_qtIb : g_terrainIb;
     const auto& activeTerrBatches = useQt ? g_qtBatches : g_terrainBatches;
     const float savedWindZ = fc.windParams.z;
+    const float savedTerrWindW = fc.windParams.w;
     fc.windParams.z = -1.0f; // Enable detail1.bmp micro-detail + macro anti-tiling for terrain
+    fc.windParams.w = 0.0f;
     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
     g_ctx->IASetVertexBuffers(0, 1, &activeTerrVb, &stride, &offset);
     g_ctx->IASetIndexBuffer(activeTerrIb, DXGI_FORMAT_R32_UINT, 0);
     if (!activeTerrBatches.empty()) {
         bool lastBlended = false;
+        bool lastHasLm = false;
         for (const auto& b : activeTerrBatches) {
-            if (b.blended != lastBlended) {
+            const bool hasLm = (b.lmSrv != nullptr);
+            if (b.blended != lastBlended || hasLm != lastHasLm) {
                 fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, b.blended ? 1.0f : 0.0f, 0.0f, 0.0f);
+                fc.windParams.w = hasLm ? 1.0f : 0.0f;
                 g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
                 lastBlended = b.blended;
+                lastHasLm = hasLm;
             }
             if (b.blended) {
                 g_ctx->PSSetShaderResources(0, 4, b.srv);
             } else if (b.srv[0]) {
                 g_ctx->PSSetShaderResources(0, 1, &b.srv[0]);
             }
+            if (hasLm) {
+                g_ctx->PSSetShaderResources(11, 1, &b.lmSrv);
+            }
             g_ctx->DrawIndexed(b.indexCount, b.startIndex, 0);
             ++g_bucketDraws[BUCKET_TERRAIN];
         }
-        if (lastBlended || fc.terrainRect.w > 0.5f) {
+        if (lastBlended || lastHasLm || fc.terrainRect.w > 0.5f) {
             fc.texFlags = XMFLOAT4(g_terrainSrv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+            fc.windParams.w = savedTerrWindW;
             fc.terrainRect.w = 0.0f;
             g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
         }
@@ -9421,35 +9915,15 @@ int __cdecl G3D_RenderFrame(void) {
         ++g_bucketDraws[BUCKET_TERRAIN];
         if (fc.terrainRect.w > 0.5f) {
             fc.terrainRect.w = 0.0f;
+            fc.windParams.w = savedTerrWindW;
             g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
         }
     }
 
-    // Bucket 0p: FSX Photoreal Resample Imagery (PTC+MSHM YCoCg day + _LM night draping)
-    // Drawn with DepthWriteMask=ZERO (g_dsCloud) so photoreal never clips aircraft wheels/fuselage or Z-fights overlays.
-    if (!g_photoDrawList.empty() && g_photoVb) {
-        if (g_rsApBg)   g_ctx->RSSetState(g_rsApBg);
-        if (g_dsCloud)  g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
-        if (g_bsAlpha)  g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
-        g_ctx->IASetVertexBuffers(0, 1, &g_photoVb, &stride, &offset);
-        const float pPrevW = fc.windParams.w;
-        fc.terrainRect.w = 0.0f;
-        fc.windParams.z = -2.0f; // photoreal: clamp edge sampler + subtle detail1.bmp, no macro tint/cliff override
-        for (const auto& pd : g_photoDrawList) {
-            fc.windParams.w = pd.lmSrv ? 1.0f : 0.0f;
-            fc.texFlags = XMFLOAT4(1.0f, 0.0f, 0.0f, 0.0f);
-            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
-            if (pd.srv)   g_ctx->PSSetShaderResources(0, 1, &pd.srv);
-            if (pd.lmSrv) g_ctx->PSSetShaderResources(11, 1, &pd.lmSrv);
-            g_ctx->Draw(pd.vertexCount, pd.startVertex);
-            ++g_bucketDraws[BUCKET_TERRAIN];
-        }
-        if (g_bsAlpha) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
-        if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
-        fc.windParams.z = -1.0f;
-        fc.windParams.w = pPrevW;
-        g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
-    }
+    // True FSX Layering Order:
+    //   0  (base landclass quadtree) -> 0b (airport background grass) ->
+    //   0p (photoreal resample imagery w/ water & blend masks) -> 0c (CVX vector roads/rivers/shores) ->
+    //   1  (runways, taxiways, aprons, markings) -> 1b (autogen buildings & trees)
 
     // Bucket 0b: FSX Airport Background Polygons (lclookup Airport-remapped texture)
     if (!g_apBgVerts.empty() && g_apBgVb) {
@@ -9470,6 +9944,31 @@ int __cdecl G3D_RenderFrame(void) {
             ++g_bucketDraws[BUCKET_TERRAIN];
         }
         if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+    }
+
+    // Bucket 0p: FSX Photoreal Resample Imagery (PTC+MSHM day + _LM night draping)
+    // Drawn above base landclass & generic airport background polygons with DepthWriteMask=ZERO (g_dsCloud)
+    // so photoreal wins cleanly under runways/taxiways/CVX roads without Z-fighting or clipping wheels.
+    if (!g_photoDrawList.empty() && g_photoVb) {
+        if (g_rsApBg)   g_ctx->RSSetState(g_rsApBg);
+        if (g_dsCloud)  g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
+        if (g_bsAlpha)  g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
+        g_ctx->IASetVertexBuffers(0, 1, &g_photoVb, &stride, &offset);
+        const float pPrevW = fc.windParams.w;
+        fc.terrainRect.w = 0.0f;
+        fc.windParams.z = -2.0f; // photoreal: clamp edge sampler + subtle detail1.bmp, no macro tint/cliff override
+        for (const auto& pd : g_photoDrawList) {
+            fc.windParams.w = pd.lmSrv ? 1.0f : 0.0f;
+            fc.texFlags = XMFLOAT4(1.0f, 0.0f, 0.0f, 0.0f);
+            g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+            if (pd.srv)   g_ctx->PSSetShaderResources(0, 1, &pd.srv);
+            if (pd.lmSrv) g_ctx->PSSetShaderResources(11, 1, &pd.lmSrv);
+            g_ctx->Draw(pd.vertexCount, pd.startVertex);
+            ++g_bucketDraws[BUCKET_TERRAIN];
+        }
+        if (g_bsAlpha) g_ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        if (g_dsWorld) g_ctx->OMSetDepthStencilState(g_dsWorld, 0);
+        fc.windParams.w = pPrevW;
     }
     fc.windParams.z = savedWindZ;
     g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
@@ -9642,12 +10141,38 @@ int __cdecl G3D_RenderFrame(void) {
             g_ctx->Draw(n, curOff);
             curOff += n;
         };
+        auto drawSurfSpans = [&](const std::vector<VertexPosColor>& v, const std::vector<AirportSurfSpan>& spans,
+                                 ID3D11ShaderResourceView* fallbackSrv, ID3D11RasterizerState* rs) {
+            UINT totalN = static_cast<UINT>(v.size());
+            if (totalN == 0) return;
+            if (spans.empty()) {
+                drawSurf(v, fallbackSrv, rs);
+                return;
+            }
+            if (rs) g_ctx->RSSetState(rs);
+            fc.windParams.z = 0.0f;
+            UINT baseOff = curOff;
+            UINT drawn = 0;
+            for (const auto& sp : spans) {
+                if (sp.vertCount == 0 || sp.startVert + sp.vertCount > totalN) continue;
+                ID3D11ShaderResourceView* srv = get_fsx_surface_srv(sp.surface, fallbackSrv);
+                fc.texFlags = XMFLOAT4(srv ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+                g_ctx->UpdateSubresource(g_cb, 0, nullptr, &fc, 0, 0);
+                if (srv) g_ctx->PSSetShaderResources(0, 1, &srv);
+                g_ctx->Draw(sp.vertCount, baseOff + sp.startVert);
+                drawn += sp.vertCount;
+            }
+            curOff += (drawn > 0) ? totalN : 0;
+            if (drawn == 0) {
+                drawSurf(v, fallbackSrv, rs);
+            }
+        };
         // Ground layers use DepthWriteMask=ZERO in strict painter's order (Road -> Taxiway -> Apron -> Runway -> Markings)
         if (g_dsCloud) g_ctx->OMSetDepthStencilState(g_dsCloud, 0);
         drawSurf(g_roadSurfVerts,  g_roadTexSrv,  g_rsRunway);
-        drawSurf(g_taxiSurfVerts,  g_taxiTexSrv,  g_rsRunway);
-        drawSurf(g_apronSurfVerts, g_apronTexSrv, g_rsRunway);
-        drawSurf(g_rwySurfVerts,   g_rwyTexSrv,   g_rsRunway);
+        drawSurfSpans(g_taxiSurfVerts,  g_taxiSurfSpans,  g_taxiTexSrv,  g_rsRunway);
+        drawSurfSpans(g_apronSurfVerts, g_apronSurfSpans, g_apronTexSrv, g_rsRunway);
+        drawSurfSpans(g_rwySurfVerts,   g_rwySurfSpans,   g_rwyTexSrv,   g_rsRunway);
         drawSurf(g_runwayVerts,    nullptr,       g_rsRunway);
         if (g_bsAlpha) g_ctx->OMSetBlendState(g_bsAlpha, nullptr, 0xffffffff);
         drawSurf(g_taxiMarkVerts,  g_taxiMarkTexSrv, g_rsMarkings);

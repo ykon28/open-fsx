@@ -52,6 +52,7 @@ struct FSX_BGLRunway {
     double latDeg, lonDeg;
     float  altMeters, lengthMeters, widthMeters, headingDeg;
     uint8_t rwyNumber;
+    uint8_t surface;
 };
 
 struct FSX_BGLAirport {
@@ -66,6 +67,7 @@ struct FSX_BGLTaxiPath {
     double startLatDeg, startLonDeg;
     double endLatDeg, endLonDeg;
     float  altMeters, widthMeters;
+    uint8_t surface;
 };
 
 struct FSX_BGLApron {
@@ -73,6 +75,7 @@ struct FSX_BGLApron {
     int32_t vertexCount;
     double  latDeg[128];
     double  lonDeg[128];
+    uint8_t surface;
 };
 
 struct FSX_BGLParking {
@@ -1203,6 +1206,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
     auto pG3dSetOrig  = reinterpret_cast<G3DSetOriginFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(9))));
     auto pG3dAddTaxi  = reinterpret_cast<G3DAddTaxiFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(10))));
     auto pG3dAddApron = reinterpret_cast<G3DAddApronFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(11))));
+    using G3DSetNextSurfFn = void(__cdecl*)(uint8_t);
+    auto pG3dSetNextSurf = reinterpret_cast<G3DSetNextSurfFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(41))));
     auto pG3dAddBldg  = reinterpret_cast<G3DAddBldgFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(12))));
     auto pG3dLoadMdl  = reinterpret_cast<G3DLoadMdlFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(13))));
     auto pG3dMdlPose  = reinterpret_cast<G3DSetMdlPoseFn>(reinterpret_cast<void*>(GetProcAddress(hG3d, MAKEINTRESOURCEA(14))));
@@ -1410,6 +1415,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                         float rx = static_cast<float>((ap.runways[r].lonDeg - originLon) * mPerLon);
                         float rz = static_cast<float>((ap.runways[r].latDeg - originLat) * 111130.55);
                         if (pG3dAddRwy) {
+                            if (pG3dSetNextSurf) pG3dSetNextSurf(ap.runways[r].surface);
                             pG3dAddRwy(rx, rz, ap.runways[r].altMeters,
                                        ap.runways[r].lengthMeters, ap.runways[r].widthMeters,
                                        ap.runways[r].headingDeg);
@@ -1430,6 +1436,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                         xz[v * 2 + 1] = static_cast<float>((apr.latDeg[v] - originLat) * 111130.55);
                     }
                     if (xz[0] * xz[0] + xz[1] * xz[1] < 60000.0f * 60000.0f) {
+                        if (pG3dSetNextSurf) pG3dSetNextSurf(apr.surface);
                         pG3dAddApron(xz, vc, apr.altMeters);
                     }
                 }
@@ -1445,6 +1452,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int nCmdShow
                     float x1 = static_cast<float>((tp.endLonDeg - originLon) * mPerLon);
                     float z1 = static_cast<float>((tp.endLatDeg - originLat) * 111130.55);
                     if (x0 * x0 + z0 * z0 < 60000.0f * 60000.0f) {
+                        if (pG3dSetNextSurf) pG3dSetNextSurf(tp.surface);
                         pG3dAddTaxi(x0, z0, x1, z1, tp.altMeters, tp.widthMeters);
                     }
                 }

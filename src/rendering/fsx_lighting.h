@@ -88,19 +88,23 @@ inline XMMATRIX BuildTexelSnappedCascade(
     XMVECTOR lightEye  = XMVectorAdd(focusPointWS, XMVectorScale(sunDir, backOff));
     XMMATRIX lightView = XMMatrixLookAtLH(lightEye, focusPointWS, upVec);
 
-    XMVECTOR focusLS  = XMVector3TransformCoord(focusPointWS, lightView);
+    // True world-space texel snapping: keep lightView centered on focusPointWS for depth
+    // precision, and shift the ortho bounds by the world origin's fractional texel offset so
+    // every static shadow caster (buildings, trees, runway, terrain) locks to fixed texels.
+    XMVECTOR worldOriginLS = XMVector3TransformCoord(XMVectorZero(), lightView);
     float texelSize   = (2.0f * cascadeRadiusMeters) / static_cast<float>(shadowMapResolution);
-    float snappedX    = std::floor(XMVectorGetX(focusLS) / texelSize) * texelSize;
-    float snappedY    = std::floor(XMVectorGetY(focusLS) / texelSize) * texelSize;
-    float centerZ     = XMVectorGetZ(focusLS);
+    float ox          = XMVectorGetX(worldOriginLS);
+    float oy          = XMVectorGetY(worldOriginLS);
+    float snapOffsetX = (std::round(ox / texelSize) * texelSize) - ox;
+    float snapOffsetY = (std::round(oy / texelSize) * texelSize) - oy;
 
     XMMATRIX lightProj = XMMatrixOrthographicOffCenterLH(
-        snappedX - cascadeRadiusMeters,
-        snappedX + cascadeRadiusMeters,
-        snappedY - cascadeRadiusMeters,
-        snappedY + cascadeRadiusMeters,
-        centerZ  - backOff,
-        centerZ  + backOff
+        -cascadeRadiusMeters - snapOffsetX,
+         cascadeRadiusMeters - snapOffsetX,
+        -cascadeRadiusMeters - snapOffsetY,
+         cascadeRadiusMeters - snapOffsetY,
+        0.0f,
+        2.0f * backOff
     );
 
     return XMMatrixMultiply(lightView, lightProj);

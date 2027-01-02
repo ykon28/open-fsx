@@ -55,3 +55,4 @@ EXPORTS
     Terrain_DecodePhotorealTileRGBA     @69  NONAME
     Terrain_QueryPhotorealLeaves        @70  NONAME
     Terrain_DecodePhotorealByIndex      @71  NONAME
+    Terrain_GetSlopeTexturePrefixAt     @72  NONAME

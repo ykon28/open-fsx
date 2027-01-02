@@ -1,7 +1,7 @@
 // Clean-room Quadtree LOD Terrain Engine for Open-FSX.
 // Subdivides a 140.8 x 140.8 km world centered on a camera-snapped grid from
-// 550 m horizon quads down to 34.375 m ultra-detail quads near the aircraft
-// (16x higher density than the legacy uniform 550 m grid).
+// 550 m horizon quads down to 8.59375 m ultra-detail quads near the aircraft
+// (64x higher linear density / 4096x area density than the legacy uniform 550 m grid).
 //
 // Guarantees watertight, crack-free transitions via:
 //   1. 2:1 restricted quadtree balancing across a 32x32 root forest
@@ -21,16 +21,18 @@ struct QuadtreeConfig {
     static constexpr int   kRootGrid    = 32;        // 32x32 root tiles
     static constexpr int   kPatchQuads  = 8;         // 8x8 quads (9x9 verts) per leaf
     static constexpr int   kPatchVerts  = kPatchQuads + 1;
-    static constexpr int   kMaxLevel    = 4;         // Levels 0..4 (550m -> 34.375m)
+    static constexpr int   kMaxLevel    = 6;         // Levels 0..6 (550m -> 8.59375m)
     static constexpr float kRootTileM   = 4400.0f;   // 8 * 550 m
     static constexpr float kWorldSpanM  = kRootGrid * kRootTileM; // 140,800 m
     static constexpr float kHalfSpanM   = 0.5f * kWorldSpanM;     //  70,400 m
     // Distance from camera (XZ meters) below which a tile at [level] splits
     static constexpr float kSplitDistM[kMaxLevel] = {
-        20000.0f, // Level 0 (550 m)   -> Level 1 (275 m)
-         9500.0f, // Level 1 (275 m)   -> Level 2 (137.5 m)
-         4200.0f, // Level 2 (137.5 m) -> Level 3 (68.75 m)
-         1800.0f  // Level 3 (68.75 m) -> Level 4 (34.375 m)
+        20000.0f, // Level 0 (550 m)     -> Level 1 (275 m)
+         9500.0f, // Level 1 (275 m)     -> Level 2 (137.5 m)
+         4200.0f, // Level 2 (137.5 m)   -> Level 3 (68.75 m)
+         1800.0f, // Level 3 (68.75 m)   -> Level 4 (34.375 m)
+          850.0f, // Level 4 (34.375 m)  -> Level 5 (17.1875 m)
+          380.0f  // Level 5 (17.1875 m) -> Level 6 (8.59375 m)
     };
 };
 

@@ -1,17 +1,17 @@
 // Clean-room FSX Resample Photoreal Imagery BGL parser, QMID indexer,
-// and PTC+MSHM (RLGR + 4x4 Integer PCT + YCoCg) tile decoder.
+// and TRQ1 tile decoders:
+//   - compType == 10: PTC+MSHM (RLGR + 4x4 Integer PCT + YCoCg; q0==0 uses mh[0x40]=8)
+//   - compType == 1:  DS\0\1 (LZ1 bitstream + 256x256 ARGB1555)
+//   - compType == 3:  DS\0\1 (LZ1 bitstream + delta-ARGB1555 with 0x80 literal escape)
+//   - Trailing water/blend masks (trq[11]): 1 (DS raw 8-bit), 3 (DS delta-u16), 6 (bitpack8), 7 (DS+bitpack8)
 //
 // Parses FSX 0x0201 imagery BGLs containing:
 //   - Section 0x6E: TRQ1 quadtree imagery index
 //   - Sections 0x8C..0x97: 12 monthly daytime imagery tiles (20-byte QMID sub-records)
 //   - Section 0x98: Night (_LM) imagery tiles
 //
-// Decodes compType==10 (PTC\0 + PTC+MSHM, f5c=4) 256x256 aerial imagery strips:
-//   - Each of the 16 strips (16 rows each) contains 3 framed YCoCg channels:
-//       nCoeff varint ((b&1)==0 ? b*4 : (u16&~1)*4); if nCoeff>0, uint16 totalBytes
-//     followed by a 1-byte solid alpha tag (0xa0=opaque land, 0x80=water/transparent)
-//     or a variable-length coastal alpha/water mask bitstream.
-//   - Verified bit-exact against Las Vegas (KLAS), Rio de Janeiro, and St. Maarten (TNCM).
+// Verified pixel-exact against Las Vegas (KLAS), Rio, St. Maarten (TNCM),
+// Edwards AFB (KEDW), Istanbul, Reno, Berlin, and Longleat.
 #pragma once
 
 #include <algorithm>
@@ -305,12 +305,295 @@ struct ImgChSlice {
     int            len    = 0;
 };
 
-// Decode a full 256x256 FSX TRQ1 PTC+MSHM aerial imagery record into RGBA8 pixels (256*256*4 bytes).
+struct LsbBitReaderPr {
+    const uint8_t* data;
+    size_t         size;
+    size_t         pos = 0;
+    int            cnt = 8;
+
+    uint32_t read_bit() {
+        if (pos >= size) return 0;
+        uint32_t v = (static_cast<uint32_t>(data[pos]) >> (8 - cnt)) & 1u;
+        if (--cnt == 0) { ++pos; cnt = 8; }
+        return v;
+    }
+
+    uint32_t read_bits(int n) {
+        uint32_t v = 0;
+        for (int i = 0; i < n; ++i) v |= read_bit() << i;
+        return v;
+    }
+};
+
+// Decompress an FSX TRQ1 "DS\0\1" LZ1 bitstream into outLen bytes.
+inline bool decompress_ds_lz1_pr(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out, size_t outLen) {
+    if (!src || srcLen < 5 || src[0] != 'D' || src[1] != 'S') return false;
+    out.clear();
+    out.reserve(outLen);
+    LsbBitReaderPr br{src + 4, srcLen - 4};
+    while (out.size() < outLen && br.pos < br.size) {
+        uint32_t flag = br.read_bits(2);
+        if (flag == 1) {
+            out.push_back(static_cast<uint8_t>(br.read_bits(7) | 0x80u));
+        } else if (flag == 2) {
+            out.push_back(static_cast<uint8_t>(br.read_bits(7)));
+        } else {
+            uint32_t dist = 0;
+            if (flag == 0) {
+                dist = br.read_bits(6);
+            } else {
+                if (br.read_bit() == 0) dist = br.read_bits(8) + 0x40u;
+                else                    dist = br.read_bits(12) + 0x140u;
+            }
+            if (dist == 0x113fu) continue;
+            int zeros = 0;
+            while (br.read_bit() == 0) {
+                if (++zeros > 15) return out.size() == outLen;
+            }
+            uint32_t length = (zeros == 0) ? 2u : (br.read_bits(zeros) + 1u + (1u << zeros));
+            if (dist == 0 || dist > out.size()) return false;
+            for (uint32_t i = 0; i < length && out.size() < outLen; ++i) {
+                out.push_back(out[out.size() - dist]);
+            }
+        }
+    }
+    return out.size() == outLen;
+}
+
+// Decode a 256x256 FSX TRQ1 compType==1 ("DS\0\1" LZ1 + ARGB1555) aerial imagery record into RGBA8.
+inline bool decode_trq1_ds_rgba(const uint8_t* trq, size_t trqLen, uint8_t* outRgba) {
+    if (!trq || !outRgba || trqLen < 45) return false;
+    const uint32_t imgSz = pr_le32(trq + 32);
+    if (imgSz < 5 || 40u + static_cast<size_t>(imgSz) > trqLen) return false;
+    const uint8_t* ds = trq + 40;
+    if (ds[0] != 'D' || ds[1] != 'S' || ds[2] != 0 || ds[3] != 1) return false;
+
+    const uint16_t w = pr_le16(trq + 24);
+    const uint16_t h = pr_le16(trq + 28);
+    if (w != 256 || h != 256) return false;
+
+    constexpr size_t kPixCount = 256u * 256u;
+    std::vector<uint8_t> raw;
+    if (!decompress_ds_lz1_pr(ds, imgSz, raw, kPixCount * 2u)) return false;
+
+    for (size_t i = 0; i < kPixCount; ++i) {
+        const uint16_t v = static_cast<uint16_t>(raw[i * 2u] | (raw[i * 2u + 1u] << 8));
+        outRgba[i * 4u + 0u] = static_cast<uint8_t>(((v >> 10) & 0x1fu) * 255u / 31u);
+        outRgba[i * 4u + 1u] = static_cast<uint8_t>(((v >> 5)  & 0x1fu) * 255u / 31u);
+        outRgba[i * 4u + 2u] = static_cast<uint8_t>((v & 0x1fu) * 255u / 31u);
+        outRgba[i * 4u + 3u] = 255u;
+    }
+    return true;
+}
+
+// Decode a 256x256 FSX TRQ1 compType==3 ("DS\0\1" LZ1 + delta-ARGB1555) aerial imagery record into RGBA8.
+inline bool decode_trq1_ds_delta_rgba(const uint8_t* trq, size_t trqLen, uint8_t* outRgba) {
+    if (!trq || !outRgba || trqLen < 49) return false;
+    const uint32_t imgSz = pr_le32(trq + 32);
+    if (imgSz < 9 || 40u + static_cast<size_t>(imgSz) > trqLen) return false;
+    const uint16_t pLen = pr_le16(trq + 40);
+    const uint8_t* ds   = trq + 44;
+    if (ds[0] != 'D' || ds[1] != 'S' || ds[2] != 0 || ds[3] != 1) return false;
+
+    const uint16_t w = pr_le16(trq + 24);
+    const uint16_t h = pr_le16(trq + 28);
+    if (w != 256 || h != 256) return false;
+
+    constexpr size_t kPixCount = 256u * 256u;
+    const size_t expectedLen = kPixCount + static_cast<size_t>(pLen);
+    std::vector<uint8_t> raw;
+    if (!decompress_ds_lz1_pr(ds, static_cast<size_t>(imgSz) - 4u, raw, expectedLen)) return false;
+    if (raw.size() < 2u) return false;
+
+    uint16_t cur = static_cast<uint16_t>(raw[0] | (raw[1] << 8));
+    size_t pos = 2u;
+    for (size_t i = 0; i < kPixCount; ++i) {
+        if (i > 0u) {
+            if (pos >= raw.size()) return false;
+            const uint8_t b = raw[pos++];
+            if (b == 0x80u) {
+                if (pos + 2u > raw.size()) return false;
+                cur = static_cast<uint16_t>(raw[pos] | (raw[pos + 1u] << 8));
+                pos += 2u;
+            } else {
+                const int8_t db = static_cast<int8_t>(b);
+                cur = static_cast<uint16_t>(static_cast<int32_t>(cur) + static_cast<int32_t>(db));
+            }
+        }
+        outRgba[i * 4u + 0u] = static_cast<uint8_t>(((cur >> 10) & 0x1fu) * 255u / 31u);
+        outRgba[i * 4u + 1u] = static_cast<uint8_t>(((cur >> 5)  & 0x1fu) * 255u / 31u);
+        outRgba[i * 4u + 2u] = static_cast<uint8_t>((cur & 0x1fu) * 255u / 31u);
+        outRgba[i * 4u + 3u] = 255u;
+    }
+    return true;
+}
+
+struct BitpackReaderPr {
+    const uint8_t* data;
+    size_t         size;
+    size_t         pos = 0;
+    int            cnt = 8;
+
+    uint32_t read_bits(int n) {
+        if (n <= 0 || pos >= size) return 0;
+        uint32_t b = static_cast<uint32_t>(data[pos]) >> (8 - cnt);
+        if (n < cnt) {
+            cnt -= n;
+            return b & ((1u << n) - 1u);
+        }
+        uint32_t v = b;
+        int shift = cnt;
+        ++pos;
+        cnt = 8;
+        int rem = n - shift;
+        while (rem > 0) {
+            if (pos >= size) return v;
+            uint32_t nb = static_cast<uint32_t>(data[pos]) >> (8 - cnt);
+            if (rem < 8) {
+                v |= (nb & ((1u << rem) - 1u)) << shift;
+                cnt -= rem;
+                break;
+            }
+            v |= nb << shift;
+            shift += 8;
+            ++pos;
+            cnt = 8;
+            rem -= 8;
+        }
+        return v;
+    }
+};
+
+inline void decode_bitpack8_rec_pr(BitpackReaderPr& br, uint8_t* out, int stride,
+                                   int x0, int y0, int w, int h,
+                                   int32_t pbase, uint32_t pnbits, uint32_t shift, uint32_t maxbits) {
+    const uint32_t vb = (pnbits < 8u) ? pnbits : 8u;
+    const uint32_t val = br.read_bits(static_cast<int>(vb));
+    const uint32_t c7 = (pnbits < 9u) ? 0u : (pnbits - 8u);
+    const int32_t cur = static_cast<int32_t>((val << ((c7 + shift) & 31u)) + static_cast<uint32_t>(pbase));
+    const uint32_t c_nbits = br.read_bits(4);
+    if (c_nbits == 0u) {
+        const uint8_t fill = static_cast<uint8_t>(cur & 0xff);
+        for (int yy = y0; yy < y0 + h; ++yy) {
+            memset(out + yy * stride + x0, fill, static_cast<size_t>(w));
+        }
+        return;
+    }
+    if (w > 7 && h > 7) {
+        const int cw = w >> 2;
+        const int ch = h >> 2;
+        for (int r = 0; r < 4; ++r) {
+            const int rh = (r == 3) ? (h - ch * 3) : ch;
+            for (int c = 0; c < 4; ++c) {
+                const int rw = (c == 3) ? (w - cw * 3) : cw;
+                decode_bitpack8_rec_pr(br, out, stride, x0 + c * cw, y0 + r * ch, rw, rh,
+                                       cur, c_nbits, shift, maxbits);
+            }
+        }
+    } else {
+        const uint32_t lb = (c_nbits < maxbits) ? c_nbits : maxbits;
+        for (int yy = y0; yy < y0 + h; ++yy) {
+            for (int xx = x0; xx < x0 + w; ++xx) {
+                const uint32_t d = br.read_bits(static_cast<int>(lb));
+                out[yy * stride + xx] = static_cast<uint8_t>(((d << (shift & 31u)) + static_cast<uint32_t>(cur)) & 0xffu);
+            }
+        }
+    }
+}
+
+inline bool decode_bitpack8_pr(const uint8_t* src, size_t srcLen, uint8_t* out256x256) {
+    if (!src || !out256x256 || srcLen < 4u) return false;
+    BitpackReaderPr br{src, srcLen};
+    const uint32_t nbytes  = br.read_bits(8);
+    const uint32_t shift   = br.read_bits(8);
+    const uint32_t baseRaw = br.read_bits(static_cast<int>(nbytes * 8u));
+    int32_t base = static_cast<int32_t>(baseRaw);
+    if (nbytes > 0u && nbytes < 4u) {
+        const uint32_t sbit = (4u - nbytes) * 8u;
+        base = static_cast<int32_t>(baseRaw << sbit) >> sbit;
+    }
+    const uint32_t nbits   = br.read_bits(4);
+    uint32_t maxbits = br.read_bits(4);
+    if (maxbits == 0u) maxbits = 16u;
+
+    constexpr int kDim = 256;
+    const int cw = kDim >> 2;
+    const int ch = kDim >> 2;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            decode_bitpack8_rec_pr(br, out256x256, kDim, c * cw, r * ch, cw, ch, base, nbits, shift, maxbits);
+        }
+    }
+    return true;
+}
+
+// Decode the optional embedded FSX TRQ1 trailing water/blend mask (trq[11] = 1, 3, 6, 7)
+// into 256x256 8-bit alpha values (0 = transparent/show underlying landclass/water, 255 = opaque photo).
+inline bool decode_trq1_trailing_mask(const uint8_t* trq, size_t trqLen, uint8_t* outMask256x256) {
+    if (!trq || !outMask256x256 || trqLen < 44u || memcmp(trq, "TRQ1", 4) != 0) return false;
+    const uint8_t  mct    = trq[11];
+    const uint32_t imgSz  = pr_le32(trq + 32);
+    const uint32_t maskSz = pr_le32(trq + 36);
+    if (mct == 0u || maskSz == 0u) return false;
+    const size_t maskOff = 40u + static_cast<size_t>(imgSz);
+    if (maskOff + static_cast<size_t>(maskSz) > trqLen) return false;
+    const uint8_t* msk = trq + maskOff;
+    constexpr size_t kPixCount = 256u * 256u;
+
+    if (mct == 1u) {
+        std::vector<uint8_t> raw;
+        if (!decompress_ds_lz1_pr(msk, maskSz, raw, kPixCount)) return false;
+        memcpy(outMask256x256, raw.data(), kPixCount);
+        return true;
+    }
+    if (mct == 3u) {
+        if (maskSz < 9u) return false;
+        const uint32_t plen = pr_le32(msk);
+        if (plen < 2u || plen > 262144u) return false;
+        std::vector<uint8_t> raw;
+        if (!decompress_ds_lz1_pr(msk + 4u, static_cast<size_t>(maskSz) - 4u, raw, plen)) return false;
+        uint16_t cur = static_cast<uint16_t>(raw[0] | (raw[1] << 8));
+        size_t pos = 2u;
+        for (size_t k = 0; k < (kPixCount / 2u); ++k) {
+            if (k > 0u) {
+                if (pos >= raw.size()) return false;
+                const uint8_t b = raw[pos++];
+                if (b == 0x80u) {
+                    if (pos + 2u > raw.size()) return false;
+                    cur = static_cast<uint16_t>(raw[pos] | (raw[pos + 1u] << 8));
+                    pos += 2u;
+                } else {
+                    const int8_t db = static_cast<int8_t>(b);
+                    cur = static_cast<uint16_t>(static_cast<int32_t>(cur) + static_cast<int32_t>(db));
+                }
+            }
+            outMask256x256[k * 2u]      = static_cast<uint8_t>(cur & 0xffu);
+            outMask256x256[k * 2u + 1u] = static_cast<uint8_t>((cur >> 8) & 0xffu);
+        }
+        return true;
+    }
+    if (mct == 6u) {
+        return decode_bitpack8_pr(msk, maskSz, outMask256x256);
+    }
+    if (mct == 7u) {
+        if (maskSz < 9u) return false;
+        const uint32_t plen = pr_le32(msk);
+        if (plen < 4u || plen > 262144u) return false;
+        std::vector<uint8_t> raw;
+        if (!decompress_ds_lz1_pr(msk + 4u, static_cast<size_t>(maskSz) - 4u, raw, plen)) return false;
+        return decode_bitpack8_pr(raw.data(), raw.size(), outMask256x256);
+    }
+    return false;
+}
+
+// Decode a full 256x256 FSX TRQ1 aerial imagery record (compType 10 PTC+MSHM, 1 DS\0\1, or 3 delta-DS\0\1) into RGBA8.
 inline bool decode_trq1_imagery_rgba(const uint8_t* trq, size_t trqLen, uint8_t* outRgba) {
-    if (!trq || !outRgba || trqLen < 96) return false;
+    if (!trq || !outRgba || trqLen < 45) return false;
     if (memcmp(trq, "TRQ1", 4) != 0) return false;
     const uint8_t compType = trq[10];
-    if (compType != 10) return false; // PTC+MSHM imagery (compType==10)
+    if (compType == 1) return decode_trq1_ds_rgba(trq, trqLen, outRgba);
+    if (compType == 3) return decode_trq1_ds_delta_rgba(trq, trqLen, outRgba);
+    if (compType != 10 || trqLen < 96) return false; // PTC+MSHM imagery (compType==10)
 
     const uint32_t hdrSz = pr_le32(trq + 4);
     const size_t ptcPos = static_cast<size_t>(hdrSz) + 4;
@@ -374,6 +657,8 @@ inline bool decode_trq1_imagery_rgba(const uint8_t* trq, size_t trqLen, uint8_t*
         }
     }
 
+    const uint16_t f40    = pr_le16(buf + 0x40);
+    const int32_t  qEff   = (q0 != 0) ? q0 : ((f40 != 0) ? static_cast<int32_t>(f40) : 8);
     int32_t p6_dc = 0x4e20000 >> ((0x18u - f5a) & 0x1fu);
     int32_t p6_ac = 0x5f0000  >> ((0x18u - f5a) & 0x1fu);
     if (q0 != 0) {
@@ -471,8 +756,8 @@ inline bool decode_trq1_imagery_rgba(const uint8_t* trq, size_t trqLen, uint8_t*
                 }
                 int dcCnt = (n < 16) ? n : 16;
                 for (int i = 1; i < dcCnt; ++i) dst[i] += dst[i - 1];
-                if (q0 != 0) {
-                    for (int i = 0; i < n; ++i) dst[i] *= q0;
+                if (qEff != 0) {
+                    for (int i = 0; i < n; ++i) dst[i] *= qEff;
                 }
             }
             img_reorder_strip(dst.data(), rowPtr(dstBaseRow));
@@ -767,13 +1052,20 @@ public:
         }
     }
 
-    // Decode a tile's TRQ1 PTC+MSHM payload into 256x256 RGBA8 pixels.
+    // Decode a tile's TRQ1 payload (compType 1/3/10) + optional real trailing blend/water mask into 256x256 RGBA8.
     bool decodeTileRGBA(const PhotorealTileEntry& tile, uint8_t* outRgba256x256) const {
         std::vector<uint8_t> raw;
         if (!readTilePayload(tile, raw)) return false;
         if (!detail::decode_trq1_imagery_rgba(raw.data(), raw.size(), outRgba256x256)) return false;
         if (!tile.isNight) {
-            mask_photoreal_nodata_border(outRgba256x256);
+            uint8_t mask256[256 * 256];
+            if (detail::decode_trq1_trailing_mask(raw.data(), raw.size(), mask256)) {
+                for (size_t i = 0; i < 256u * 256u; ++i) {
+                    outRgba256x256[i * 4u + 3u] = mask256[i];
+                }
+            } else {
+                mask_photoreal_nodata_border(outRgba256x256);
+            }
         }
         return true;
     }

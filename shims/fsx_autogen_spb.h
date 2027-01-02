@@ -233,6 +233,7 @@ struct AutogenDatabase {
     // Materials.spb
     std::unordered_map<std::string, MaterialEntryData> materials;
     std::unordered_map<std::string, std::unordered_map<int32_t, std::string>> matRegs;
+    std::unordered_map<std::string, std::string> matDirect;
 
     // RoofDescriptions.spb
     std::unordered_map<std::string, RoofEntryData> roofEntries;
@@ -315,6 +316,8 @@ struct AutogenDatabase {
                             }
                         }
                         if (!tgt.empty()) rmap[rid] = tgt;
+                    } else if (ch.tag == 37 && ch.kind == SpbNode::FIXED && ch.bytes.size() == 16) {
+                        matDirect[guid16_to_key(itemGuid)] = guid16_to_key(ch.bytes.data());
                     }
                 }
                 if (hasGuid) {
@@ -566,16 +569,30 @@ struct AutogenDatabase {
     }
 
     std::string resolveMaterialTex(const std::string& matKey, int32_t regId) const {
-        auto itR = matRegs.find(matKey);
-        std::string resolvedKey = matKey;
-        if (itR != matRegs.end()) {
-            auto rIt = itR->second.find(regId);
-            if (rIt == itR->second.end()) rIt = itR->second.find(-1);
-            if (rIt == itR->second.end() && !itR->second.empty()) rIt = itR->second.begin();
-            if (rIt != itR->second.end()) resolvedKey = rIt->second;
+        // Follow multi-hop MaterialSetRegional -> MaterialSet -> RegionalMaterial -> Material chains.
+        std::string cur = matKey;
+        for (int hop = 0; hop < 6 && !cur.empty(); ++hop) {
+            auto itM = materials.find(cur);
+            if (itM != materials.end() && !itM->second.texDay.empty()) {
+                return itM->second.texDay;
+            }
+            auto itR = matRegs.find(cur);
+            if (itR != matRegs.end() && !itR->second.empty()) {
+                auto rIt = itR->second.find(regId);
+                if (rIt == itR->second.end()) rIt = itR->second.find(-1);
+                if (rIt == itR->second.end()) rIt = itR->second.begin();
+                if (rIt->second == cur) break;
+                cur = rIt->second;
+                continue;
+            }
+            auto itD = matDirect.find(cur);
+            if (itD != matDirect.end() && itD->second != cur) {
+                cur = itD->second;
+                continue;
+            }
+            break;
         }
-        auto itM = materials.find(resolvedKey);
-        return (itM != materials.end()) ? itM->second.texDay : std::string();
+        return std::string();
     }
 
     void collectVegModelsRec(const std::string& key, int32_t regId, int32_t season0to4,
